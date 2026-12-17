@@ -424,8 +424,8 @@ fn interpolation_in_token(
             "psycopg writes a str as a literal in single quotes, which end the name it is glued to; interpolate the whole name with ':i'".to_string(),
         ),
         (SlotKind::Identifier, EnclosingToken::Name) => (
-            LintSeverity::Error,
-            "':i' writes the name in double quotes, which end the name it is glued to; interpolate the whole name with ':i'".to_string(),
+            LintSeverity::Warning,
+            "':i' writes the name in double quotes, which end the name it is glued to, so the rest is another name, such as an alias; interpolate the whole name with ':i'".to_string(),
         ),
         (SlotKind::Value, EnclosingToken::Comment) => (
             LintSeverity::Warning,

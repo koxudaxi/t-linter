@@ -67,7 +67,7 @@ jobs:
     - name: Run SQL library conformance
       run: |
         uv venv --python 3.14 .sql-conformance-venv
-        uv pip install --python .sql-conformance-venv/bin/python "psycopg[binary]>=3.3" "sqlalchemy>=2.1"
+        uv pip install --python .sql-conformance-venv/bin/python "psycopg[binary]>=3.3" "sqlalchemy>=2.1.2"
         T_LINTER_BIN="$PWD/target/debug/t-linter" .sql-conformance-venv/bin/python scripts/sql_conformance.py
 
   sql-catalog:

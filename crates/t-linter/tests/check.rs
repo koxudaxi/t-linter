@@ -1269,6 +1269,7 @@ sql.as_string(t"SELECT * FROM users WHERE id = $1")
 tstring(t"SELECT * FROM users WHERE id = :uid")
 tstring(t"SELECT * FROM users WHERE id = ? AND name = {uid}")
 tstring(t"SELECT * FROM users WHERE name = ':uid' AND id = {uid}")
+tstring(t"SELECT * FROM users WHERE id = @uid")
 "#,
     );
 
@@ -1298,6 +1299,7 @@ tstring(t"SELECT * FROM users WHERE name = ':uid' AND id = {uid}")
             (8, 47, 49, "sql-static-placeholder", "error"),
             (11, 42, 46, "sql-static-placeholder", "error"),
             (12, 42, 43, "sql-static-placeholder", "error"),
+            (14, 42, 46, "sql-static-placeholder", "error"),
         ],
         "{stdout}"
     );
@@ -1364,7 +1366,7 @@ tstring(t"SELECT * FROM logs_{literal_column(day)}")
         [
             (7, "sql-interpolation-in-name", "error"),
             (8, "sql-interpolation-in-name", "warning"),
-            (9, "sql-interpolation-in-name", "error"),
+            (9, "sql-interpolation-in-name", "warning"),
             (12, "sql-interpolation-in-name", "error"),
         ],
         "{stdout}"
@@ -1398,6 +1400,7 @@ conn.execute(t"SET statement_timeout = {ms:l}")
 conn.execute(t"SELECT * FROM t WHERE ts > CURRENT_DATE - {days} * INTERVAL '1 day'")
 conn.execute(t"EXPLAIN SELECT * FROM t WHERE d = {d}")
 sql.as_string(t"SET statement_timeout = {ms}")
+conn.execute(t"EXECUTE p({ms})")
 "#,
     );
 

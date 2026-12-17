@@ -1381,7 +1381,10 @@ impl Visitor for AstWalk<'_, '_> {
                         .insert(index, ConstantPosition::Statement);
                 }
             }
-            None if !text.starts_with('@') && self.statements_with_own_parameters == 0 => {
+            // `@name` is a variable in MySQL and SQL Server, and a parameter in SQLite.
+            None if (self.sql.dialect == SqlDialect::Sqlite || !text.starts_with('@'))
+                && self.statements_with_own_parameters == 0 =>
+            {
                 let (start, end) = self.sql.span_range(value.span);
                 self.static_placeholders.push(StaticPlaceholder {
                     text: text.clone(),
@@ -1447,8 +1450,8 @@ fn names_own_parameters(statement: &Statement) -> bool {
 }
 
 /// Whether PostgreSQL takes bound parameters in the statement, as its parse analysis does
-/// for the statements it plans, and for `EXPLAIN`, `DECLARE`, `CREATE TABLE AS` and
-/// `CALL`, which plan one or take expressions; its other statements, such as `SET`,
+/// for the statements it plans, and for `EXPLAIN`, `DECLARE`, `CREATE TABLE AS`, `EXECUTE`
+/// and `CALL`, which plan one or take expressions; its other statements, such as `SET`,
 /// `CREATE ROLE` or `CREATE VIEW`, reject them.
 fn takes_parameters(statement: &Statement) -> bool {
     match statement {
@@ -1459,6 +1462,7 @@ fn takes_parameters(statement: &Statement) -> bool {
         | Statement::Merge(_)
         | Statement::Explain { .. }
         | Statement::Declare { .. }
+        | Statement::Execute { .. }
         | Statement::Call(_) => true,
         Statement::CreateTable(table) => table.query.is_some(),
         _ => false,
