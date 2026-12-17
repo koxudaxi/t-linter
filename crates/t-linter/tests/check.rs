@@ -1118,6 +1118,82 @@ conn.execute(t"SELECT * FROM {table} WHERE id = 1")
 /// psycopg sends a query without bound parameters with the simple query protocol, which
 /// runs every statement; PostgreSQL rejects more than one with bound parameters.
 #[test]
+fn check_psycopg_interpolations_in_quotes_follow_what_psycopg_writes() {
+    let dir = test_dir("psycopg-in-quotes");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\nlibrary = \"psycopg\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+name = "a"
+
+value: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE name LIKE '%{name}%'"
+text: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE name = E'\\t{name:t}'"
+name_value: Annotated[Template, "sql"] = t'SELECT * FROM "{name}"'
+body: Annotated[Template, "sql"] = t"CREATE FUNCTION f() RETURNS text AS $$ SELECT {name} $$ LANGUAGE sql"
+comment: Annotated[Template, "sql"] = t"SELECT * FROM users -- {name}\n"
+literal: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE name LIKE '%{name:l}%'"
+identifier: Annotated[Template, "sql"] = t'SELECT * FROM "{name:i}"'
+regclass: Annotated[Template, "sql"] = t"SELECT '{name:i}'::regclass"
+literal_body: Annotated[Template, "sql"] = t"CREATE FUNCTION f() RETURNS text AS $$ SELECT {name:l} $$ LANGUAGE sql"
+literal_name: Annotated[Template, "sql"] = t'SELECT 1 AS "{name:l}"'
+literal_comment: Annotated[Template, "sql"] = t"SELECT 1 -- {name:l}\n"
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+                diagnostic["message"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|(line, rule, severity, _)| (*line, *rule, *severity))
+            .collect::<Vec<_>>(),
+        [
+            (6, "sql-interpolation-in-quotes", "error"),
+            (7, "sql-interpolation-in-quotes", "error"),
+            (8, "sql-interpolation-in-quotes", "error"),
+            (9, "sql-interpolation-in-quotes", "error"),
+            (10, "sql-interpolation-in-quotes", "warning"),
+            (11, "sql-interpolation-in-quotes", "warning"),
+            (12, "sql-interpolation-in-quotes", "error"),
+        ],
+        "{stdout}"
+    );
+    assert!(diagnostics[0].3.contains("inside a string literal"));
+    assert!(diagnostics[2].3.contains("use ':i' without the quotes"));
+    assert!(
+        diagnostics[3]
+            .3
+            .contains("use ':l' to write the value into it")
+    );
+    assert!(diagnostics[4].3.contains("remove it from the comment"));
+    assert!(diagnostics[5].3.contains("which end the string literal"));
+    assert!(diagnostics[6].3.contains("which end the quoted identifier"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_psycopg_multi_statement_is_an_error_only_with_bound_parameters() {
     let dir = test_dir("psycopg-sql-multi-statement");
     write_file(
@@ -1163,6 +1239,8 @@ sql.as_string(t"CREATE TABLE users (name varchar({n}))")
 render(t"COMMENT ON TABLE users IS {note:t}")
 sql.as_string(t"CREATE TABLE users ({column} int)")
 conn.execute(t"CREATE TABLE users (name varchar({n}))")
+sql.as_string(t"SELECT * FROM users WHERE name LIKE '%{name}%'")
+sql.as_string(t"CREATE FUNCTION f() RETURNS text AS $$ SELECT {name} $$ LANGUAGE sql")
 "#,
     );
 
@@ -1195,6 +1273,11 @@ conn.execute(t"CREATE TABLE users (name varchar({n}))")
                 9,
                 "embedded-parse-error",
                 "Expected: literal int, found: {n}, which is passed as a value"
+            ),
+            (
+                10,
+                "sql-interpolation-in-quotes",
+                "psycopg writes a str as a literal in single quotes, which end the string literal; join the parts with ||"
             ),
         ],
         "{stdout}"
@@ -1620,6 +1703,67 @@ tstring(t"SELECT * FROM users WHERE id = ANY({ {1, 2} })")
 }
 
 #[test]
+fn check_sqlalchemy_values_in_quotes_are_reported_and_elements_are_not() {
+    let dir = test_dir("sqlalchemy-in-quotes");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import column, literal_column, tstring
+
+name = "a"
+
+tstring(t"SELECT * FROM users WHERE name LIKE '%{name}%'")
+tstring(t'SELECT * FROM "{name}"')
+tstring(t"SELECT * FROM users -- {name}\n")
+tstring(t"name LIKE '%{name}%'")
+tstring(t"SELECT * FROM users WHERE name LIKE '%{literal_column('a')}%'")
+tstring(t'SELECT * FROM "{column("users")}"')
+tstring(t"SELECT * FROM users WHERE name LIKE '%' || {name} || '%'")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+                diagnostic["message"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics
+            .iter()
+            .map(|(line, rule, severity, _)| (*line, *rule, *severity))
+            .collect::<Vec<_>>(),
+        [
+            (5, "sql-interpolation-in-quotes", "error"),
+            (6, "sql-interpolation-in-quotes", "error"),
+            (7, "sql-interpolation-in-quotes", "warning"),
+            (8, "sql-interpolation-in-quotes", "error"),
+        ],
+        "{stdout}"
+    );
+    assert!(diagnostics[0].3.contains("inside a string literal"));
+    assert!(
+        diagnostics[1]
+            .3
+            .contains("column() or table() without the quotes")
+    );
+    assert!(diagnostics[2].3.contains("remove it from the comment"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_sqlalchemy_tstring_parses_as_a_statement_or_a_clause() {
     let dir = test_dir("sqlalchemy-clauses");
     write_file(
@@ -1666,6 +1810,7 @@ fn check_sqlalchemy_plain_interpolation_cannot_supply_sql() {
         r#"from sqlalchemy import tstring
 
 tstring(t"SELECT 1 {union_all} SELECT 2")
+tstring(t"SELECT * FROM users WHERE id = {user_id} {name}")
 "#,
     );
 
@@ -1674,15 +1819,24 @@ tstring(t"SELECT 1 {union_all} SELECT 2")
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(json["summary"]["diagnostics"], 1, "{stdout}");
+    assert_eq!(json["summary"]["diagnostics"], 2, "{stdout}");
     assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
+    // Every token `{name}` may be fails there; the error is the one it has as a name.
+    assert_eq!(
+        json["diagnostics"][1]["message"],
+        "Expected: end of statement, found: {name}"
+    );
 
     let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
 fn check_sqlalchemy_templates_parse_in_the_configured_dialect() {
-    for (config, parse_errors) in [("", 1), ("dialect = \"mysql\"\n", 0)] {
+    for (config, parse_errors) in [
+        ("", 1),
+        ("dialect = \"mysql\"\n", 0),
+        ("dialect = \"sqlite\"\n", 2),
+    ] {
         let dir = test_dir("sqlalchemy-dialect");
         write_file(
             &dir.join("pyproject.toml"),
@@ -1693,6 +1847,7 @@ fn check_sqlalchemy_templates_parse_in_the_configured_dialect() {
             r#"from sqlalchemy import tstring
 
 tstring(t"SELECT a DIV 2 FROM t FORCE INDEX (i) WHERE id = {user_id}")
+tstring(t"SELECT * FROM t WHERE MATCH (title) AGAINST ({q} IN BOOLEAN MODE)")
 "#,
         );
 
