@@ -1017,7 +1017,7 @@ def render_data(template: Annotated[Template, "yaml"]) -> object:
     );
     write_file(
         &dir.join("package/typed_api.py"),
-        r#"from bindings import render_data
+        r#"from .bindings import render_data
 "#,
     );
     write_file(
@@ -1397,6 +1397,104 @@ page = render_html(t"<div><")
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(json["summary"]["diagnostics"], 1);
     assert_eq!(json["diagnostics"][0]["language"], "html");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_package_module_named_like_stdlib_does_not_shadow_absolute_imports() {
+    let dir = test_dir("package-module-shadows-stdlib-check");
+    let site_packages = dir.join("site-packages");
+    write_file(
+        &site_packages.join("shadowpkg").join("__init__.py"),
+        "from .api import render_html\n",
+    );
+    write_file(
+        &site_packages.join("shadowpkg").join("typing.py"),
+        "from typing import Dict\n",
+    );
+    write_file(
+        &site_packages.join("shadowpkg").join("api.py"),
+        r#"from typing import Annotated, Dict
+from string.templatelib import Template
+
+def render_html(template: Annotated[Template, "html"], extra: Dict | None = None) -> str:
+    return ""
+"#,
+    );
+    write_file(
+        &dir.join("broken.py"),
+        r#"from shadowpkg import render_html
+
+page = render_html(t"<div><")
+"#,
+    );
+
+    let output = run_check_with_pythonpath(
+        &dir,
+        &["check", "broken.py", "--format", "json"],
+        Some(&site_packages),
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 1);
+    assert_eq!(json["diagnostics"][0]["language"], "html");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_resolves_installed_package_with_import_cycles_without_hanging() {
+    const DEPTH: usize = 6;
+    let dir = test_dir("installed-package-import-cycles-check");
+    let site_packages = dir.join("site-packages");
+    let package = site_packages.join("cyclic_pkg");
+    write_file(&package.join("__init__.py"), "from .m0 import run\n");
+    // Every module imports the package root back and annotates with the next module's
+    // classes, so the modules form import cycles at each depth.
+    for depth in 0..DEPTH {
+        let mut lines = vec![
+            "from typing import Annotated".to_string(),
+            "from string.templatelib import Template".to_string(),
+            "from . import run as _root".to_string(),
+        ];
+        if depth + 1 < DEPTH {
+            lines.push(format!("from .m{} import T1, T2, T3", depth + 1));
+            lines
+                .extend((1..=3).map(|index| format!("def f{index}(x: T{index}) -> T{index}: ...")));
+        } else {
+            lines.extend((1..=3).map(|index| format!("class T{index}: ...")));
+        }
+        if depth == 0 {
+            lines.push(r#"def run(template: Annotated[Template, "sql"]) -> None: ..."#.to_string());
+        }
+        write_file(
+            &package.join(format!("m{depth}.py")),
+            &format!("{}\n", lines.join("\n")),
+        );
+    }
+    write_file(
+        &dir.join("app.py"),
+        r#"from cyclic_pkg import run
+
+run(t"SELEC 1")
+"#,
+    );
+
+    let output = run_check_with_pythonpath(
+        &dir,
+        &["check", "app.py", "--format", "json"],
+        Some(&site_packages),
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 1);
+    assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
+    assert_eq!(json["diagnostics"][0]["language"], "sql");
 
     let _ = fs::remove_dir_all(dir);
 }

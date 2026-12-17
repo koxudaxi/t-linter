@@ -1,11 +1,14 @@
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::iter::Peekable;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::str::Chars;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
@@ -178,8 +181,9 @@ struct NameBinding {
     kind: NameBindingKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 enum ModuleCacheKey {
+    #[default]
     Current,
     Path(PathBuf),
 }
@@ -220,45 +224,99 @@ struct ResolvedTypeInfo {
     accepts_none: bool,
 }
 
+/// A module-level class as written: its template language marker is resolved from these
+/// facts only when a lookup reaches the class.
 #[derive(Debug, Clone)]
+struct TemplateMarkerClass {
+    name: String,
+    /// The literal `tstring_language` of the class body.
+    language: Option<String>,
+    bases: Vec<TypeExpr>,
+}
+
+/// What one module says about itself. Building it never reads another module: a name
+/// bound by an import is followed only when a lookup asks for that name.
+#[derive(Debug, Clone, Default)]
 struct ModuleTypeData {
     module_key: ModuleCacheKey,
-    is_complete: bool,
     imports: HashMap<String, String>,
     alias_exprs: HashMap<String, TypeExpr>,
-    template_language_markers: HashMap<String, String>,
-    callable_signatures: HashMap<String, CallableSignature>,
-    local_callable_signature_names: HashSet<String>,
+    template_marker_classes: Vec<TemplateMarkerClass>,
+    /// Module-level `def` and `class` statements by name, as indexes of the module's
+    /// top-level statements in source order.
+    callable_definitions: HashMap<String, Vec<u32>>,
     imported_module_paths: HashSet<String>,
     scoped_import_bindings: Vec<ScopedImportBinding>,
 }
 
-impl Default for ModuleTypeData {
-    fn default() -> Self {
-        Self {
-            module_key: ModuleCacheKey::Current,
-            is_complete: true,
-            imports: HashMap::new(),
-            alias_exprs: HashMap::new(),
-            template_language_markers: HashMap::new(),
-            callable_signatures: HashMap::new(),
-            local_callable_signature_names: HashSet::new(),
-            imported_module_paths: HashSet::new(),
-            scoped_import_bindings: Vec::new(),
-        }
-    }
+/// An imported module, kept with its tree so that a definition is read when a lookup
+/// reaches it.
+struct ImportedModule {
+    source: String,
+    tree: Tree,
+    data: ModuleTypeData,
+}
+
+/// A resolution in progress. Every per-symbol walk records one so that a cycle ends the
+/// walk instead of repeating it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum SymbolVisit {
+    /// A name of the module is being resolved.
+    Symbol(ModuleCacheKey, String),
+    /// The module's class is inheriting a template language marker from its bases.
+    MarkerBases(ModuleCacheKey, String),
+}
+
+type VisitedSymbols = HashSet<SymbolVisit>;
+
+/// What `walk_import_target` shows its caller.
+enum ImportTargetStep<'a> {
+    /// The dotted import target, before it is split into a module and a symbol.
+    Target(&'a str),
+    /// The symbol in the module that the import target's prefix names.
+    Symbol {
+        module_name: &'a str,
+        module: &'a ImportedModule,
+        symbol: &'a str,
+    },
+}
+
+/// How a caller of `walk_import_target` reads each step: `Break` ends the walk with the
+/// result, `Continue` follows the import of the symbol.
+type ImportTargetVisit<'v, T> =
+    dyn FnMut(ImportTargetStep<'_>, &mut VisitedSymbols) -> Result<ControlFlow<Option<T>>> + 'v;
+
+/// The names the entry module's templates refer to, found before any import is resolved.
+#[derive(Debug, Default)]
+struct TemplateReferences {
+    /// Root identifiers; module-level imports bound to other names are not resolved.
+    import_roots: HashSet<String>,
+    /// Names whose callable signatures may be looked up: callees that take templates,
+    /// component tags and interpolation expressions.
+    callable_names: HashSet<String>,
 }
 
 pub struct TemplateStringParser {
     parser: Parser,
     search_root: Option<PathBuf>,
+    /// Module paths found under the search roots, which are fixed for one parse. Like
+    /// `sys.path`, they do not depend on the importing module: Python 3 never searches
+    /// the importing module's own directory for absolute imports.
+    module_path_memo: RefCell<HashMap<String, Option<PathBuf>>>,
+    /// Imported modules read during the current parse, by path; `None` when unreadable.
+    module_cache: RefCell<HashMap<PathBuf, Option<Arc<ImportedModule>>>>,
+    /// Signatures of imported modules' own definitions, read during the current parse.
+    local_signature_memo: RefCell<HashMap<(ModuleCacheKey, String), Option<CallableSignature>>>,
+    /// Template languages that classes inherit from their bases, resolved during the
+    /// current parse. Bases shared by many classes are walked once.
+    marker_bases_memo: RefCell<HashMap<(ModuleCacheKey, String), Option<String>>>,
     current_file_path: Option<PathBuf>,
+    /// The source being checked. An import that leads back to its file reads this, not
+    /// the file on disk, which an editor may not have saved yet.
+    current_source: String,
     runtime_python_search_roots: Option<Vec<PathBuf>>,
     last_module_context: ModuleContext,
     last_module_type_data: ModuleTypeData,
-    last_module_cache: HashMap<PathBuf, ModuleTypeData>,
-    module_load_stack: Vec<ModuleCacheKey>,
-    modules_with_incomplete_dependencies: HashSet<ModuleCacheKey>,
 }
 
 impl TemplateStringParser {
@@ -271,13 +329,15 @@ impl TemplateStringParser {
         Ok(Self {
             parser,
             search_root: None,
+            module_path_memo: RefCell::new(HashMap::new()),
+            module_cache: RefCell::new(HashMap::new()),
+            local_signature_memo: RefCell::new(HashMap::new()),
+            marker_bases_memo: RefCell::new(HashMap::new()),
             current_file_path: None,
+            current_source: String::new(),
             runtime_python_search_roots: None,
             last_module_context: ModuleContext::default(),
             last_module_type_data: ModuleTypeData::default(),
-            last_module_cache: HashMap::new(),
-            module_load_stack: Vec::new(),
-            modules_with_incomplete_dependencies: HashSet::new(),
         })
     }
 
@@ -337,9 +397,11 @@ impl TemplateStringParser {
         search_root: Option<PathBuf>,
     ) -> Result<Vec<TemplateStringInfo>> {
         self.search_root = search_root;
-        self.last_module_cache.clear();
-        self.module_load_stack.clear();
-        self.modules_with_incomplete_dependencies.clear();
+        self.module_path_memo.borrow_mut().clear();
+        self.module_cache.borrow_mut().clear();
+        self.local_signature_memo.borrow_mut().clear();
+        self.marker_bases_memo.borrow_mut().clear();
+        self.current_source = source.to_string();
         if self.runtime_python_search_roots.is_none() {
             self.runtime_python_search_roots = Some(discover_runtime_python_search_roots());
         }
@@ -350,13 +412,12 @@ impl TemplateStringParser {
         let scope_directives = collect_scope_directives(&tree, source)?;
         let assignments = collect_variable_assignments(&tree, source, &scope_directives)?;
         let name_bindings = collect_name_bindings(&tree, source)?;
-        let import_resolution_filter =
-            self.collect_template_relevant_import_roots(&tree, source)?;
+        let references = self.collect_template_references(&tree, source)?;
 
         let mut context = ModuleContext::default();
 
         let module_type_data =
-            self.collect_module_context(&tree, source, &import_resolution_filter, &mut context)?;
+            self.collect_module_context(&tree, source, &references, &mut context)?;
         let variable_language_hints = self.collect_variable_language_hints(
             &tree,
             source,
@@ -396,48 +457,38 @@ impl TemplateStringParser {
     }
 
     fn collect_module_context(
-        &mut self,
+        &self,
         tree: &Tree,
         source: &str,
-        import_resolution_filter: &HashSet<String>,
+        references: &TemplateReferences,
         context: &mut ModuleContext,
     ) -> Result<ModuleTypeData> {
-        let mut module_cache = HashMap::new();
         let current_module_key = self
             .current_file_path
             .clone()
             .map(ModuleCacheKey::Path)
             .unwrap_or(ModuleCacheKey::Current);
-        let module_type_data = self.build_module_type_data(
-            tree,
-            source,
-            None,
-            false,
-            current_module_key,
-            &mut module_cache,
-            Some(import_resolution_filter),
-        )?;
+        let module_type_data =
+            self.build_module_type_data(tree, source, None, false, current_module_key)?;
 
+        context.template_language_markers =
+            self.collect_template_language_markers(&module_type_data, &references.import_roots)?;
+        self.collect_local_callable_signatures(tree, source, &module_type_data, context)?;
+        self.collect_imported_callable_signatures(&module_type_data, references, context)?;
         context.imports = module_type_data.imports.clone();
-        context.template_language_markers = module_type_data.template_language_markers.clone();
-        context.callable_signatures = module_type_data.callable_signatures.clone();
-        context.local_callable_signature_names =
-            module_type_data.local_callable_signature_names.clone();
         context.imported_module_paths = module_type_data.imported_module_paths.clone();
         context.scoped_import_bindings = module_type_data.scoped_import_bindings.clone();
-        context.type_aliases =
-            self.resolve_module_type_aliases(&module_type_data, &mut module_cache)?;
-        self.last_module_cache = module_cache;
+        context.type_aliases = self.resolve_module_type_aliases(&module_type_data)?;
 
         Ok(module_type_data)
     }
 
-    fn collect_template_relevant_import_roots(
-        &self,
-        tree: &Tree,
-        source: &str,
-    ) -> Result<HashSet<String>> {
-        let mut roots = HashSet::new();
+    fn collect_template_references(&self, tree: &Tree, source: &str) -> Result<TemplateReferences> {
+        let mut references = TemplateReferences::default();
+        let TemplateReferences {
+            import_roots: roots,
+            callable_names,
+        } = &mut references;
         let mut template_assignment_names = HashSet::new();
         let string_query = Query::new(
             &tree_sitter_python::LANGUAGE.into(),
@@ -461,7 +512,13 @@ impl TemplateStringParser {
                 }
 
                 if let Some(function_node) = call_function_for_string_node(node) {
-                    push_root_identifier_for_node(&mut roots, function_node, source)?;
+                    push_root_identifier_for_node(roots, function_node, source)?;
+                    push_node_text(callable_names, function_node, source)?;
+                }
+                if let Some(concatenation) = self.template_concatenation_root(node, source)?
+                    && let Some(function_node) = call_function_for_string_node(concatenation)
+                {
+                    push_node_text(callable_names, function_node, source)?;
                 }
 
                 if let Some((var_node, type_node)) = assignment_for_string_node(node) {
@@ -469,7 +526,7 @@ impl TemplateStringParser {
                         .insert(var_node.utf8_text(source.as_bytes())?.to_string());
                     if let Some(type_node) = type_node {
                         push_identifier_roots_from_text(
-                            &mut roots,
+                            roots,
                             type_node.utf8_text(source.as_bytes())?,
                         );
                     }
@@ -481,15 +538,19 @@ impl TemplateStringParser {
                 })?;
                 let (content, expressions, _) =
                     self.extract_content_and_interpolations(&node, source, is_raw, 0)?;
-                push_component_roots_from_template_content(&mut roots, &content);
+                for tag_name in component_tag_names(&content) {
+                    push_root_identifier_from_text(roots, tag_name);
+                    callable_names.insert(tag_name.to_string());
+                }
                 for expression in expressions {
-                    push_root_identifier_from_text(&mut roots, &expression.content);
+                    push_root_identifier_from_text(roots, &expression.content);
+                    callable_names.insert(expression.content);
                 }
             }
         }
 
         if template_assignment_names.is_empty() {
-            return Ok(roots);
+            return Ok(references);
         }
 
         let call_query = Query::new(
@@ -530,213 +591,126 @@ impl TemplateStringParser {
                         .is_ok_and(|name| template_assignment_names.contains(name))
             });
             if uses_template_assignment {
-                push_root_identifier_for_node(&mut roots, func_expr_node, source)?;
+                push_root_identifier_for_node(roots, func_expr_node, source)?;
+                push_node_text(callable_names, func_expr_node, source)?;
             }
         }
 
-        Ok(roots)
+        Ok(references)
     }
 
+    /// Reads what the module itself declares; imported names are left unresolved.
     fn build_module_type_data(
-        &mut self,
+        &self,
         tree: &Tree,
         source: &str,
         current_module_name: Option<&str>,
         current_module_is_package: bool,
         module_key: ModuleCacheKey,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        import_resolution_filter: Option<&HashSet<String>>,
     ) -> Result<ModuleTypeData> {
-        self.module_load_stack.push(module_key.clone());
-        let build_result = (|| -> Result<ModuleTypeData> {
-            let mut module_type_data = ModuleTypeData {
-                module_key: module_key.clone(),
-                ..ModuleTypeData::default()
-            };
-            self.collect_imports(
-                tree,
-                source,
-                &mut module_type_data,
-                current_module_name,
-                current_module_is_package,
-            )?;
-            self.collect_template_language_markers(
-                tree,
-                source,
-                &mut module_type_data,
-                module_cache,
-                import_resolution_filter,
-            )?;
-            self.collect_type_aliases(tree, source, &mut module_type_data)?;
-            self.collect_local_callable_signatures(
-                tree,
-                source,
-                &mut module_type_data,
-                module_cache,
-            )?;
-            self.collect_imported_callable_signatures(
-                &mut module_type_data,
-                module_cache,
-                import_resolution_filter,
-            )?;
-            module_type_data.is_complete = !self
-                .modules_with_incomplete_dependencies
-                .remove(&module_key);
-            Ok(module_type_data)
-        })();
-        self.module_load_stack.pop();
-        build_result
-    }
-
-    fn collect_template_language_markers(
-        &mut self,
-        tree: &Tree,
-        source: &str,
-        module_type_data: &mut ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        import_resolution_filter: Option<&HashSet<String>>,
-    ) -> Result<()> {
-        let query = Query::new(
-            &tree_sitter_python::LANGUAGE.into(),
-            r#"
-            (class_definition
-                name: (identifier) @name
-                body: (block) @body) @class
-            "#,
-        )
-        .context("Failed to create template language marker query")?;
-        let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
-        let mut classes = Vec::new();
-
-        while let Some(match_) = matches.next() {
-            let mut class_node = None;
-            let mut name_node = None;
-            let mut body_node = None;
-            for capture in match_.captures {
-                match query.capture_names()[capture.index as usize] {
-                    "class" => class_node = Some(capture.node),
-                    "name" => name_node = Some(capture.node),
-                    "body" => body_node = Some(capture.node),
-                    _ => {}
-                }
-            }
-            let (Some(class_node), Some(name_node), Some(body_node)) =
-                (class_node, name_node, body_node)
-            else {
-                continue;
-            };
-            let statement_node = class_node
-                .parent()
-                .filter(|parent| parent.kind() == "decorated_definition")
-                .unwrap_or(class_node);
-            if !is_module_level_statement(statement_node) {
-                continue;
-            }
-            classes.push((
-                name_node.utf8_text(source.as_bytes())?.to_string(),
-                class_node,
-                body_node,
-            ));
-        }
-
-        for (name, _, body_node) in &classes {
-            let Some(language) = template_language_marker_from_body(*body_node, source)? else {
-                continue;
-            };
-            module_type_data
-                .template_language_markers
-                .insert(name.clone(), language);
-        }
-
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (name, class_node, _) in &classes {
-                if module_type_data
-                    .template_language_markers
-                    .contains_key(name)
-                {
-                    continue;
-                }
-                let Some(language) = self.template_language_marker_from_bases(
-                    *class_node,
-                    source,
-                    module_type_data,
-                    module_cache,
-                )?
-                else {
-                    continue;
-                };
-                module_type_data
-                    .template_language_markers
-                    .insert(name.clone(), language);
-                changed = true;
-            }
-        }
-
-        for (local_name, import_target) in module_type_data.imports.clone() {
-            if import_resolution_filter.is_some_and(|filter| !filter.contains(&local_name)) {
-                continue;
-            }
-            if module_type_data
-                .template_language_markers
-                .contains_key(&local_name)
-                || self.import_path_resolves_to_module(&import_target)
-            {
-                continue;
-            }
-            let mut visited = HashSet::new();
-            let Some(language) = self.resolve_template_marker_import_target(
-                &import_target,
-                module_cache,
-                &mut visited,
-            )?
-            else {
-                continue;
-            };
-            module_type_data
-                .template_language_markers
-                .insert(local_name, language);
-        }
-
-        Ok(())
-    }
-
-    fn template_language_marker_from_bases(
-        &mut self,
-        class_node: Node,
-        source: &str,
-        module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-    ) -> Result<Option<String>> {
-        let Some(superclasses) = class_node.child_by_field_name("superclasses") else {
-            return Ok(None);
+        let mut module_type_data = ModuleTypeData {
+            module_key,
+            ..ModuleTypeData::default()
         };
-        let mut cursor = superclasses.walk();
-        for base in superclasses.named_children(&mut cursor) {
-            if matches!(
-                base.kind(),
-                "keyword_argument" | "list_splat" | "dictionary_splat"
-            ) {
+        self.collect_imports(
+            tree,
+            source,
+            &mut module_type_data,
+            current_module_name,
+            current_module_is_package,
+        )?;
+        collect_template_marker_classes(tree, source, &mut module_type_data)?;
+        self.collect_type_aliases(tree, source, &mut module_type_data)?;
+        collect_callable_definitions(tree, source, &mut module_type_data)?;
+        Ok(module_type_data)
+    }
+
+    /// The entry module's markers: its marker classes, and the imported markers its
+    /// templates refer to.
+    fn collect_template_language_markers(
+        &self,
+        module_type_data: &ModuleTypeData,
+        import_resolution_filter: &HashSet<String>,
+    ) -> Result<HashMap<String, String>> {
+        let mut markers = HashMap::new();
+        for class in &module_type_data.template_marker_classes {
+            if markers.contains_key(&class.name) {
                 continue;
             }
-            let base_expr = parse_type_expr(base.utf8_text(source.as_bytes())?);
-            let mut visited = HashSet::new();
-            if let Some(language) = self.resolve_template_marker_language_expr(
-                &base_expr,
+            if let Some(language) = self.local_template_marker_language(
                 module_type_data,
-                module_cache,
-                &mut visited,
+                &class.name,
+                &mut VisitedSymbols::new(),
             )? {
-                return Ok(Some(language));
+                markers.insert(class.name.clone(), language);
             }
         }
-        Ok(None)
+
+        for (local_name, import_target) in &module_type_data.imports {
+            if !import_resolution_filter.contains(local_name) || markers.contains_key(local_name) {
+                continue;
+            }
+            if let Some(language) = self
+                .resolve_template_marker_import_target(import_target, &mut VisitedSymbols::new())?
+            {
+                markers.insert(local_name.clone(), language);
+            }
+        }
+
+        Ok(markers)
+    }
+
+    /// The template language marker that the module's classes named `name` declare, or
+    /// else inherit from their bases. Like a later binding, the last declaration wins.
+    fn local_template_marker_language(
+        &self,
+        module_type_data: &ModuleTypeData,
+        name: &str,
+        visited: &mut VisitedSymbols,
+    ) -> Result<Option<String>> {
+        let mut classes = module_type_data
+            .template_marker_classes
+            .iter()
+            .filter(|class| class.name == name)
+            .peekable();
+        if classes.peek().is_none() {
+            return Ok(None);
+        }
+        if let Some(language) = classes
+            .clone()
+            .filter_map(|class| class.language.clone())
+            .next_back()
+        {
+            return Ok(Some(language));
+        }
+
+        let memo_key = (module_type_data.module_key.clone(), name.to_string());
+        if let Some(inherited) = self.marker_bases_memo.borrow().get(&memo_key) {
+            return Ok(inherited.clone());
+        }
+        let visit_key = SymbolVisit::MarkerBases(memo_key.0.clone(), memo_key.1.clone());
+        if !visited.insert(visit_key.clone()) {
+            return Ok(None);
+        }
+        let mut inherited = None;
+        'classes: for class in classes {
+            for base in &class.bases {
+                inherited =
+                    self.resolve_template_marker_language_expr(base, module_type_data, visited)?;
+                if inherited.is_some() {
+                    break 'classes;
+                }
+            }
+        }
+        visited.remove(&visit_key);
+        self.marker_bases_memo
+            .borrow_mut()
+            .insert(memo_key, inherited.clone());
+        Ok(inherited)
     }
 
     fn collect_type_aliases(
-        &mut self,
+        &self,
         tree: &Tree,
         source: &str,
         module_type_data: &mut ModuleTypeData,
@@ -833,7 +807,7 @@ impl TemplateStringParser {
     }
 
     fn collect_imports(
-        &mut self,
+        &self,
         tree: &Tree,
         source: &str,
         module_type_data: &mut ModuleTypeData,
@@ -956,81 +930,83 @@ impl TemplateStringParser {
         Ok(())
     }
 
+    /// The entry module's own `def` and `class` signatures.
     fn collect_local_callable_signatures(
-        &mut self,
+        &self,
         tree: &Tree,
         source: &str,
-        module_type_data: &mut ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
+        module_type_data: &ModuleTypeData,
+        context: &mut ModuleContext,
     ) -> Result<()> {
         let root = tree.root_node();
         let mut cursor = root.walk();
 
         for child in root.children(&mut cursor) {
-            let Some(definition) = definition_node_for_statement(child) else {
+            let Some(name) = definition_node_for_statement(child)
+                .and_then(|definition| definition.child_by_field_name("name"))
+            else {
                 continue;
             };
-            let decorators = decorators_for_statement(child);
-            match definition.kind() {
-                "function_definition" => {
-                    let Some(name_node) = definition.child_by_field_name("name") else {
-                        continue;
-                    };
-                    let Some(params_node) = definition.child_by_field_name("parameters") else {
-                        continue;
-                    };
-                    let name = name_node.utf8_text(source.as_bytes())?.to_string();
-                    let signature = self.extract_callable_signature(
-                        params_node,
-                        source,
-                        module_type_data,
-                        module_cache,
-                        false,
-                    )?;
-                    if !signature.is_empty() {
-                        module_type_data
-                            .local_callable_signature_names
-                            .insert(name.clone());
-                        module_type_data.callable_signatures.insert(name, signature);
-                    }
-                }
-                "class_definition" => {
-                    let Some(name_node) = definition.child_by_field_name("name") else {
-                        continue;
-                    };
-                    let Some(body_node) = definition.child_by_field_name("body") else {
-                        continue;
-                    };
-                    let name = name_node.utf8_text(source.as_bytes())?.to_string();
-                    let dataclass_generates_init =
-                        dataclass_decorator_generates_init(decorators, source, module_type_data)?;
-                    if let Some(signature) = self.extract_class_constructor_languages(
-                        body_node,
-                        source,
-                        module_type_data,
-                        module_cache,
-                        dataclass_generates_init,
-                    )? && !signature.is_empty()
-                    {
-                        module_type_data
-                            .local_callable_signature_names
-                            .insert(name.clone());
-                        module_type_data.callable_signatures.insert(name, signature);
-                    }
-                }
-                _ => {}
+            let name = name.utf8_text(source.as_bytes())?.to_string();
+            if let Some(signature) =
+                self.statement_callable_signature(child, source, module_type_data)?
+            {
+                context.local_callable_signature_names.insert(name.clone());
+                context.callable_signatures.insert(name, signature);
             }
         }
 
         Ok(())
     }
 
+    /// The non-empty signature of a top-level `def` or `class` statement.
+    fn statement_callable_signature(
+        &self,
+        statement: Node,
+        source: &str,
+        module_type_data: &ModuleTypeData,
+    ) -> Result<Option<CallableSignature>> {
+        let Some(definition) = definition_node_for_statement(statement) else {
+            return Ok(None);
+        };
+        let signature = match definition.kind() {
+            "function_definition" => {
+                let Some(params_node) = definition.child_by_field_name("parameters") else {
+                    return Ok(None);
+                };
+                Some(self.extract_callable_signature(
+                    params_node,
+                    source,
+                    module_type_data,
+                    false,
+                )?)
+            }
+            "class_definition" => {
+                let Some(body_node) = definition.child_by_field_name("body") else {
+                    return Ok(None);
+                };
+                let dataclass_generates_init = dataclass_decorator_generates_init(
+                    decorators_for_statement(statement),
+                    source,
+                    module_type_data,
+                )?;
+                self.extract_class_constructor_languages(
+                    body_node,
+                    source,
+                    module_type_data,
+                    dataclass_generates_init,
+                )?
+            }
+            _ => None,
+        };
+        Ok(signature.filter(|signature| !signature.is_empty()))
+    }
+
     fn extract_class_constructor_languages(
-        &mut self,
+        &self,
         body_node: Node,
         source: &str,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
         dataclass_generates_init: bool,
     ) -> Result<Option<CallableSignature>> {
         let mut cursor = body_node.walk();
@@ -1049,13 +1025,8 @@ impl TemplateStringParser {
             let Some(params_node) = child.child_by_field_name("parameters") else {
                 continue;
             };
-            let signature = self.extract_callable_signature(
-                params_node,
-                source,
-                module_type_data,
-                module_cache,
-                true,
-            )?;
+            let signature =
+                self.extract_callable_signature(params_node, source, module_type_data, true)?;
             return Ok(Some(signature));
         }
 
@@ -1064,7 +1035,6 @@ impl TemplateStringParser {
                 body_node,
                 source,
                 module_type_data,
-                module_cache,
             );
         }
 
@@ -1072,11 +1042,10 @@ impl TemplateStringParser {
     }
 
     fn extract_dataclass_constructor_signature(
-        &mut self,
+        &self,
         body_node: Node,
         source: &str,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
     ) -> Result<Option<CallableSignature>> {
         let mut signature = CallableSignature::default();
         let mut cursor = body_node.walk();
@@ -1112,12 +1081,10 @@ impl TemplateStringParser {
                 continue;
             };
 
-            let mut visited = HashSet::new();
             let type_hints = self.resolve_type_expr(
                 field_type_expr,
                 module_type_data,
-                module_cache,
-                &mut visited,
+                &mut VisitedSymbols::new(),
             )?;
             let type_annotation = checker_type_annotation_from_expr(field_type_expr)
                 .or_else(|| checker_type_annotation_from_text(type_text));
@@ -1141,11 +1108,10 @@ impl TemplateStringParser {
     }
 
     fn extract_callable_signature(
-        &mut self,
+        &self,
         params_node: Node,
         source: &str,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
         skip_receiver: bool,
     ) -> Result<CallableSignature> {
         let mut signature = CallableSignature::default();
@@ -1221,11 +1187,7 @@ impl TemplateStringParser {
                     let (type_hints, type_annotation) = if let Some(type_node) = type_node {
                         let type_text = type_node.utf8_text(source.as_bytes())?;
                         (
-                            self.resolve_type_info_from_text(
-                                type_text,
-                                module_type_data,
-                                module_cache,
-                            )?,
+                            self.resolve_type_info_from_text(type_text, module_type_data)?,
                             checker_type_annotation_from_text(type_text),
                         )
                     } else {
@@ -1255,147 +1217,293 @@ impl TemplateStringParser {
         Ok(signature)
     }
 
+    /// Signatures of the imported callables that the entry module's templates refer to.
     fn collect_imported_callable_signatures(
-        &mut self,
-        module_type_data: &mut ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        import_resolution_filter: Option<&HashSet<String>>,
+        &self,
+        module_type_data: &ModuleTypeData,
+        references: &TemplateReferences,
+        context: &mut ModuleContext,
     ) -> Result<()> {
-        let import_aliases = module_type_data.imports.keys().cloned().collect::<Vec<_>>();
-        for alias in import_aliases {
-            let Some(import_path) = module_type_data.imports.get(&alias).cloned() else {
-                continue;
-            };
-            if !import_matches_resolution_filter(&alias, &import_path, import_resolution_filter) {
+        for name in referenced_callable_names(references, module_type_data) {
+            if context.callable_signatures.contains_key(&name) {
                 continue;
             }
-            if !should_resolve_imported_signatures(&import_path) {
-                continue;
-            }
-
-            if !self.import_path_resolves_to_module(&import_path) {
-                if let Some(mut signatures) =
-                    self.resolve_imported_callable_signature(&import_path, module_cache)?
-                {
-                    if let Some((module_name, _)) = import_path.rsplit_once('.') {
-                        mark_signature_type_annotation_module(&mut signatures, module_name);
-                    }
-                    module_type_data
-                        .callable_signatures
-                        .entry(alias.clone())
-                        .or_insert_with(|| signatures.clone());
-                    module_type_data
-                        .callable_signatures
-                        .entry(import_path.clone())
-                        .or_insert(signatures);
-                }
-            }
-
-            if let Some(module_signatures) =
-                self.load_imported_module_type_data(&import_path, module_cache)?
-            {
-                for (callable_name, mut signatures) in module_signatures.callable_signatures {
-                    mark_signature_type_annotation_module(&mut signatures, &import_path);
-                    module_type_data
-                        .callable_signatures
-                        .entry(format!("{import_path}.{callable_name}"))
-                        .or_insert(signatures);
-                }
-            }
-        }
-
-        let imported_module_paths = module_type_data
-            .imported_module_paths
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
-        for import_path in imported_module_paths {
-            if !module_path_matches_resolution_filter(&import_path, import_resolution_filter)
-                && !scoped_import_matches_resolution_filter(
-                    &module_type_data.scoped_import_bindings,
-                    &import_path,
-                    import_resolution_filter,
-                )
-            {
-                continue;
-            }
-            if !should_resolve_imported_signatures(&import_path) {
-                continue;
-            }
-
-            if let Some(module_signatures) =
-                self.load_imported_module_type_data(&import_path, module_cache)?
-            {
-                for (callable_name, mut signatures) in module_signatures.callable_signatures {
-                    mark_signature_type_annotation_module(&mut signatures, &import_path);
-                    module_type_data
-                        .callable_signatures
-                        .entry(format!("{import_path}.{callable_name}"))
-                        .or_insert(signatures);
-                }
+            if let Some(signature) = self.imported_callable_signature(
+                module_type_data,
+                &name,
+                Some(&references.import_roots),
+                &mut VisitedSymbols::new(),
+            )? {
+                context.callable_signatures.insert(name, signature);
             }
         }
 
         Ok(())
     }
 
-    fn resolve_imported_callable_signature(
-        &mut self,
-        import_path: &str,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
+    /// The signature a module gets under `name` through its imports:
+    /// `from pkg.api import render` binds it as `render` and `pkg.api.render`, and
+    /// `import pkg.api` or `from pkg import api` binds `pkg.api.render`.
+    fn imported_callable_signature(
+        &self,
+        module_type_data: &ModuleTypeData,
+        name: &str,
+        import_resolution_filter: Option<&HashSet<String>>,
+        visited: &mut VisitedSymbols,
     ) -> Result<Option<CallableSignature>> {
-        let Some((module_name, symbol_name)) = import_path.rsplit_once('.') else {
-            return Ok(None);
-        };
+        let mut import_targets = module_type_data
+            .imports
+            .iter()
+            .filter(|(alias, import_target)| {
+                (alias.as_str() == name || import_target.as_str() == name)
+                    && import_matches_resolution_filter(
+                        alias,
+                        import_target,
+                        import_resolution_filter,
+                    )
+            })
+            .map(|(_, import_target)| import_target.as_str())
+            .collect::<Vec<_>>();
+        import_targets.sort_unstable();
+        import_targets.dedup();
+        for import_target in import_targets {
+            if let Some(signature) =
+                self.resolve_imported_callable_signature(import_target, visited)?
+            {
+                return Ok(Some(signature));
+            }
+        }
 
-        let Some(module_signatures) =
-            self.load_imported_module_type_data(module_name, module_cache)?
-        else {
-            return Ok(None);
-        };
+        for (dot, _) in name.rmatch_indices('.') {
+            let (module_name, symbol) = (&name[..dot], &name[dot + 1..]);
+            if !self.imports_module_path(module_type_data, module_name, import_resolution_filter) {
+                continue;
+            }
+            let Some(module) = self.load_imported_module(module_name)? else {
+                continue;
+            };
+            let signature = if symbol.contains('.') {
+                self.imported_callable_signature(&module.data, symbol, None, visited)?
+            } else {
+                self.walk_module_symbol(
+                    module_name,
+                    &module,
+                    symbol,
+                    true,
+                    visited,
+                    &mut |step, _| self.callable_signature_step(step),
+                )?
+            };
+            if let Some(mut signature) = signature {
+                mark_signature_type_annotation_module(&mut signature, module_name);
+                return Ok(Some(signature));
+            }
+        }
 
-        Ok(module_signatures
-            .callable_signatures
-            .get(symbol_name)
-            .cloned())
+        Ok(None)
     }
 
-    fn load_imported_module_type_data(
-        &mut self,
+    /// Whether the module imports `module_name` as a module it can call into.
+    fn imports_module_path(
+        &self,
+        module_type_data: &ModuleTypeData,
         module_name: &str,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-    ) -> Result<Option<ModuleTypeData>> {
+        import_resolution_filter: Option<&HashSet<String>>,
+    ) -> bool {
+        if !should_resolve_imported_signatures(module_name) {
+            return false;
+        }
+        let imported_as_name = module_type_data
+            .imports
+            .iter()
+            .any(|(alias, import_target)| {
+                import_target == module_name
+                    && import_matches_resolution_filter(
+                        alias,
+                        import_target,
+                        import_resolution_filter,
+                    )
+            })
+            && self.import_path_resolves_to_module(module_name);
+        let imported_as_module = module_type_data.imported_module_paths.contains(module_name)
+            && (module_path_matches_resolution_filter(module_name, import_resolution_filter)
+                || scoped_import_matches_resolution_filter(
+                    &module_type_data.scoped_import_bindings,
+                    module_name,
+                    import_resolution_filter,
+                ));
+        imported_as_name || imported_as_module
+    }
+
+    fn resolve_imported_callable_signature(
+        &self,
+        import_target: &str,
+        visited: &mut VisitedSymbols,
+    ) -> Result<Option<CallableSignature>> {
+        self.walk_import_target(import_target, true, visited, &mut |step, _| {
+            self.callable_signature_step(step)
+        })
+    }
+
+    /// The callable walk: a symbol is a callable defined in the module, or else is followed
+    /// through the module's import unless the skip list names the import target.
+    fn callable_signature_step(
+        &self,
+        step: ImportTargetStep<'_>,
+    ) -> Result<ControlFlow<Option<CallableSignature>>> {
+        match step {
+            ImportTargetStep::Target(import_target) => {
+                Ok(if should_resolve_imported_signatures(import_target) {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(None)
+                })
+            }
+            ImportTargetStep::Symbol {
+                module_name,
+                module,
+                symbol,
+            } => Ok(break_on_some(
+                self.imported_local_callable_signature(module, symbol)?
+                    .map(|mut signature| {
+                        mark_signature_type_annotation_module(&mut signature, module_name);
+                        signature
+                    }),
+            )),
+        }
+    }
+
+    /// The signature of an imported module's own `def` or `class`; the last non-empty one
+    /// wins, like a later binding.
+    fn imported_local_callable_signature(
+        &self,
+        module: &ImportedModule,
+        name: &str,
+    ) -> Result<Option<CallableSignature>> {
+        let memo_key = (module.data.module_key.clone(), name.to_string());
+        if let Some(signature) = self.local_signature_memo.borrow().get(&memo_key) {
+            return Ok(signature.clone());
+        }
+
+        let mut signature = None;
+        let root = module.tree.root_node();
+        for &index in module
+            .data
+            .callable_definitions
+            .get(name)
+            .into_iter()
+            .flatten()
+        {
+            let Some(statement) = root.child(index) else {
+                continue;
+            };
+            if let Some(statement_signature) =
+                self.statement_callable_signature(statement, &module.source, &module.data)?
+            {
+                signature = Some(statement_signature);
+            }
+        }
+
+        self.local_signature_memo
+            .borrow_mut()
+            .insert(memo_key, signature.clone());
+        Ok(signature)
+    }
+
+    /// Follows an import target through re-exports to the module that defines its symbol.
+    /// `visit` sees the target, then the symbol in each module the walk reaches: it ends
+    /// the walk with `Break`, or with `Continue` lets the walk follow the module's import
+    /// of that symbol. With `stop_at_modules`, a target naming a module ends the walk.
+    fn walk_import_target<T>(
+        &self,
+        import_target: &str,
+        stop_at_modules: bool,
+        visited: &mut VisitedSymbols,
+        visit: &mut ImportTargetVisit<'_, T>,
+    ) -> Result<Option<T>> {
+        if let ControlFlow::Break(found) = visit(ImportTargetStep::Target(import_target), visited)?
+        {
+            return Ok(found);
+        }
+        if stop_at_modules && self.import_path_resolves_to_module(import_target) {
+            return Ok(None);
+        }
+        let Some((module_name, symbol)) = import_target.rsplit_once('.') else {
+            return Ok(None);
+        };
+        let Some(module) = self.load_imported_module(module_name)? else {
+            return Ok(None);
+        };
+        self.walk_module_symbol(
+            module_name,
+            &module,
+            symbol,
+            stop_at_modules,
+            visited,
+            visit,
+        )
+    }
+
+    fn walk_module_symbol<T>(
+        &self,
+        module_name: &str,
+        module: &ImportedModule,
+        symbol: &str,
+        stop_at_modules: bool,
+        visited: &mut VisitedSymbols,
+        visit: &mut ImportTargetVisit<'_, T>,
+    ) -> Result<Option<T>> {
+        let visit_key = SymbolVisit::Symbol(module.data.module_key.clone(), symbol.to_string());
+        if !visited.insert(visit_key.clone()) {
+            return Ok(None);
+        }
+        let step = ImportTargetStep::Symbol {
+            module_name,
+            module,
+            symbol,
+        };
+        let found = match visit(step, visited)? {
+            ControlFlow::Break(found) => found,
+            ControlFlow::Continue(()) => match module.data.imports.get(symbol) {
+                Some(reexport_target) => {
+                    self.walk_import_target(reexport_target, stop_at_modules, visited, visit)?
+                }
+                None => None,
+            },
+        };
+        visited.remove(&visit_key);
+        Ok(found)
+    }
+
+    fn load_imported_module(&self, module_name: &str) -> Result<Option<Arc<ImportedModule>>> {
         let Some(module_path) = self.resolve_python_module_path(module_name) else {
             return Ok(None);
         };
-
-        let module_key = ModuleCacheKey::Path(module_path.clone());
-        if self.module_load_stack.contains(&module_key) {
-            if let Some(current_module) = self.module_load_stack.last() {
-                self.modules_with_incomplete_dependencies
-                    .insert(current_module.clone());
-            }
-            return Ok(None);
+        if let Some(module) = self.module_cache.borrow().get(&module_path) {
+            return Ok(module.clone());
         }
 
-        if let Some(module_type_data) = module_cache.get(&module_path) {
-            if module_type_data.is_complete {
-                return Ok(Some(module_type_data.clone()));
-            }
-        }
+        let module = self
+            .read_imported_module(module_name, &module_path)?
+            .map(Arc::new);
+        self.module_cache
+            .borrow_mut()
+            .insert(module_path, module.clone());
+        Ok(module)
+    }
 
-        module_cache.insert(
-            module_path.clone(),
-            ModuleTypeData {
-                module_key: module_key.clone(),
-                is_complete: false,
-                ..ModuleTypeData::default()
-            },
-        );
-
-        let source = match fs::read_to_string(&module_path) {
-            Ok(source) => source,
-            Err(_) => return Ok(None),
+    fn read_imported_module(
+        &self,
+        module_name: &str,
+        module_path: &Path,
+    ) -> Result<Option<ImportedModule>> {
+        let source = if self.is_current_file(module_path) {
+            self.current_source.clone()
+        } else {
+            let Ok(source) = fs::read_to_string(module_path) else {
+                return Ok(None);
+            };
+            source
         };
 
         let mut parser = Parser::new();
@@ -1406,27 +1514,25 @@ impl TemplateStringParser {
             return Ok(None);
         };
 
-        let original_search_root = self.search_root.clone();
-        self.search_root = module_path.parent().map(Path::to_path_buf);
+        let data = self.build_module_type_data(
+            &tree,
+            &source,
+            Some(module_name),
+            is_package_init_path(module_path),
+            ModuleCacheKey::Path(module_path.to_path_buf()),
+        )?;
+        Ok(Some(ImportedModule { source, tree, data }))
+    }
 
-        let imported_type_data = (|| -> Result<ModuleTypeData> {
-            self.build_module_type_data(
-                &tree,
-                &source,
-                Some(module_name),
-                is_package_init_path(&module_path),
-                module_key,
-                module_cache,
-                None,
+    fn is_current_file(&self, path: &Path) -> bool {
+        let Some(current_file_path) = self.current_file_path.as_deref() else {
+            return false;
+        };
+        current_file_path == path
+            || matches!(
+                (fs::canonicalize(current_file_path), fs::canonicalize(path)),
+                (Ok(current), Ok(imported)) if current == imported
             )
-        })();
-
-        self.search_root = original_search_root;
-
-        let imported_type_data = imported_type_data?;
-
-        module_cache.insert(module_path, imported_type_data.clone());
-        Ok(Some(imported_type_data))
     }
 
     fn import_path_resolves_to_module(&self, import_path: &str) -> bool {
@@ -1434,13 +1540,15 @@ impl TemplateStringParser {
     }
 
     fn resolve_python_module_path(&self, module_name: &str) -> Option<PathBuf> {
-        for search_root in self.python_search_roots() {
-            if let Some(path) = resolve_local_module_path(&search_root, module_name) {
-                return Some(path);
-            }
-        }
-
-        None
+        self.module_path_memo
+            .borrow_mut()
+            .entry(module_name.to_string())
+            .or_insert_with(|| {
+                self.python_search_roots()
+                    .into_iter()
+                    .find_map(|search_root| resolve_local_module_path(&search_root, module_name))
+            })
+            .clone()
     }
 
     fn collect_variable_language_hints(
@@ -2462,61 +2570,24 @@ impl TemplateStringParser {
             return Ok(None);
         };
 
-        self.resolve_template_hint_from_explicit_callee_target(&target, &mut HashSet::new())
+        self.resolve_template_hint_from_explicit_callee_target(&target)
     }
 
+    /// The template processor that the callee's import target re-exports. A module is
+    /// searched for the target's symbol even when the target also names a submodule.
     fn resolve_template_hint_from_explicit_callee_target(
         &self,
         target: &str,
-        visited: &mut HashSet<String>,
     ) -> Result<Option<TemplateHint>> {
-        if !visited.insert(target.to_string()) {
-            return Ok(None);
-        }
-
-        if let Some(hint) = psycopg_template_processor_hint(target) {
-            return Ok(Some(hint));
-        }
-
-        if let Some(hint) = tdom_template_processor_hint(target) {
-            return Ok(Some(hint));
-        }
-
-        let Some((module_name, symbol_name)) = target.rsplit_once('.') else {
-            return Ok(None);
-        };
-        let Some(module_path) = self.resolve_python_module_path(module_name) else {
-            return Ok(None);
-        };
-        let Ok(source) = fs::read_to_string(&module_path) else {
-            return Ok(None);
-        };
-
-        let mut parser = Parser::new();
-        parser
-            .set_language(&tree_sitter_python::LANGUAGE.into())
-            .context("Failed to set Python language")?;
-        let Some(tree) = parser.parse(&source, None) else {
-            return Ok(None);
-        };
-
-        let mut module_type_data = ModuleTypeData::default();
-        let mut helper = Self::new()?;
-        helper.search_root = module_path.parent().map(Path::to_path_buf);
-        helper.runtime_python_search_roots = self.runtime_python_search_roots.clone();
-        helper.collect_imports(
-            &tree,
-            &source,
-            &mut module_type_data,
-            Some(module_name),
-            is_package_init_path(&module_path),
-        )?;
-
-        let Some(next_target) = module_type_data.imports.get(symbol_name) else {
-            return Ok(None);
-        };
-
-        self.resolve_template_hint_from_explicit_callee_target(next_target, visited)
+        self.walk_import_target(target, false, &mut VisitedSymbols::new(), &mut |step, _| {
+            Ok(match step {
+                ImportTargetStep::Target(target) => break_on_some(
+                    psycopg_template_processor_hint(target)
+                        .or_else(|| tdom_template_processor_hint(target)),
+                ),
+                ImportTargetStep::Symbol { .. } => ControlFlow::Continue(()),
+            })
+        })
     }
 
     fn lookup_callable_signatures<'a>(
@@ -2664,35 +2735,25 @@ impl TemplateStringParser {
     }
 
     fn resolve_template_hint_from_type_node(
-        &mut self,
+        &self,
         type_node: Node,
         source: &str,
     ) -> Result<Option<TemplateHint>> {
-        let module_type_data = self.last_module_type_data.clone();
-        let mut module_cache = std::mem::take(&mut self.last_module_cache);
-        let resolved = self.resolve_type_info_from_type_node(
-            type_node,
-            source,
-            &module_type_data,
-            &mut module_cache,
-        );
-        self.last_module_cache = module_cache;
-        Ok(template_hint_from_type_info(resolved?))
+        let resolved =
+            self.resolve_type_info_from_type_node(type_node, source, &self.last_module_type_data)?;
+        Ok(template_hint_from_type_info(resolved))
     }
 
     fn resolve_module_type_aliases(
-        &mut self,
+        &self,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
     ) -> Result<HashMap<String, String>> {
         let mut resolved = HashMap::new();
         for name in module_type_data.alias_exprs.keys() {
-            let mut visited = HashSet::new();
             let Some(info) = self.resolve_module_alias_type_info(
                 module_type_data,
                 name,
-                module_cache,
-                &mut visited,
+                &mut VisitedSymbols::new(),
             )?
             else {
                 continue;
@@ -2705,45 +2766,38 @@ impl TemplateStringParser {
     }
 
     fn resolve_type_info_from_type_node(
-        &mut self,
+        &self,
         type_node: Node,
         source: &str,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
     ) -> Result<ResolvedTypeInfo> {
         let type_text = type_node.utf8_text(source.as_bytes())?;
-        self.resolve_type_info_from_text(type_text, module_type_data, module_cache)
+        self.resolve_type_info_from_text(type_text, module_type_data)
     }
 
     fn resolve_type_info_from_text(
-        &mut self,
+        &self,
         type_text: &str,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
     ) -> Result<ResolvedTypeInfo> {
         let expr = parse_type_expr(type_text);
-        let mut visited = HashSet::new();
-        self.resolve_type_expr(&expr, module_type_data, module_cache, &mut visited)
+        self.resolve_type_expr(&expr, module_type_data, &mut VisitedSymbols::new())
     }
 
     fn resolve_type_expr(
-        &mut self,
+        &self,
         expr: &TypeExpr,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<ResolvedTypeInfo> {
         match expr {
             TypeExpr::Name(name) => {
-                if let Some(language) = self.resolve_template_marker_language_name(
-                    name,
-                    module_type_data,
-                    module_cache,
-                    visited,
-                )? {
+                if let Some(language) =
+                    self.resolve_template_marker_language_name(name, module_type_data, visited)?
+                {
                     return Ok(resolved_template_language_marker_type_info(language));
                 }
-                self.resolve_name_type_info(name, module_type_data, module_cache, visited)
+                self.resolve_name_type_info(name, module_type_data, visited)
             }
             TypeExpr::StringLiteral(_) => Ok(ResolvedTypeInfo::default()),
             TypeExpr::NoneLiteral => Ok(ResolvedTypeInfo {
@@ -2753,12 +2807,9 @@ impl TemplateStringParser {
                 accepts_none: true,
             }),
             TypeExpr::Call { function, .. } => {
-                if let Some(language) = self.resolve_template_marker_language_name(
-                    function,
-                    module_type_data,
-                    module_cache,
-                    visited,
-                )? {
+                if let Some(language) =
+                    self.resolve_template_marker_language_name(function, module_type_data, visited)?
+                {
                     return Ok(resolved_template_language_marker_type_info(language));
                 }
                 Ok(ResolvedTypeInfo::default())
@@ -2768,30 +2819,20 @@ impl TemplateStringParser {
                 for part in parts {
                     merge_resolved_type_info(
                         &mut merged,
-                        self.resolve_type_expr(part, module_type_data, module_cache, visited)?,
+                        self.resolve_type_expr(part, module_type_data, visited)?,
                     );
                 }
                 Ok(merged)
             }
             TypeExpr::Generic { base, args } => {
-                match self.resolve_special_type_name(
-                    base,
-                    module_type_data,
-                    module_cache,
-                    visited,
-                )? {
-                    Some("Annotated") => self.resolve_annotated_type_info(
-                        args,
-                        module_type_data,
-                        module_cache,
-                        visited,
-                    ),
+                match self.resolve_special_type_name(base, module_type_data, visited)? {
+                    Some("Annotated") => {
+                        self.resolve_annotated_type_info(args, module_type_data, visited)
+                    }
                     Some("Optional") => {
                         let mut resolved = args
                             .first()
-                            .map(|arg| {
-                                self.resolve_type_expr(arg, module_type_data, module_cache, visited)
-                            })
+                            .map(|arg| self.resolve_type_expr(arg, module_type_data, visited))
                             .transpose()?
                             .unwrap_or_default();
                         resolved.accepts_none = true;
@@ -2802,12 +2843,7 @@ impl TemplateStringParser {
                         for arg in args {
                             merge_resolved_type_info(
                                 &mut merged,
-                                self.resolve_type_expr(
-                                    arg,
-                                    module_type_data,
-                                    module_cache,
-                                    visited,
-                                )?,
+                                self.resolve_type_expr(arg, module_type_data, visited)?,
                             );
                         }
                         Ok(merged)
@@ -2817,7 +2853,6 @@ impl TemplateStringParser {
                         if let Some(language) = self.resolve_template_marker_language_name(
                             base,
                             module_type_data,
-                            module_cache,
                             visited,
                         )? {
                             return Ok(resolved_template_language_marker_type_info(language));
@@ -2831,35 +2866,29 @@ impl TemplateStringParser {
     }
 
     fn resolve_special_type_name(
-        &mut self,
+        &self,
         name: &QualifiedName,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<Option<&'static str>> {
         if name.parts.len() == 1 {
             let alias_name = &name.parts[0];
             let has_local_binding = module_type_data.alias_exprs.contains_key(alias_name)
                 || module_type_data.imports.contains_key(alias_name);
             if let Some(alias_expr) = module_type_data.alias_exprs.get(alias_name) {
-                let visit_key = (module_type_data.module_key.clone(), alias_name.to_string());
+                let visit_key =
+                    SymbolVisit::Symbol(module_type_data.module_key.clone(), alias_name.clone());
                 if !visited.insert(visit_key.clone()) {
                     return Ok(None);
                 }
-                let kind = self.resolve_special_type_expr(
-                    alias_expr,
-                    module_type_data,
-                    module_cache,
-                    visited,
-                )?;
+                let kind = self.resolve_special_type_expr(alias_expr, module_type_data, visited)?;
                 visited.remove(&visit_key);
                 if kind.is_some() {
                     return Ok(kind);
                 }
             }
             if let Some(import_target) = module_type_data.imports.get(alias_name) {
-                let kind =
-                    self.resolve_special_import_target(import_target, module_cache, visited)?;
+                let kind = self.resolve_special_import_target(import_target, visited)?;
                 if kind.is_some() {
                     return Ok(kind);
                 }
@@ -2868,7 +2897,7 @@ impl TemplateStringParser {
                 return Ok(None);
             }
         } else if let Some(import_target) = expand_qualified_name(name, &module_type_data.imports) {
-            let kind = self.resolve_special_import_target(&import_target, module_cache, visited)?;
+            let kind = self.resolve_special_import_target(&import_target, visited)?;
             if kind.is_some() {
                 return Ok(kind);
             }
@@ -2883,185 +2912,138 @@ impl TemplateStringParser {
     }
 
     fn resolve_special_type_expr(
-        &mut self,
+        &self,
         expr: &TypeExpr,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<Option<&'static str>> {
         match expr {
-            TypeExpr::Name(name) => {
-                self.resolve_special_type_name(name, module_type_data, module_cache, visited)
-            }
+            TypeExpr::Name(name) => self.resolve_special_type_name(name, module_type_data, visited),
             _ => Ok(None),
         }
     }
 
     fn resolve_special_import_target(
-        &mut self,
+        &self,
         import_target: &str,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<Option<&'static str>> {
-        if let Some(kind) = canonical_special_name(import_target) {
-            return Ok(Some(kind));
-        }
-        if self.import_path_resolves_to_module(import_target) {
-            return Ok(None);
-        }
-        let Some((module_name, symbol_name)) = import_target.rsplit_once('.') else {
-            return Ok(None);
-        };
-        let Some(imported_module) =
-            self.load_imported_module_type_data(module_name, module_cache)?
-        else {
-            return Ok(None);
-        };
-        if let Some(kind) = canonical_special_name(symbol_name) {
-            return Ok(Some(kind));
-        }
-        if let Some(alias_expr) = imported_module.alias_exprs.get(symbol_name) {
-            let visit_key = (imported_module.module_key.clone(), symbol_name.to_string());
-            if !visited.insert(visit_key.clone()) {
-                return Ok(None);
-            }
-            let kind = self.resolve_special_type_expr(
-                alias_expr,
-                &imported_module,
-                module_cache,
-                visited,
-            )?;
-            visited.remove(&visit_key);
-            if kind.is_some() {
-                return Ok(kind);
-            }
-        }
-        if let Some(reexport_target) = imported_module.imports.get(symbol_name) {
-            return self.resolve_special_import_target(reexport_target, module_cache, visited);
-        }
-        Ok(None)
+        self.walk_import_target(
+            import_target,
+            true,
+            visited,
+            &mut |step, visited| match step {
+                ImportTargetStep::Target(target) => {
+                    Ok(break_on_some(canonical_special_name(target)))
+                }
+                ImportTargetStep::Symbol { module, symbol, .. } => {
+                    if let Some(kind) = canonical_special_name(symbol) {
+                        return Ok(ControlFlow::Break(Some(kind)));
+                    }
+                    let Some(alias_expr) = module.data.alias_exprs.get(symbol) else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    Ok(break_on_some(self.resolve_special_type_expr(
+                        alias_expr,
+                        &module.data,
+                        visited,
+                    )?))
+                }
+            },
+        )
     }
 
     fn resolve_name_type_info(
-        &mut self,
+        &self,
         name: &QualifiedName,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<ResolvedTypeInfo> {
-        if let Some(kind) =
-            self.resolve_special_type_name(name, module_type_data, module_cache, visited)?
-        {
+        if let Some(kind) = self.resolve_special_type_name(name, module_type_data, visited)? {
             return Ok(resolved_type_info_for_special_name(kind));
         }
 
         if name.parts.len() == 1 {
             let alias_name = &name.parts[0];
-            if let Some(resolved) = self.resolve_module_alias_type_info(
-                module_type_data,
-                alias_name,
-                module_cache,
-                visited,
-            )? {
+            if let Some(resolved) =
+                self.resolve_module_alias_type_info(module_type_data, alias_name, visited)?
+            {
                 return Ok(resolved);
             }
         }
 
         if let Some(import_target) = expand_qualified_name(name, &module_type_data.imports) {
-            return self.resolve_import_target_type_info(&import_target, module_cache, visited);
+            return self.resolve_import_target_type_info(&import_target, visited);
         }
 
         Ok(ResolvedTypeInfo::default())
     }
 
     fn resolve_module_alias_type_info(
-        &mut self,
+        &self,
         module_type_data: &ModuleTypeData,
         alias_name: &str,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<Option<ResolvedTypeInfo>> {
         let Some(expr) = module_type_data.alias_exprs.get(alias_name) else {
             return Ok(None);
         };
-        let visit_key = (module_type_data.module_key.clone(), alias_name.to_string());
+        let visit_key =
+            SymbolVisit::Symbol(module_type_data.module_key.clone(), alias_name.to_string());
         if !visited.insert(visit_key.clone()) {
             return Ok(None);
         }
-        let resolved = self.resolve_type_expr(expr, module_type_data, module_cache, visited)?;
+        let resolved = self.resolve_type_expr(expr, module_type_data, visited)?;
         visited.remove(&visit_key);
         Ok(Some(resolved))
     }
 
     fn resolve_import_target_type_info(
-        &mut self,
+        &self,
         import_target: &str,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<ResolvedTypeInfo> {
-        if let Some(kind) = canonical_special_name(import_target) {
-            return Ok(resolved_type_info_for_special_name(kind));
-        }
-
-        if self.import_path_resolves_to_module(import_target) {
-            return Ok(ResolvedTypeInfo::default());
-        }
-
-        let Some((module_name, symbol_name)) = import_target.rsplit_once('.') else {
-            return Ok(ResolvedTypeInfo::default());
-        };
-        let Some(imported_module) =
-            self.load_imported_module_type_data(module_name, module_cache)?
-        else {
-            return Ok(ResolvedTypeInfo::default());
-        };
-
-        self.resolve_symbol_in_module(&imported_module, symbol_name, module_cache, visited)
-    }
-
-    fn resolve_symbol_in_module(
-        &mut self,
-        module_type_data: &ModuleTypeData,
-        symbol_name: &str,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
-    ) -> Result<ResolvedTypeInfo> {
-        if let Some(kind) = canonical_special_name(symbol_name) {
-            return Ok(resolved_type_info_for_special_name(kind));
-        }
-
-        if let Some(resolved) = self.resolve_module_alias_type_info(
-            module_type_data,
-            symbol_name,
-            module_cache,
+        let resolved = self.walk_import_target(
+            import_target,
+            true,
             visited,
-        )? {
-            return Ok(resolved);
-        }
-
-        if let Some(import_target) = module_type_data.imports.get(symbol_name) {
-            return self.resolve_import_target_type_info(import_target, module_cache, visited);
-        }
-
-        Ok(ResolvedTypeInfo::default())
+            &mut |step, visited| match step {
+                ImportTargetStep::Target(target) => Ok(break_on_some(
+                    canonical_special_name(target).map(resolved_type_info_for_special_name),
+                )),
+                ImportTargetStep::Symbol { module, symbol, .. } => {
+                    if let Some(kind) = canonical_special_name(symbol) {
+                        return Ok(ControlFlow::Break(Some(
+                            resolved_type_info_for_special_name(kind),
+                        )));
+                    }
+                    let Some(alias_expr) = module.data.alias_exprs.get(symbol) else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    Ok(ControlFlow::Break(Some(self.resolve_type_expr(
+                        alias_expr,
+                        &module.data,
+                        visited,
+                    )?)))
+                }
+            },
+        )?;
+        Ok(resolved.unwrap_or_default())
     }
 
     fn resolve_annotated_type_info(
-        &mut self,
+        &self,
         args: &[TypeExpr],
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<ResolvedTypeInfo> {
         let mut resolved = args
             .first()
-            .map(|arg| self.resolve_type_expr(arg, module_type_data, module_cache, visited))
+            .map(|arg| self.resolve_type_expr(arg, module_type_data, visited))
             .transpose()?
             .unwrap_or_default();
 
-        if args.len() < 2
-            || !self.is_template_expr(&args[0], module_type_data, module_cache, visited)?
-        {
+        if args.len() < 2 || !self.is_template_expr(&args[0], module_type_data, visited)? {
             return Ok(resolved);
         }
 
@@ -3074,12 +3056,9 @@ impl TemplateStringParser {
         }
         if resolved.template_language.is_none() {
             for arg in metadata {
-                if let Some(language) = self.resolve_template_marker_language_expr(
-                    arg,
-                    module_type_data,
-                    module_cache,
-                    visited,
-                )? {
+                if let Some(language) =
+                    self.resolve_template_marker_language_expr(arg, module_type_data, visited)?
+                {
                     resolved.template_language = Some(language);
                     break;
                 }
@@ -3093,21 +3072,17 @@ impl TemplateStringParser {
     }
 
     fn resolve_template_marker_language_expr(
-        &mut self,
+        &self,
         expr: &TypeExpr,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<Option<String>> {
         match expr {
             TypeExpr::Name(name)
             | TypeExpr::Generic { base: name, .. }
-            | TypeExpr::Call { function: name, .. } => self.resolve_template_marker_language_name(
-                name,
-                module_type_data,
-                module_cache,
-                visited,
-            ),
+            | TypeExpr::Call { function: name, .. } => {
+                self.resolve_template_marker_language_name(name, module_type_data, visited)
+            }
             TypeExpr::StringLiteral(_)
             | TypeExpr::NoneLiteral
             | TypeExpr::Union(_)
@@ -3116,11 +3091,10 @@ impl TemplateStringParser {
     }
 
     fn resolve_template_marker_language_name(
-        &mut self,
+        &self,
         name: &QualifiedName,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<Option<String>> {
         let raw_name = name.as_string();
         if let Some(language) = builtin_template_marker_language(&raw_name) {
@@ -3129,18 +3103,20 @@ impl TemplateStringParser {
 
         if name.parts.len() == 1 {
             let alias_name = &name.parts[0];
-            if let Some(language) = module_type_data.template_language_markers.get(alias_name) {
-                return Ok(Some(language.clone()));
+            if let Some(language) =
+                self.local_template_marker_language(module_type_data, alias_name, visited)?
+            {
+                return Ok(Some(language));
             }
             if let Some(alias_expr) = module_type_data.alias_exprs.get(alias_name) {
-                let visit_key = (module_type_data.module_key.clone(), alias_name.to_string());
+                let visit_key =
+                    SymbolVisit::Symbol(module_type_data.module_key.clone(), alias_name.clone());
                 if !visited.insert(visit_key.clone()) {
                     return Ok(None);
                 }
                 let language = self.resolve_template_marker_language_expr(
                     alias_expr,
                     module_type_data,
-                    module_cache,
                     visited,
                 )?;
                 visited.remove(&visit_key);
@@ -3151,79 +3127,53 @@ impl TemplateStringParser {
             let Some(import_target) = module_type_data.imports.get(alias_name) else {
                 return Ok(None);
             };
-            return self.resolve_template_marker_import_target(
-                import_target,
-                module_cache,
-                visited,
-            );
+            return self.resolve_template_marker_import_target(import_target, visited);
         }
 
         if let Some(import_target) = expand_qualified_name(name, &module_type_data.imports) {
-            return self.resolve_template_marker_import_target(
-                &import_target,
-                module_cache,
-                visited,
-            );
+            return self.resolve_template_marker_import_target(&import_target, visited);
         }
 
         Ok(None)
     }
 
     fn resolve_template_marker_import_target(
-        &mut self,
+        &self,
         import_target: &str,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<Option<String>> {
-        if let Some(language) = builtin_template_marker_language(import_target) {
-            return Ok(Some(language.to_string()));
-        }
-        if self.import_path_resolves_to_module(import_target) {
-            return Ok(None);
-        }
-        let Some((module_name, symbol_name)) = import_target.rsplit_once('.') else {
-            return Ok(None);
-        };
-        let Some(imported_module) =
-            self.load_imported_module_type_data(module_name, module_cache)?
-        else {
-            return Ok(None);
-        };
-        if let Some(language) = imported_module.template_language_markers.get(symbol_name) {
-            return Ok(Some(language.clone()));
-        }
-        if let Some(alias_expr) = imported_module.alias_exprs.get(symbol_name) {
-            let visit_key = (imported_module.module_key.clone(), symbol_name.to_string());
-            if !visited.insert(visit_key.clone()) {
-                return Ok(None);
-            }
-            let language = self.resolve_template_marker_language_expr(
-                alias_expr,
-                &imported_module,
-                module_cache,
-                visited,
-            )?;
-            visited.remove(&visit_key);
-            if language.is_some() {
-                return Ok(language);
-            }
-        }
-        if let Some(reexport_target) = imported_module.imports.get(symbol_name) {
-            return self.resolve_template_marker_import_target(
-                reexport_target,
-                module_cache,
-                visited,
-            );
-        }
-        Ok(None)
+        self.walk_import_target(
+            import_target,
+            true,
+            visited,
+            &mut |step, visited| match step {
+                ImportTargetStep::Target(target) => Ok(break_on_some(
+                    builtin_template_marker_language(target).map(str::to_string),
+                )),
+                ImportTargetStep::Symbol { module, symbol, .. } => {
+                    if let Some(language) =
+                        self.local_template_marker_language(&module.data, symbol, visited)?
+                    {
+                        return Ok(ControlFlow::Break(Some(language)));
+                    }
+                    let Some(alias_expr) = module.data.alias_exprs.get(symbol) else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    Ok(break_on_some(self.resolve_template_marker_language_expr(
+                        alias_expr,
+                        &module.data,
+                        visited,
+                    )?))
+                }
+            },
+        )
     }
 
     fn is_template_expr(
-        &mut self,
+        &self,
         expr: &TypeExpr,
         module_type_data: &ModuleTypeData,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<bool> {
         match expr {
             TypeExpr::Name(name) => {
@@ -3238,16 +3188,15 @@ impl TemplateStringParser {
                         return Ok(false);
                     };
                     if let Some(alias_expr) = module_type_data.alias_exprs.get(alias_name) {
-                        let visit_key = (module_type_data.module_key.clone(), alias_name.clone());
+                        let visit_key = SymbolVisit::Symbol(
+                            module_type_data.module_key.clone(),
+                            alias_name.clone(),
+                        );
                         if !visited.insert(visit_key.clone()) {
                             return Ok(false);
                         }
-                        let is_template = self.is_template_expr(
-                            alias_expr,
-                            module_type_data,
-                            module_cache,
-                            visited,
-                        )?;
+                        let is_template =
+                            self.is_template_expr(alias_expr, module_type_data, visited)?;
                         visited.remove(&visit_key);
                         return Ok(is_template);
                     }
@@ -3255,7 +3204,7 @@ impl TemplateStringParser {
 
                 if let Some(import_target) = expand_qualified_name(name, &module_type_data.imports)
                 {
-                    return self.import_target_is_template(&import_target, module_cache, visited);
+                    return self.import_target_is_template(&import_target, visited);
                 }
 
                 Ok(false)
@@ -3270,39 +3219,35 @@ impl TemplateStringParser {
     }
 
     fn import_target_is_template(
-        &mut self,
+        &self,
         import_target: &str,
-        module_cache: &mut HashMap<PathBuf, ModuleTypeData>,
-        visited: &mut HashSet<(ModuleCacheKey, String)>,
+        visited: &mut VisitedSymbols,
     ) -> Result<bool> {
-        if canonical_special_name(import_target) == Some("Template") {
-            return Ok(true);
-        }
-        if self.import_path_resolves_to_module(import_target) {
-            return Ok(false);
-        }
-        let Some((module_name, symbol_name)) = import_target.rsplit_once('.') else {
-            return Ok(false);
-        };
-        let Some(imported_module) =
-            self.load_imported_module_type_data(module_name, module_cache)?
-        else {
-            return Ok(false);
-        };
-        if let Some(alias_expr) = imported_module.alias_exprs.get(symbol_name) {
-            let visit_key = (imported_module.module_key.clone(), symbol_name.to_string());
-            if !visited.insert(visit_key.clone()) {
-                return Ok(false);
-            }
-            let is_template =
-                self.is_template_expr(alias_expr, &imported_module, module_cache, visited)?;
-            visited.remove(&visit_key);
-            return Ok(is_template);
-        }
-        if let Some(reexport_target) = imported_module.imports.get(symbol_name) {
-            return self.import_target_is_template(reexport_target, module_cache, visited);
-        }
-        Ok(false)
+        let is_template = self.walk_import_target(
+            import_target,
+            true,
+            visited,
+            &mut |step, visited| match step {
+                ImportTargetStep::Target(target) => {
+                    Ok(if canonical_special_name(target) == Some("Template") {
+                        ControlFlow::Break(Some(true))
+                    } else {
+                        ControlFlow::Continue(())
+                    })
+                }
+                ImportTargetStep::Symbol { module, symbol, .. } => {
+                    let Some(alias_expr) = module.data.alias_exprs.get(symbol) else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    Ok(ControlFlow::Break(Some(self.is_template_expr(
+                        alias_expr,
+                        &module.data,
+                        visited,
+                    )?)))
+                }
+            },
+        )?;
+        Ok(is_template.unwrap_or(false))
     }
 }
 
@@ -4332,25 +4277,155 @@ fn push_identifier_roots_from_text(roots: &mut HashSet<String>, text: &str) {
     }
 }
 
-fn push_component_roots_from_template_content(roots: &mut HashSet<String>, content: &str) {
-    let mut remaining = content;
-    while let Some(tag_start) = remaining.find('<') {
-        remaining = &remaining[tag_start + 1..];
-        if let Some(stripped) = remaining.strip_prefix('/') {
-            remaining = stripped;
-        }
-        let Some(first) = remaining.chars().next() else {
-            return;
-        };
+fn push_node_text(names: &mut HashSet<String>, node: Node, source: &str) -> Result<()> {
+    names.insert(node.utf8_text(source.as_bytes())?.to_string());
+    Ok(())
+}
+
+/// Component tag names in template content, such as `Card` in `<Card />` or `</Card>`.
+fn component_tag_names(content: &str) -> impl Iterator<Item = &str> {
+    content.split('<').skip(1).filter_map(|tag| {
+        let tag = tag.strip_prefix('/').unwrap_or(tag);
+        let first = tag.chars().next()?;
         if !(first == '_' || first.is_ascii_uppercase()) {
+            return None;
+        }
+        let end = tag
+            .char_indices()
+            .find_map(|(index, ch)| {
+                (!(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | ':' | '.')))
+                    .then_some(index)
+            })
+            .unwrap_or(tag.len());
+        Some(&tag[..end])
+    })
+}
+
+/// The names a callable lookup may ask for: each referenced name, the names its root
+/// identifier's imports expand it to, and the imported names the templates refer to.
+fn referenced_callable_names(
+    references: &TemplateReferences,
+    module_type_data: &ModuleTypeData,
+) -> Vec<String> {
+    let mut referenced = HashSet::new();
+    for name in &references.callable_names {
+        let root = root_identifier_text(name);
+        let suffix = &name[root.len()..];
+        let import_targets = module_type_data
+            .scoped_import_bindings
+            .iter()
+            .filter(|binding| binding.name == root.trim())
+            .map(|binding| binding.import_target.as_str())
+            .chain(module_type_data.imports.get(root).map(String::as_str));
+        for import_target in import_targets {
+            referenced.insert(format!("{import_target}{suffix}"));
+        }
+        referenced.insert(name.clone());
+    }
+    for (alias, import_target) in &module_type_data.imports {
+        if import_matches_resolution_filter(alias, import_target, Some(&references.import_roots)) {
+            referenced.insert(alias.clone());
+            referenced.insert(import_target.clone());
+        }
+    }
+    let mut referenced = referenced.into_iter().collect::<Vec<_>>();
+    referenced.sort_unstable();
+    referenced
+}
+
+fn collect_template_marker_classes(
+    tree: &Tree,
+    source: &str,
+    module_type_data: &mut ModuleTypeData,
+) -> Result<()> {
+    let query = Query::new(
+        &tree_sitter_python::LANGUAGE.into(),
+        r#"
+        (class_definition
+            name: (identifier) @name
+            body: (block) @body) @class
+        "#,
+    )
+    .context("Failed to create template language marker query")?;
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+
+    while let Some(match_) = matches.next() {
+        let mut class_node = None;
+        let mut name_node = None;
+        let mut body_node = None;
+        for capture in match_.captures {
+            match query.capture_names()[capture.index as usize] {
+                "class" => class_node = Some(capture.node),
+                "name" => name_node = Some(capture.node),
+                "body" => body_node = Some(capture.node),
+                _ => {}
+            }
+        }
+        let (Some(class_node), Some(name_node), Some(body_node)) =
+            (class_node, name_node, body_node)
+        else {
+            continue;
+        };
+        let statement_node = class_node
+            .parent()
+            .filter(|parent| parent.kind() == "decorated_definition")
+            .unwrap_or(class_node);
+        if !is_module_level_statement(statement_node) {
             continue;
         }
-        let end = remaining
-            .char_indices()
-            .skip(1)
-            .find_map(|(index, ch)| (!(ch == '_' || ch.is_ascii_alphanumeric())).then_some(index))
-            .unwrap_or(remaining.len());
-        roots.insert(remaining[..end].to_string());
+
+        let mut bases = Vec::new();
+        if let Some(superclasses) = class_node.child_by_field_name("superclasses") {
+            let mut cursor = superclasses.walk();
+            for base in superclasses.named_children(&mut cursor) {
+                if matches!(
+                    base.kind(),
+                    "keyword_argument" | "list_splat" | "dictionary_splat"
+                ) {
+                    continue;
+                }
+                bases.push(parse_type_expr(base.utf8_text(source.as_bytes())?));
+            }
+        }
+        module_type_data
+            .template_marker_classes
+            .push(TemplateMarkerClass {
+                name: name_node.utf8_text(source.as_bytes())?.to_string(),
+                language: template_language_marker_from_body(body_node, source)?,
+                bases,
+            });
+    }
+
+    Ok(())
+}
+
+fn collect_callable_definitions(
+    tree: &Tree,
+    source: &str,
+    module_type_data: &mut ModuleTypeData,
+) -> Result<()> {
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for (index, child) in root.children(&mut cursor).enumerate() {
+        let Some(name_node) = definition_node_for_statement(child)
+            .and_then(|definition| definition.child_by_field_name("name"))
+        else {
+            continue;
+        };
+        module_type_data
+            .callable_definitions
+            .entry(name_node.utf8_text(source.as_bytes())?.to_string())
+            .or_default()
+            .push(u32::try_from(index)?);
+    }
+    Ok(())
+}
+
+fn break_on_some<T>(value: Option<T>) -> ControlFlow<Option<T>> {
+    match value {
+        Some(value) => ControlFlow::Break(Some(value)),
+        None => ControlFlow::Continue(()),
     }
 }
 
@@ -8371,7 +8446,7 @@ def render_data(template: Annotated[Template, "yaml"]) -> object:
         .unwrap();
         fs::write(
             dir.join("package").join("typed_api.py"),
-            r#"from bindings import render_data
+            r#"from .bindings import render_data
 "#,
         )
         .unwrap();
@@ -10043,6 +10118,47 @@ render_data(config)
     }
 
     #[test]
+    fn test_imported_module_directory_is_not_searched_for_absolute_imports() {
+        let dir = parser_test_dir("module-directory-not-searched");
+        let site_packages = project_site_packages(&dir);
+        write_file(&site_packages.join("pkg").join("__init__.py"), "");
+        write_file(
+            &site_packages.join("pkg").join("helpers.py"),
+            r#"from typing import Annotated
+from string.templatelib import Template
+
+def render(template: Annotated[Template, "html"]) -> str:
+    return ""
+"#,
+        );
+        write_file(
+            &site_packages.join("pkg").join("api.py"),
+            "from helpers import render\n",
+        );
+        write_file(
+            &dir.join("helpers.py"),
+            "def render(template: str) -> str:\n    return template\n",
+        );
+
+        let source = r#"
+from pkg.api import render
+
+render(t"<div><")
+"#;
+        let mut parser = TemplateStringParser::new().unwrap();
+        let templates = parser
+            .find_template_strings_in_file(source, &dir.join("app.py"))
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+
+        // Like Python 3, `from helpers import render` inside pkg/api.py finds the
+        // top-level helpers module, not pkg/helpers.py next to it.
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].language, None);
+    }
+
+    #[test]
     fn test_skip_list_avoids_resolving_annotation_helper_modules() {
         assert!(!should_resolve_imported_signatures("typing"));
         assert!(!should_resolve_imported_signatures("typing.Annotated"));
@@ -10082,7 +10198,7 @@ page = html(t"<div>{name}</div>")
             .find_template_strings_in_file(source, &dir.join("app.py"))
             .unwrap();
 
-        let loaded_unrelated = parser.last_module_cache.contains_key(&unrelated);
+        let loaded_unrelated = parser.module_cache.borrow().contains_key(&unrelated);
         let _ = fs::remove_dir_all(dir);
 
         assert_eq!(templates.len(), 1);
@@ -10117,7 +10233,7 @@ render_html(page)
             .find_template_strings_in_file(source, &dir.join("app.py"))
             .unwrap();
 
-        let loaded_typed_api = parser.last_module_cache.contains_key(&typed_api);
+        let loaded_typed_api = parser.module_cache.borrow().contains_key(&typed_api);
         let _ = fs::remove_dir_all(dir);
 
         assert_eq!(templates.len(), 1);
@@ -10159,7 +10275,7 @@ raw = tr"<span>{name}</span>"
         assert_eq!(locations.len(), 2);
         assert_eq!(locations[0].start_line, 4);
         assert_eq!(locations[1].start_line, 6);
-        assert!(parser.last_module_cache.is_empty());
+        assert!(parser.module_cache.borrow().is_empty());
     }
 
     #[test]
@@ -10398,7 +10514,7 @@ page: Literal = t"<div><"
     }
 
     #[test]
-    fn test_cyclic_import_reexport_rebuilds_incomplete_module_cache() {
+    fn test_cyclic_import_reexport_resolves_alias_across_modules() {
         let dir = parser_test_dir("cyclic-alias-reexport");
         fs::write(
             dir.join("bindings_a.py"),
@@ -10437,7 +10553,7 @@ page: Marker = t"<div><"
     }
 
     #[test]
-    fn test_entry_file_back_edge_short_circuits_cycle_without_losing_alias_resolution() {
+    fn test_entry_file_back_edge_does_not_lose_alias_resolution() {
         let dir = parser_test_dir("entry-file-back-edge");
         fs::write(
             dir.join("helper.py"),
@@ -10468,7 +10584,82 @@ page: HtmlTemplate = t"<div><"
     }
 
     #[test]
-    fn test_cycle_tracking_state_is_cleared_between_parses() {
+    fn test_marker_bases_shared_by_many_classes_are_resolved_once() {
+        let dir = parser_test_dir("marker-diamond-bases");
+        // Each level inherits both classes of the level below, so without reusing
+        // finished results the walk visits 2^depth paths.
+        let mut markers = String::from("class Level0A:\n    pass\n\nclass Level0B:\n    pass\n\n");
+        for level in 1..=40 {
+            let below = level - 1;
+            for side in ["A", "B"] {
+                markers.push_str(&format!(
+                    "class Level{level}{side}(Level{below}A, Level{below}B):\n    pass\n\n"
+                ));
+            }
+        }
+        write_file(&dir.join("markers.py"), &markers);
+
+        let source = r#"
+from typing import Annotated
+from string.templatelib import Template
+from markers import Level40A
+
+page: Annotated[Template, Level40A()] = t"<div><"
+"#;
+        let mut parser = TemplateStringParser::new().unwrap();
+        let templates = parser
+            .find_template_strings_in_file(source, &dir.join("app.py"))
+            .unwrap();
+
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].language, None);
+    }
+
+    #[test]
+    fn test_entry_file_imported_back_is_read_from_the_supplied_source() {
+        let dir = parser_test_dir("entry-file-supplied-source");
+        write_file(
+            &dir.join("app.py"),
+            r#"from typing import Final
+
+class Page:
+    tstring_language: Final = "html"
+"#,
+        );
+        write_file(
+            &dir.join("helper.py"),
+            r#"from typing import Annotated
+from string.templatelib import Template
+from app import Page
+
+def render(template: Annotated[Template, Page()]) -> None: ...
+"#,
+        );
+
+        // The editor buffer for app.py changed the marker's language without saving.
+        let source = r#"from typing import Final
+from helper import render
+
+class Page:
+    tstring_language: Final = "yaml"
+
+render(t"name: {name}")
+"#;
+        let mut parser = TemplateStringParser::new().unwrap();
+        let templates = parser
+            .find_template_strings_in_file(source, &dir.join("app.py"))
+            .unwrap();
+
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].language, Some("yaml".to_string()));
+    }
+
+    #[test]
+    fn test_module_cache_is_cleared_between_parses() {
         let dir = parser_test_dir("cycle-state-reset");
         fs::write(
             dir.join("helper.py"),
