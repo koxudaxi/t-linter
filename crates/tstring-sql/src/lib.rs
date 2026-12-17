@@ -241,6 +241,14 @@ impl SlotKind {
     /// The tokens the interpolation may become, tried in order: a template is reported
     /// only when the SQL rejects every one of them where the interpolation is. Nothing
     /// comes last: a slot is tried as nothing only where the SQL rejects it.
+    /// Whether the interpolation is passed as a value, which may also be written as a literal.
+    fn is_value(self) -> bool {
+        matches!(
+            self,
+            Self::Value | Self::ValueOrNumber | Self::ValueOrString | Self::ValueOrLiteral
+        )
+    }
+
     fn stand_ins(self) -> &'static [StandIn] {
         match self {
             Self::Value => &[StandIn::Parameter],
@@ -830,6 +838,8 @@ struct Slot<'a> {
     kind: SlotKind,
     /// The stand-in name, or `None` when the stand-in is not a name.
     name: Option<String>,
+    /// Whether the slot is written as the dialect's parameter, not glued to a name.
+    parameter: bool,
 }
 
 impl Slot<'_> {
@@ -873,7 +883,8 @@ impl<'a> RenderedSql<'a> {
                     let index = interpolation.interpolation_index;
                     let kind = grammar.slot_kind(slots.get(index).copied().unwrap_or_default());
                     let choice = choices.get(&index).copied().unwrap_or(0);
-                    let (stand_in, name) = match kind.stand_ins()[choice] {
+                    let chosen = kind.stand_ins()[choice];
+                    let (stand_in, name) = match chosen {
                         StandIn::Name => {
                             let name = format!("{name_prefix}_{index}_");
                             (name.clone(), Some(name))
@@ -906,10 +917,12 @@ impl<'a> RenderedSql<'a> {
                     };
                     text.push_str(&stand_in);
                     char_len += stand_in.chars().count();
+                    let parameter = chosen == StandIn::Parameter && name.is_none();
                     Some(Slot {
                         interpolation,
                         kind,
                         name,
+                        parameter,
                     })
                 }
             };
@@ -1046,29 +1059,33 @@ impl<'a> RenderedSql<'a> {
             _ => (String::new(), String::new()),
         };
         let sql = format!("{host}{}{tail}", self.text);
-        // A bound parameter is an expression, which fits in parentheses wherever SQL takes
-        // it, while libpg_query also takes `$1` where PostgreSQL takes only a constant, as
-        // normalized queries write it, such as `SET x = $1` or `PASSWORD $1`. A parameter
-        // glued to a name is part of the name. A failure with parentheses is at no token of
-        // the SQL.
+        // A bound parameter is an expression, which fits in a cast wherever SQL takes it,
+        // while libpg_query also takes `$1` where PostgreSQL takes only a constant, as
+        // normalized queries write it, such as `SET x = $1`, `PASSWORD $1` or `id $1`, a
+        // typed literal. Grouping parentheses would not do: `id ($1)` calls `id`. A
+        // parameter glued to a name is part of the name. A failure in a cast is at no token
+        // of the SQL.
         let parsed = exact_parser(&sql).and_then(|statement_count| {
-            if !self.slots().any(|(_, slot)| slot.kind == SlotKind::Value) {
+            if !self
+                .slots()
+                .any(|(_, slot)| slot.parameter && slot.kind.is_value())
+            {
                 return Ok(statement_count);
             }
-            let in_parentheses = self
+            let in_casts = self
                 .pieces
                 .iter()
                 .map(|piece| {
                     let text = self.rendered_text(piece.start, piece.end);
                     match &piece.slot {
-                        Some(slot) if slot.kind == SlotKind::Value && slot.name.is_none() => {
-                            format!("({text})")
+                        Some(slot) if slot.parameter && slot.kind.is_value() => {
+                            format!("CAST({text} AS text)")
                         }
                         _ => text,
                     }
                 })
                 .collect::<String>();
-            exact_parser(&format!("{host}{in_parentheses}{tail}"))
+            exact_parser(&format!("{host}{in_casts}{tail}"))
                 .map(|_| statement_count)
                 .map_err(|(message, _)| (message, None))
         });
@@ -1464,13 +1481,10 @@ impl<'a> RenderedSql<'a> {
             && source == slot.source()
         {
             match slot.kind {
-                SlotKind::Value
-                | SlotKind::ValueOrNumber
-                | SlotKind::ValueOrString
-                | SlotKind::ValueOrLiteral => message.push_str(", which is passed as a value"),
+                kind if kind.is_value() => message.push_str(", which is passed as a value"),
                 SlotKind::Literal => message.push_str(", which is passed as a literal"),
                 SlotKind::Identifier => message.push_str(", which is passed as an identifier"),
-                SlotKind::Fragment | SlotKind::Call | SlotKind::Element | SlotKind::Unknown => {}
+                _ => {}
             }
         }
     }
