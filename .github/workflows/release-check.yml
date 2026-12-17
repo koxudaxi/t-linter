@@ -77,6 +77,17 @@ jobs:
         with:
           lookup-only: ${{ github.event_name != 'pull_request' }}
 
+      # maturin-action pulls the image without retrying; a flaky registry read
+      # failed the job before, so pull it here with retries first.
+      - name: Pull manylinux image
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          for attempt in 1 2 3; do
+            docker pull quay.io/pypa/manylinux_2_28_x86_64:latest && exit 0
+            sleep $((attempt * 5))
+          done
+          exit 1
+
       - name: Build wheel (Linux manylinux)
         if: ${{ matrix.os == 'linux' }}
         uses: PyO3/maturin-action@v1

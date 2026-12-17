@@ -14,6 +14,12 @@ on:
       - 'zensical.toml'
       - 'scripts/build_llms_txt.py'
 
+# Cancel superseded runs of a pull request. Other runs get their own group,
+# so every push to main runs to the end.
+concurrency:
+  group: llms-txt-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
