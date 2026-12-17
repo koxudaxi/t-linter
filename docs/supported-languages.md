@@ -126,7 +126,9 @@ Supported dialects: `generic` (default), `postgresql` (or `postgres`), `mysql`,
 `sqlite`, `mssql`, `snowflake`, `bigquery`, `duckdb`, `redshift`,
 `clickhouse`, `hive`, `ansi`, `databricks`, `spark` (or `sparksql`), `oracle`,
 and `teradata`. Names are case-insensitive. An unknown name is a configuration
-error.
+error. The `postgresql` dialect also takes `DO` blocks, such as
+`DO $$ ... $$` and `DO LANGUAGE plpgsql $$ ... $$`; an interpolation in the
+block is inside its string.
 
 Without a library, t-linter does not know whether an interpolation is a
 parameter, a literal, a name or a parenthesized subquery, so it accepts any of

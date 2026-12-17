@@ -1356,6 +1356,58 @@ fn check_psycopg_literal_in_an_object_name_position_reports_the_interpolation() 
 }
 
 #[test]
+fn check_psycopg_do_blocks_parse_as_statements() {
+    let dir = test_dir("psycopg-sql-do");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import sql
+
+conn = psycopg.connect("dbname=app")
+conn.execute(t"DO $$ BEGIN RAISE NOTICE 'hi'; END $$")
+conn.execute(t"DO LANGUAGE plpgsql $$ BEGIN PERFORM {n}; END $$")
+sql.as_string(t"DO $$ BEGIN PERFORM {n}; END $$ LANGUAGE plpgsql")
+sql.as_string(t"DO {code}")
+conn.execute(t"DO $$ BEGIN NULL; END $$; SELECT {n}")
+conn.execute(t"DO $$ BEGIN NULL; END $$ SELECT 1")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (6, "sql-interpolation-in-quotes", "error"),
+            (9, "sql-multi-statement", "error"),
+            (10, "embedded-parse-error", "error"),
+        ],
+        "{stdout}"
+    );
+    assert_eq!(
+        json["diagnostics"][2]["message"],
+        "Expected: end of statement, found: SELECT"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_sql_dialect_config_selects_the_parser_dialect() {
     let cases = [
         // (pyproject [tool.t-linter.sql] body, template, parse errors)

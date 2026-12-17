@@ -10,7 +10,7 @@ use std::fmt;
 use std::ops::ControlFlow;
 use std::str::FromStr;
 
-use sqlparser::ast::{Expr, Ident, InTarget, Spanned, Visit, Visitor};
+use sqlparser::ast::{Expr, Ident, InTarget, Spanned, Statement, Visit, Visitor};
 use sqlparser::dialect::{
     AnsiDialect, BigQueryDialect, ClickHouseDialect, DatabricksDialect, Dialect, DuckDbDialect,
     GenericDialect, HiveDialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect,
@@ -149,6 +149,12 @@ impl SqlDialect {
     /// an object name; the generic dialect is any of them.
     fn takes_string_object_names(self) -> bool {
         self != Self::PostgreSql
+    }
+
+    /// Whether the dialect takes PostgreSQL's `DO`, which `sqlparser` 0.64 lacks and later
+    /// releases parse in the PostgreSQL dialect only.
+    fn takes_do(self) -> bool {
+        self == Self::PostgreSql
     }
 }
 
@@ -742,7 +748,7 @@ impl<'a> RenderedSql<'a> {
                 dialect,
                 tokens,
                 &significant_spans,
-                Parser::parse_statements,
+                |parser| parse_statements(parser, self.dialect),
                 Vec::len,
             ),
             Grammar::Expressions => self.parse_tokens(
@@ -1200,6 +1206,61 @@ fn next_token(token_index: usize) -> SourcePosition {
         token_index: token_index + 1,
         offset: 0,
     }
+}
+
+/// The statements of the SQL, as [`Parser::parse_statements`] parses them, with `None` for
+/// each `DO` in a dialect that takes it.
+fn parse_statements(
+    parser: &mut Parser<'_>,
+    dialect: SqlDialect,
+) -> Result<Vec<Option<Statement>>, ParserError> {
+    let mut statements = Vec::new();
+    let mut delimited = true;
+    loop {
+        while parser.consume_token(&Token::SemiColon) {
+            delimited = true;
+        }
+        match &parser.peek_token_ref().token {
+            Token::EOF => break,
+            Token::Word(word) if !delimited && word.keyword == Keyword::END => break,
+            _ if !delimited => {
+                return parser.expected_ref("end of statement", parser.peek_token_ref());
+            }
+            _ => {}
+        }
+        statements.push(if dialect.takes_do() && parser.parse_keyword(Keyword::DO) {
+            parse_do_options(parser)?;
+            None
+        } else {
+            Some(parser.parse_statement()?)
+        });
+        delimited = false;
+    }
+    Ok(statements)
+}
+
+/// The options of PostgreSQL's `DO` after the keyword: the code, a string, and `LANGUAGE`
+/// with a name or a string, in any order, at least one.
+fn parse_do_options(parser: &mut Parser<'_>) -> Result<(), ParserError> {
+    for options in 0.. {
+        let language = parser.parse_keyword(Keyword::LANGUAGE);
+        match parser.peek_token_ref().token {
+            Token::SingleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_) => {
+                parser.next_token();
+            }
+            _ if language => {
+                parser.parse_identifier()?;
+            }
+            _ if options == 0 => {
+                return parser.expected_ref("string literal", parser.peek_token_ref());
+            }
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 /// Splits `sqlparser`'s ` at Line: L, Column: C` suffix off a message.
@@ -1703,6 +1764,80 @@ mod tests {
         ] {
             assert_eq!(check(&[T(sql)], dialect, &[]), Ok(Some(1)), "{dialect}");
         }
+    }
+
+    #[test]
+    fn postgresql_do_blocks_are_statements() {
+        for (sql, count) in [
+            ("DO $$ BEGIN RAISE NOTICE 'hi'; END $$", 1),
+            ("DO $body$ BEGIN PERFORM $$x$$; END $body$;", 1),
+            ("DO LANGUAGE plpgsql $$ BEGIN NULL; END $$", 1),
+            ("DO $$ BEGIN NULL; END $$ LANGUAGE plpgsql", 1),
+            ("DO LANGUAGE 'plpgsql' 'BEGIN RAISE NOTICE ''hi''; END'", 1),
+            ("DO E'BEGIN NULL; END'", 1),
+            ("DO $$ BEGIN NULL; END $$; SELECT 1", 2),
+            (
+                "SELECT 1;\nDO $$ BEGIN NULL; END $$;\nDO $$ BEGIN NULL; END $$",
+                3,
+            ),
+        ] {
+            assert_eq!(
+                check(&[T(sql)], SqlDialect::PostgreSql, &[]),
+                Ok(Some(count)),
+                "{sql}"
+            );
+        }
+        for (sql, message) in [
+            ("DO", "Expected: string literal, found: EOF"),
+            ("DO 1", "Expected: string literal, found: 1"),
+            (
+                "DO $$ BEGIN NULL; END $$ SELECT 1",
+                "Expected: end of statement, found: SELECT",
+            ),
+            (
+                "DO $$ BEGIN NULL; END $$ LANGUAGE",
+                "Expected: identifier, found: EOF",
+            ),
+        ] {
+            assert_eq!(
+                error(&[T(sql)], SqlDialect::PostgreSql, &[]).0,
+                message,
+                "{sql}"
+            );
+        }
+        // Later `sqlparser` releases take `DO` in the PostgreSQL dialect only.
+        let (message, _) = error(&[T("DO $$ BEGIN NULL; END $$")], SqlDialect::Generic, &[]);
+        assert_eq!(message, "Expected: an SQL statement, found: DO");
+
+        // The code is a string: an interpolation in it is part of the string.
+        let code = [T("DO "), S("{code}")];
+        assert_eq!(
+            check(&code, SqlDialect::PostgreSql, &[SlotKind::Literal]),
+            Ok(Some(1))
+        );
+        let (message, _) = error(&code, SqlDialect::PostgreSql, &[SlotKind::Value]);
+        assert_eq!(
+            message,
+            "Expected: string literal, found: {code}, which is passed as a value"
+        );
+        let parsed = check_template_with_slots(
+            &template(&[
+                T("DO $$ BEGIN PERFORM "),
+                S("{x}"),
+                T("; END $$; SELECT "),
+                S("{y}"),
+            ]),
+            SqlDialect::PostgreSql,
+            &[SlotKind::Value, SlotKind::Value],
+            SqlShape::Statement,
+        );
+        assert_eq!(
+            parsed.map(|parsed| parsed.map(|parsed| (
+                parsed.statement_count,
+                parsed.enclosing_tokens.into_iter().collect::<Vec<_>>()
+            ))),
+            Ok(Some((2, vec![(0, EnclosingToken::DollarQuotedString)])))
+        );
     }
 
     #[test]
