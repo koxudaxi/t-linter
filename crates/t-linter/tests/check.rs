@@ -1925,7 +1925,17 @@ tstring(t"a = = {user_id}")
 
 #[test]
 fn check_sqlalchemy_clauses_and_statements_composed_from_them_are_not_reported() {
+    for dialect in ["generic", "sqlite", "postgresql", "mysql"] {
+        check_sqlalchemy_composition_in(dialect);
+    }
+}
+
+fn check_sqlalchemy_composition_in(dialect: &str) {
     let dir = test_dir("sqlalchemy-composition");
+    write_file(
+        &dir.join("pyproject.toml"),
+        &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+    );
     write_file(
         &dir.join("query.py"),
         r#"from sqlalchemy import column, func, text, tstring
@@ -1955,6 +1965,20 @@ tstring(t"{head} FROM users WHERE id = {uid}")
 tstring(t"SELECT {func.count()} OVER (ORDER BY id) FROM users")
 tstring(t"SELECT * FROM users WHERE name IS {None}")
 
+from_users = tstring(t"FROM users u JOIN orders o ON o.uid = u.id WHERE u.active = {True}")
+tstring(t"SELECT count(*) {from_users}")
+tstring(t"SELECT u.id {from_users} LIMIT {n}")
+recent = tstring(t"WITH recent AS (SELECT id FROM users WHERE id > {n})")
+insert_head = tstring(t"INSERT INTO users (id, name)")
+tstring(t"{insert_head} VALUES ({uid}, {n})")
+update_head = tstring(t"UPDATE users")
+tstring(t"{update_head} SET name = {n} WHERE id = {uid}")
+upsert = tstring(t"ON CONFLICT (id) DO UPDATE SET name = excluded.name")
+tstring(t"INSERT INTO users (id, name) VALUES ({uid}, {n}) {upsert}")
+on_duplicate = tstring(t"ON DUPLICATE KEY UPDATE name = VALUES(name)")
+returning = tstring(t"RETURNING id")
+window = tstring(t"OVER (PARTITION BY u.active ORDER BY u.id)")
+
 
 def build(where, limit):
     return tstring(t"SELECT id FROM users {where} {limit}")
@@ -1966,8 +1990,8 @@ def build(where, limit):
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(json["summary"]["templates_scanned"], 19);
-    assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
+    assert_eq!(json["summary"]["templates_scanned"], 32);
+    assert_eq!(json["summary"]["diagnostics"], 0, "{dialect}: {stdout}");
 
     let _ = fs::remove_dir_all(dir);
 }

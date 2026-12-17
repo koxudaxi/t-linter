@@ -234,7 +234,7 @@ it:
 | A call of `text()`, `tstring()`, `literal_column()`, `TextClause()` or `TString()` from `sqlalchemy`, `sqlalchemy.sql`, `sqlalchemy.sql.expression` or `sqlalchemy.sql.elements` | its SQL text as written | anything: a template with such an interpolation reports no parse error |
 | A call through `func`, such as `{func.count(User.id)}` | a function call | a function call, which `OVER`, `FILTER` or `WITHIN GROUP` may follow |
 | Any other call into `sqlalchemy`, such as `{column('id')}`, `{select(...)}`, `{bindparam(...)}` or `{null()}`, or a Python literal, such as `{5}`, `{'a'}` or `{None}` | the SQL the element renders, or a bound parameter | a value, a name, `NULL`, or a parenthesized subquery or list |
-| Anything else, such as `{user_id}`, `{User.id}`, `{where}` or `{build_filter()}` | a bound parameter, or the SQL of the element it holds, which may be `text()` or `tstring()` | what the row above parses as or, where the template is a statement, SQL text that starts the query, as in `{base} WHERE ...`, continues it, as in `... FROM users u {joins} {where}`, or is empty |
+| Anything else, such as `{user_id}`, `{User.id}`, `{where}` or `{build_filter()}` | a bound parameter, or the SQL of the element it holds, which may be `text()` or `tstring()` | what the row above parses as or, where the template is a statement, SQL text that starts the query or an `UPDATE`, as in `{base} WHERE ...` or `{head} SET ...`, continues it, as in `... FROM users u {joins} {where}`, or is empty |
 
 So `tstring(t"SELEC * FROM {column('q')}")` reports `SELEC`, while
 `tstring(t"SELECT u.id FROM users u {joins} {where} {limit}")` is valid for
@@ -247,12 +247,16 @@ A `tstring(...)` may be executed, embedded in another construct, such as
 `.select_from(tstring(...))`, or interpolated into another template, and the
 call does not show which. So a SQLAlchemy template is valid when it parses as
 statements or as a clause: expressions such as a condition, `ORDER BY` items,
-`FROM` items with their joins, or a clause that continues a query and starts
-with its keyword, such as `WHERE ...`, `AND ...`, `JOIN ...`, `ON ...`,
-`ORDER BY ...`, `DESC`, `LIMIT ...`, `UNION ...`, `SET ...`, `VALUES ...` or
-`, column`. A misspelt keyword, such as `WHER ...`, starts no clause. When the
-template parses as none of these, the error is the one it has as the clause
-its first keyword starts, else as a statement.
+`FROM` items with their joins, a clause that continues a query and starts
+with its keyword, such as `FROM ...`, `WHERE ...`, `AND ...`, `JOIN ...`,
+`ON ...`, `ORDER BY ...`, `DESC`, `LIMIT ...`, `UNION ...`, `SET ...`,
+`VALUES ...`, `ON CONFLICT ...`, `ON DUPLICATE KEY UPDATE ...`,
+`RETURNING ...`, `DISTINCT ...`, `OVER (...)` or `, column`, or the head of a
+statement that SQL after it completes, such as `WITH recent AS (...)`,
+`EXPLAIN ...`, `INSERT INTO users (id, name)` or `UPDATE users`. A misspelt
+keyword, such as `WHER ...`, starts no clause. When the template parses as
+none of these, the error is the farthest one it has as a clause its first
+keyword starts, else the one it has as a statement.
 
 SQLAlchemy templates report:
 

@@ -203,8 +203,8 @@ pub enum SlotKind {
     /// follow.
     Call,
     /// Anything [`SlotKind::Unknown`] may be, or, in statements, SQL text that starts a
-    /// query, continues the statement where it is, or is empty, such as a variable that
-    /// may hold a query builder's raw SQL.
+    /// query or an `UPDATE`, continues the statement where it is, or is empty, such as a
+    /// variable that may hold a query builder's raw SQL.
     Element,
     /// Not known: a parameter, a literal, a name, `NULL`, or a parenthesized subquery or
     /// list, such as an element a query builder renders.
@@ -229,6 +229,7 @@ impl SlotKind {
                 StandIn::String,
                 StandIn::Select,
                 StandIn::Query,
+                StandIn::Update,
                 StandIn::Subquery,
                 StandIn::Null,
                 StandIn::Nothing,
@@ -252,9 +253,10 @@ pub enum SqlShape {
     #[default]
     Statement,
     /// A statement, or a clause embedded in one: expressions, such as a condition or a
-    /// column list without aliases, `ORDER BY` items, `FROM` items with their joins, or a
-    /// clause that continues a query, such as `WHERE ...` or `AND ...`, when its first
-    /// token is the keyword that starts it.
+    /// column list without aliases, `ORDER BY` items, `FROM` items with their joins, a
+    /// clause that continues a query, such as `WHERE ...` or `AND ...`, or the head of a
+    /// statement that the SQL after it completes, such as `WITH ... AS (...)`, when its
+    /// first token is the keyword that starts it.
     StatementOrClause,
 }
 
@@ -271,8 +273,14 @@ impl SqlShape {
                 Grammar::After(Host::Join),
                 Grammar::After(Host::Update),
                 Grammar::After(Host::Insert),
+                Grammar::After(Host::InsertedRow),
+                Grammar::After(Host::Select),
                 Grammar::After(Host::SelectList),
+                Grammar::After(Host::Call),
                 Grammar::Statements,
+                Grammar::Before(Tail::Query),
+                Grammar::Before(Tail::Row),
+                Grammar::Before(Tail::Set),
                 Grammar::Expressions,
                 Grammar::OrderByItems,
                 Grammar::FromItems,
@@ -356,12 +364,17 @@ enum Grammar {
     /// Statements after the host query's tokens, such as `WHERE ...` after
     /// `SELECT 1 FROM t`; only for SQL whose first token continues the host.
     After(Host),
+    /// Statements before the tail's tokens, such as `WITH t AS (...)` before `SELECT 1`;
+    /// only for SQL whose first token starts a statement the tail completes. A failure
+    /// may name a tail token, so it is never reported.
+    Before(Tail),
 }
 
 impl Grammar {
     fn fits_start(self, first_token: Option<&Token>) -> bool {
         match self {
             Self::After(host) => first_token.is_some_and(|token| host.continues_with(token)),
+            Self::Before(tail) => first_token.is_some_and(|token| tail.completes(token)),
             _ => true,
         }
     }
@@ -389,7 +402,10 @@ enum Host {
     Join,
     Update,
     Insert,
+    InsertedRow,
+    Select,
     SelectList,
+    Call,
 }
 
 impl Host {
@@ -401,7 +417,10 @@ impl Host {
             Self::Join => "SELECT 1 FROM t_linter_host JOIN t_linter_host_2",
             Self::Update => "UPDATE t_linter_host",
             Self::Insert => "INSERT INTO t_linter_host",
+            Self::InsertedRow => "INSERT INTO t_linter_host VALUES (1)",
+            Self::Select => "SELECT",
             Self::SelectList => "SELECT 1",
+            Self::Call => "SELECT t_linter_host()",
         }
     }
 
@@ -439,19 +458,64 @@ impl Host {
             Self::Join => matches!(keyword, Keyword::ON | Keyword::USING),
             Self::Update => keyword == Keyword::SET,
             Self::Insert => matches!(keyword, Keyword::VALUES | Keyword::DEFAULT),
-            Self::SelectList => false,
+            // `ON CONFLICT ...`, `ON DUPLICATE KEY UPDATE ...`.
+            Self::InsertedRow => matches!(keyword, Keyword::ON | Keyword::RETURNING),
+            Self::Select => keyword == Keyword::DISTINCT,
+            Self::SelectList => keyword == Keyword::FROM,
+            Self::Call => matches!(keyword, Keyword::OVER | Keyword::FILTER | Keyword::WITHIN),
         }
     }
 
     /// The host's tokens, which have no location, so errors point into the template.
     fn tokens(self, dialect: &dyn Dialect) -> Vec<TokenWithSpan> {
-        Tokenizer::new(dialect, self.sql())
-            .tokenize()
-            .expect("host queries tokenize")
-            .into_iter()
-            .map(TokenWithSpan::wrap)
-            .collect()
+        unlocated_tokens(dialect, self.sql())
     }
+}
+
+/// SQL that completes the head of a statement, such as a query after a `WITH` clause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Tail {
+    Query,
+    Row,
+    Set,
+}
+
+impl Tail {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Query => "SELECT 1",
+            Self::Row => "VALUES (1)",
+            Self::Set => "SET t_linter_tail = 1",
+        }
+    }
+
+    /// Whether the tail completes a statement starting with `token`: `WITH ...` or
+    /// `EXPLAIN ...` before a query, `INSERT INTO t (a, b)` before its rows, and
+    /// `UPDATE t` before `SET`.
+    fn completes(self, token: &Token) -> bool {
+        let Token::Word(word) = token else {
+            return false;
+        };
+        match self {
+            Self::Query => matches!(word.keyword, Keyword::WITH | Keyword::EXPLAIN),
+            Self::Row => matches!(word.keyword, Keyword::INSERT | Keyword::REPLACE),
+            Self::Set => word.keyword == Keyword::UPDATE,
+        }
+    }
+
+    fn tokens(self, dialect: &dyn Dialect) -> Vec<TokenWithSpan> {
+        unlocated_tokens(dialect, self.sql())
+    }
+}
+
+/// The tokens of `sql`, which is valid SQL in every dialect, without locations.
+fn unlocated_tokens(dialect: &dyn Dialect, sql: &str) -> Vec<TokenWithSpan> {
+    Tokenizer::new(dialect, sql)
+        .tokenize()
+        .expect("t-linter's SQL tokenizes")
+        .into_iter()
+        .map(TokenWithSpan::wrap)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -470,6 +534,8 @@ enum StandIn {
     Select,
     /// `SELECT 1 FROM t`, which a clause may follow.
     Query,
+    /// `UPDATE t`, which `SET` follows.
+    Update,
     /// Nothing, for SQL text that is empty or that the statement goes on with.
     Nothing,
 }
@@ -496,15 +562,17 @@ pub fn check_template_with_profile(
 /// Each slot becomes a token of its kind: a value the dialect's bound parameter, a literal
 /// a number or a string, an identifier or a fragment a name, a call a call of a name, an
 /// unknown slot any of these, a parenthesized subquery or `NULL`, and an element slot
-/// any token an unknown slot may be or, in statements, a query head or nothing. Where the
-/// SQL is rejected, a slot whose kind allows several tokens tries its next one, each once:
-/// a slot the error points at, or any slot when it points at none, as when the parser
-/// abandons a reading that a slot broke and reports where another reading fails. A try is
-/// kept when the SQL parses farther, so the template is reported only when the tries find
-/// no fitting tokens, with the error of the first rendering that got farthest.
+/// any token an unknown slot may be or, in statements, a query or `UPDATE` head or
+/// nothing. Where the SQL is rejected, a slot whose kind allows several tokens tries its
+/// next one, each once: a slot the error points at, or any slot when it points at none, as
+/// when the parser abandons a reading that a slot broke and reports where another reading
+/// fails. A try is kept when the SQL parses farther, so the template is reported only when
+/// the tries find no fitting tokens, with the error of the first rendering that got
+/// farthest.
 ///
 /// The SQL is valid when it follows one of the `shape`'s grammars; when it follows none,
-/// the error is the one it has as the clause its first token starts, else as a statement.
+/// the error is the farthest one it has as a clause its first token starts, else the one
+/// it has as statements.
 ///
 /// Returns what the parse shows, or `None` when the SQL cannot be checked: it does not
 /// parse but the template has a [`SlotKind::Fragment`] slot, which may supply any SQL, or
@@ -532,7 +600,9 @@ pub fn check_template_with_slots(
         let parsed = sql.parse(parser_dialect.as_ref(), grammar);
         (sql, parsed)
     };
-    let mut statement_failure = None;
+    // The failure to report: the farthest as a clause the first token starts, else as
+    // statements.
+    let mut reported: Option<(RenderedSql<'_>, ParseFailure)> = None;
     for grammar in shape
         .grammars()
         .iter()
@@ -560,9 +630,17 @@ pub fn check_template_with_slots(
                 _ => {}
             }
         }
-        statement_failure.get_or_insert(best);
+        match (grammar, &reported) {
+            (Grammar::After(_) | Grammar::Statements, None) => reported = Some(best),
+            (Grammar::After(_), Some((sql, failure)))
+                if best.0.progress(&best.1) > sql.progress(failure) =>
+            {
+                reported = Some(best);
+            }
+            _ => {}
+        }
     }
-    let (sql, failure) = statement_failure.expect("every shape tries statements");
+    let (sql, failure) = reported.expect("every shape tries statements");
     if sql.has_fragment() {
         return Ok(None);
     }
@@ -683,6 +761,7 @@ impl<'a> RenderedSql<'a> {
                         }
                         StandIn::Select => ("SELECT 1".to_string(), None),
                         StandIn::Query => ("SELECT 1 FROM t_linter_query".to_string(), None),
+                        StandIn::Update => ("UPDATE t_linter_query".to_string(), None),
                         StandIn::Nothing => (String::new(), None),
                     };
                     text.push_str(&stand_in);
@@ -737,14 +816,19 @@ impl<'a> RenderedSql<'a> {
             .map(|token| token.span)
             .collect::<Vec<_>>();
         let enclosing_tokens = self.enclosing_tokens(&tokens);
-        let host = match grammar {
-            Grammar::After(host) => host.tokens(dialect),
-            _ => Vec::new(),
+        let (host, tail) = match grammar {
+            Grammar::After(host) => (host.tokens(dialect), Vec::new()),
+            Grammar::Before(tail) => (Vec::new(), tail.tokens(dialect)),
+            _ => (Vec::new(), Vec::new()),
         };
-        let tokens = host.into_iter().chain(tokens).collect::<Vec<_>>();
+        let tokens = host
+            .into_iter()
+            .chain(tokens)
+            .chain(tail)
+            .collect::<Vec<_>>();
         // A clause counts as one statement.
         let parsed = match grammar {
-            Grammar::Statements | Grammar::After(_) => self.parse_tokens(
+            Grammar::Statements | Grammar::After(_) | Grammar::Before(_) => self.parse_tokens(
                 dialect,
                 tokens,
                 &significant_spans,
@@ -1504,6 +1588,24 @@ mod tests {
             &[T("VALUES ("), S("{a}"), T(", "), S("{b}"), T(")")],
             &[T(", u.name")],
             &[T("-- only active users\nWHERE u.active = 1")],
+            &[
+                T("FROM users u JOIN orders o ON o.uid = u.id WHERE u.id = "),
+                S("{uid}"),
+            ],
+            &[T("FROM users")],
+            &[T("ON CONFLICT (id) DO UPDATE SET name = excluded.name")],
+            &[T("ON DUPLICATE KEY UPDATE name = VALUES(name)")],
+            &[T("RETURNING id")],
+            &[T("DISTINCT u.id")],
+            &[T("OVER (PARTITION BY u.id ORDER BY u.created)")],
+            // The head of a statement that the SQL after it completes.
+            &[
+                T("WITH recent AS (SELECT id FROM users WHERE id > "),
+                S("{n}"),
+                T(")"),
+            ],
+            &[T("INSERT INTO users (id, name)")],
+            &[T("UPDATE users")],
         ];
         for dialect in [
             SqlDialect::Generic,
@@ -1525,6 +1627,10 @@ mod tests {
         }
         // A statement is no clause.
         assert!(check(&[T("WHERE x = 1")], SqlDialect::Generic, &[]).is_err());
+        assert_eq!(
+            clause(&[T("EXPLAIN QUERY PLAN")], SqlDialect::Sqlite, &[]),
+            Ok(Some(1))
+        );
 
         // A misspelt keyword starts no clause, so the SQL is reported as a statement.
         for (sql, found) in [
@@ -1534,6 +1640,7 @@ mod tests {
             ("AN active = 1", "AN"),
             ("ODER BY id", "ODER"),
             ("JION users u2 ON u2.id = u.id", "JION"),
+            ("WIHT recent AS (SELECT 1)", "WIHT"),
         ] {
             let (message, _) = clause_error(&[T(sql)], SqlDialect::Generic, &[]);
             assert_eq!(
@@ -1553,6 +1660,33 @@ mod tests {
         let (message, span) = clause_error(&[T("AND active =")], SqlDialect::Generic, &[]);
         assert_eq!(message, "Expected: an expression, found: EOF");
         assert_eq!(span, SourceSpan::between(position(0, 11), position(0, 12)));
+        // Of the clauses a keyword starts, the one that got farthest: `ON` after a join
+        // stops at `DO`.
+        let (message, _) = clause_error(
+            &[T("ON CONFLICT (id) DO NOTHNG")],
+            SqlDialect::PostgreSql,
+            &[],
+        );
+        assert_eq!(message, "Expected: UPDATE, found: NOTHNG");
+
+        // The head of a statement reports its error as a statement, never naming the SQL
+        // that completes it.
+        let (message, span) = clause_error(
+            &[T("INSERT INTO users (id, name")],
+            SqlDialect::Generic,
+            &[],
+        );
+        assert_eq!(message, "Expected: ), found: EOF");
+        assert_eq!(span, SourceSpan::between(position(0, 23), position(0, 27)));
+        let (message, _) = clause_error(
+            &[T("WITH recent AS (SELEC id FROM users)")],
+            SqlDialect::Generic,
+            &[],
+        );
+        assert_eq!(
+            message,
+            "Expected: SELECT, VALUES, or a subquery in the query body, found: SELEC"
+        );
     }
 
     #[test]
@@ -1581,6 +1715,7 @@ mod tests {
             &[S("{base}"), T(" WHERE id = 1")],
             &[S("{head}"), T(" FROM t WHERE id = 1")],
             &[S("{base}"), T(" JOIN u ON u.id = t.id WHERE t.id = 1")],
+            &[S("{head}"), T(" SET name = 1 WHERE id = 1")],
         ] {
             assert_eq!(
                 clause(parts, SqlDialect::Generic, &slots),
