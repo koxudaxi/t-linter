@@ -4,21 +4,29 @@
 Each case under tests/sql_conformance/<library>/ starts with two lines:
 
     # expect: rule:severity, ...
-    # runtime: raises | runs
+    # runtime: raises | runs | raises on the server
 
 The Rust runner checks that t-linter reports exactly those rules at those severities,
 among its SQL rules and SQL parse errors (embedded-parse-error), with the library
-folder's pyproject.toml. The Python runner runs the case, then hands
-what it built to the library, or calls the case's run() when the call that receives the
-template decides what the library makes of it, and checks that the library raises or
-runs as stated; an exception from the case's own code fails the case. An error means
-the code always fails, so a case expecting one must raise; a warning flags code that
-fails only for some values, and its case states which.
+folder's pyproject.toml. The Python runner runs the case, then hands what it built (the
+library's TEMPLATE or STATEMENT) to the library, or calls the case's run() when the call
+that receives the template decides what the library makes of it, and checks that the
+library raises or runs as stated; an exception from the case's own code, or a case with
+neither, fails the case. An error means the code always fails, so a case expecting one
+must raise; a warning flags code that fails only for some values, and its case states
+which.
+
+No database server runs. SQLAlchemy cases execute on an in-memory SQLite database, so
+their runtime is SQLite's. psycopg cases run only psycopg's side: execute() turning a
+TEMPLATE into a query and its parameters, or run()'s calls into psycopg.sql, which write
+the SQL. What PostgreSQL then does is not checked: a case that it rejects states
+"raises on the server", which checks only that psycopg's side runs.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import importlib
 import json
 import os
@@ -35,32 +43,42 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 CASES_ROOT = ROOT / "tests" / "sql_conformance"
 
 
-def run_psycopg(namespace: dict[str, object]) -> None:
-    from psycopg import sql
+def run_psycopg(template: object) -> None:
+    # What execute() does before it sends anything to PostgreSQL.
+    from psycopg._queries import PostgresQuery
+    from psycopg.adapt import Transformer
 
-    sql.as_string(namespace["TEMPLATE"])
+    PostgresQuery(Transformer()).convert(template, None)
 
 
-def run_sqlalchemy(namespace: dict[str, object]) -> None:
+def run_sqlalchemy(statement: object) -> None:
     import sqlalchemy
 
     with sqlalchemy.create_engine("sqlite://").connect() as connection:
-        connection.execute(namespace["STATEMENT"])
+        connection.execute(statement)
 
 
 @dataclass(frozen=True)
 class Library:
     name: str
-    run: Callable[[dict[str, object]], None]
+    # The name a case gives what it hands to the library.
+    built: str
+    run: Callable[[object], None]
+    # Whether run() reaches the database, so a case's runtime is the database's too.
+    reaches_database: bool
 
 
 LIBRARIES = {
     library.name: library
     for library in (
-        Library(name="psycopg", run=run_psycopg),
-        Library(name="sqlalchemy", run=run_sqlalchemy),
+        Library(name="psycopg", built="TEMPLATE", run=run_psycopg, reaches_database=False),
+        Library(
+            name="sqlalchemy", built="STATEMENT", run=run_sqlalchemy, reaches_database=True
+        ),
     )
 }
+
+RUNTIMES = {"raises", "runs", "raises on the server"}
 
 
 @dataclass(frozen=True)
@@ -68,11 +86,16 @@ class Case:
     path: pathlib.Path
     # (rule, severity) pairs.
     expected: frozenset[tuple[str, str]]
-    raises: bool
+    runtime: str
     source: str
 
+    @property
+    def raises(self) -> bool:
+        # A case the server rejects runs on the library's side.
+        return self.runtime == "raises"
 
-def read_cases(cases_dir: pathlib.Path) -> list[Case]:
+
+def read_cases(library: Library, cases_dir: pathlib.Path) -> list[Case]:
     cases: list[Case] = []
     for path in sorted(cases_dir.glob("*.py")):
         source = path.read_text()
@@ -80,8 +103,14 @@ def read_cases(cases_dir: pathlib.Path) -> list[Case]:
         if not expect_line.startswith("# expect:"):
             raise SystemExit(f"{path}: first line must be '# expect: rule:severity, ...'")
         runtime = runtime_line.removeprefix("# runtime:").strip()
-        if not runtime_line.startswith("# runtime:") or runtime not in {"raises", "runs"}:
-            raise SystemExit(f"{path}: second line must be '# runtime: raises' or '# runtime: runs'")
+        if not runtime_line.startswith("# runtime:") or runtime not in RUNTIMES:
+            raise SystemExit(
+                f"{path}: second line must be '# runtime: ' and one of {sorted(RUNTIMES)}"
+            )
+        if runtime == "raises on the server" and library.reaches_database:
+            raise SystemExit(
+                f"{path}: {library.name} cases run on a database, so they raise or run"
+            )
         expected = frozenset(
             tuple(item.strip().split(":", 1))
             for item in expect_line.removeprefix("# expect:").split(",")
@@ -89,10 +118,10 @@ def read_cases(cases_dir: pathlib.Path) -> list[Case]:
         )
         if any(len(item) != 2 or item[1] not in {"error", "warning"} for item in expected):
             raise SystemExit(f"{path}: each expected rule must be 'rule:error' or 'rule:warning'")
-        if any(severity == "error" for _, severity in expected) and runtime != "raises":
+        if any(severity == "error" for _, severity in expected) and runtime == "runs":
             raise SystemExit(f"{path}: a case that expects an error must raise")
         cases.append(
-            Case(path=path, expected=expected, raises=runtime == "raises", source=source)
+            Case(path=path, expected=expected, runtime=runtime, source=source)
         )
     return cases
 
@@ -174,6 +203,8 @@ def run_python(library: Library, cases: list[Case]) -> bool:
         return False
 
     print(f"python {library.name} version: {module.__version__}")
+    if not library.reaches_database:
+        print(f"python {library.name}: checks {library.name}'s side only; no server runs")
     passed = True
     for case in cases:
         label = f"{library.name}/{case.path.name}"
@@ -184,7 +215,14 @@ def run_python(library: Library, cases: list[Case]) -> bool:
             print(f"python FAIL {label}: the case raised {type(exc).__name__}: {exc}")
             passed = False
             continue
-        run = namespace.get("run") or (lambda: library.run(namespace))
+        if "run" in namespace:
+            run = namespace["run"]
+        elif library.built in namespace:
+            run = functools.partial(library.run, namespace[library.built])
+        else:
+            print(f"python FAIL {label}: the case defines neither run() nor {library.built}")
+            passed = False
+            continue
         try:
             run()
             actual_exception = None
@@ -197,6 +235,8 @@ def run_python(library: Library, cases: list[Case]) -> bool:
                 f"python FAIL {label}: expected_raise={case.raises}, exception={actual_exception}"
             )
             passed = False
+        elif case.runtime == "raises on the server":
+            print(f"python ok   {label}: exception=None; the server is not run")
         else:
             print(f"python ok   {label}: exception={actual_exception}")
     return passed
@@ -224,7 +264,7 @@ def main() -> int:
     passed = True
     for library in libraries:
         cases_dir = args.cases_root / library.name
-        cases = read_cases(cases_dir)
+        cases = read_cases(library, cases_dir)
         if args.runner in {"all", "rust"}:
             passed = (
                 run_rust(library, cases_dir, cases, args.t_linter_bin, args.cargo)
