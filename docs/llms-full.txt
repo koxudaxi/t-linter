@@ -1753,9 +1753,9 @@ and `teradata`. Names are case-insensitive. An unknown name is a configuration
 error.
 
 Without a library, t-linter does not know whether an interpolation is a
-parameter, a literal or a name, so it accepts any of them wherever SQL takes one:
-`SELECT * FROM {table}`, `WHERE id = {user_id}` and `varchar({length})` all
-parse.
+parameter, a literal, a name or a parenthesized subquery, so it accepts any of
+them wherever SQL takes one: `SELECT * FROM {table}`, `WHERE id = {user_id}`,
+`varchar({length})` and `WHERE id IN {subquery}` all parse.
 
 psycopg templates always parse as PostgreSQL, whatever `dialect` says, and each
 interpolation parses as what psycopg makes of it:
@@ -1832,16 +1832,14 @@ it:
 | Interpolation | SQLAlchemy sends | Parses where SQL takes |
 |---------------|------------------|------------------------|
 | A call into `sqlalchemy`, such as `{column('id')}`, `{select(...)}`, `{bindparam(...)}`, `{func.count(...)}` or `{tstring(...)}` | the SQL the element renders | anything: a template with such an interpolation reports no parse error |
-| Anything else, such as `{user_id}` or `{User.id}` | a bound parameter, or the SQL of the element the name holds | a value or a name |
+| Anything else, such as `{user_id}`, `{User.id}` or `{subquery}` | a bound parameter, or the SQL of the element the name holds | a value, a name or a parenthesized subquery |
 
 A `tstring(...)` may be executed or embedded in another construct, such as
 `.where(tstring(...))`, `.order_by(tstring(...))` or
 `.select_from(tstring(...))`, and the call does not show which. So a SQLAlchemy
 template is valid when it parses as statements or as a clause: expressions such
 as a condition, `ORDER BY` items, or `FROM` items with their joins. When it
-parses as neither, the error is the one it has as a statement. A SQL template
-inside another SQL template's interpolation, such as
-`{tstring(t"id = {user_id}")}`, is checked the same way.
+parses as neither, the error is the one it has as a statement.
 
 SQLAlchemy templates report:
 
@@ -1850,12 +1848,11 @@ SQLAlchemy templates report:
 | `sql-conversion-unsupported` | warning | `{value!r}`: SQLAlchemy ignores the conversion. The fix removes it. |
 | `sql-format-spec-unknown` | warning | any format spec, which SQLAlchemy ignores. `{table:i}` does not make a name; interpolate a SQL element such as `column()`, `table()` or `literal_column()`. |
 | `sql-nested-template` | error | a raw nested t-string such as `{t'id = 1'}`, which SQLAlchemy binds as a value the driver rejects. When the template is passed to `tstring(...)` directly, the fix wraps the nested t-string in the same call. |
-| `sql-dict-needs-json-wrapper` | error | a dict literal. The fix writes `literal(..., JSON)`. |
-| `sql-in-clause` | warning, error | `IN ({ids})` (warning: it fails when `ids` is a list) or `IN {ids}` (error: it always fails) where `{ids}` is not a call into `sqlalchemy`. When `ids` is a plain name, the fix writes `IN {bindparam('ids', ids, expanding=True)}`. |
+| `sql-dict-needs-json-wrapper` | error | a dict literal. The fix writes `literal(..., JSON)` with the names the module imports from `sqlalchemy`, or as attributes of the imported `sqlalchemy` module; it is not offered when the module imports neither. |
+| `sql-in-clause` | warning | `IN ({ids})`, which fails when `ids` is a list, or `IN {ids}`, which runs only when `ids` is a SQL element that renders its own parentheses, such as `select(...)` or `bindparam('ids', ids, expanding=True)`; reported where `{ids}` is not a call into `sqlalchemy`. No fix: the right one depends on the value. |
 | `sql-multi-statement` | error | more than one statement: SQLAlchemy executes one at a time. |
 
-Fixes name `literal`, `JSON` and `bindparam` as written; import them from
-`sqlalchemy`. Tuples are not reported, because MySQL drivers expand a tuple
+Tuples are not reported, because MySQL drivers expand a tuple
 parameter and other drivers reject it. SQLAlchemy templates get no
 interpolation type checks and no SQL catalog cache.
 
