@@ -626,7 +626,13 @@ fn lint_sql_template(
             ),
         };
     if let Some(library) = library {
-        diagnostics.extend(library.lint_rules(path, template, parsed.as_ref(), module_context));
+        diagnostics.extend(library.lint_rules(
+            path,
+            sql_config,
+            template,
+            parsed.as_ref(),
+            module_context,
+        ));
     }
     sort_and_dedup_diagnostics(&mut diagnostics);
     diagnostics

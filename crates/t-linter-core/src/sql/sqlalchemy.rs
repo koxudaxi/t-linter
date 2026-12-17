@@ -4,13 +4,13 @@
 
 use std::path::Path;
 
-use tstring_sql::{EnclosingToken, InOperand, ParsedSql, SlotKind};
+use tstring_sql::{EnclosingToken, InOperand, ParsedSql, SlotKind, SqlDialect};
 
 use super::rules::{
     self, Finding, RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER,
-    RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_INTERPOLATION_IN_QUOTES, RULE_MULTI_STATEMENT,
-    RULE_NESTED_TEMPLATE, interpolation_diagnostic, location_range, remove_conversion_edit,
-    template_diagnostic,
+    RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_MULTI_STATEMENT, RULE_NESTED_TEMPLATE,
+    RULE_STATIC_PLACEHOLDER, interpolation_diagnostic, location_range, remove_conversion_edit,
+    span_diagnostic, template_diagnostic,
 };
 use crate::TemplateStringInfo;
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
@@ -20,6 +20,7 @@ const SQLALCHEMY_SOURCE_OF_TRUTH: &str = "SQLAlchemy 2.1 (https://docs.sqlalchem
 
 pub(super) fn lint_rules(
     path: &Path,
+    dialect: SqlDialect,
     template: &TemplateStringInfo,
     parsed: Option<&ParsedSql>,
     module_context: &ModuleContext,
@@ -42,16 +43,29 @@ pub(super) fn lint_rules(
             }
             // MySQL drivers expand a tuple parameter, others reject it.
             Finding::TupleLiteral(_) => None,
+            // psycopg2, PostgreSQL's default driver, writes values into the SQL.
+            Finding::ConstantPosition(..) => None,
             Finding::InClause(interpolation, operand) => {
                 (!is_sql_element(interpolation, module_context))
                     .then(|| in_clause(path, interpolation, operand))
             }
             // A SQL element renders its SQL there as written.
-            Finding::InQuotes(interpolation, token) => {
+            Finding::InToken(interpolation, token) => {
                 (!is_sql_element(interpolation, module_context))
-                    .then(|| interpolation_in_quotes(path, interpolation, token))
+                    .then(|| interpolation_in_token(path, dialect, interpolation, token))
             }
-            Finding::MultiStatement => Some(multi_statement(path, template)),
+            Finding::MultiStatement => Some(multi_statement(path, dialect, template)),
+            Finding::StaticPlaceholder(placeholder) => Some(span_diagnostic(
+                path,
+                RULE_STATIC_PLACEHOLDER,
+                LintSeverity::Error,
+                format!(
+                    "SQLAlchemy sends '{}' as written and binds only interpolations, so the driver rejects it or reads another value; interpolate the value instead",
+                    placeholder.text
+                ),
+                template,
+                &placeholder.span,
+            )),
         })
         .map(|mut diagnostic| {
             diagnostic.source_of_truth = Some(SQLALCHEMY_SOURCE_OF_TRUTH.to_string());
@@ -122,6 +136,15 @@ fn is_python_literal(expression: &str) -> bool {
                 | "none"
         )
     )
+}
+
+/// Whether SQLAlchemy runs the dialect's SQL only through sqlite3 or drivers built on it,
+/// such as aiosqlite, which execute one statement per call and bind each value as a
+/// parameter. Other dialects have drivers that run several statements in a call and write
+/// values into the SQL, such as mysqlclient for MySQL and psycopg2 for PostgreSQL, or are
+/// not known to lack them, so what fails there depends on the driver.
+fn runs_on_sqlite3_only(dialect: SqlDialect) -> bool {
+    dialect == SqlDialect::Sqlite
 }
 
 /// Whether the interpolation calls into SQLAlchemy, so is a SQL element rather than a value
@@ -255,18 +278,32 @@ fn in_clause(path: &Path, interpolation: &InterpolationInfo, operand: InOperand)
 }
 
 /// The database reads the placeholder of a bound value as part of the token around it, so
-/// the value is never used. In a comment, where it is meant to be unused, the parameter the
-/// SQL does not take fails on drivers such as sqlite3 and runs on drivers that write values
-/// into the SQL.
-fn interpolation_in_quotes(
+/// the value is never used, and sqlite3 rejects the parameter the SQL does not take, in a
+/// comment too, where the value is meant to be unused. Drivers that write values into the
+/// SQL write a number there that runs, and run a comment.
+fn interpolation_in_token(
     path: &Path,
+    dialect: SqlDialect,
     interpolation: &InterpolationInfo,
     token: EnclosingToken,
 ) -> LintDiagnostic {
-    let (severity, message) = match token {
-        EnclosingToken::Comment => (
-            LintSeverity::Warning,
-            "SQLAlchemy still binds the value as a parameter, which drivers such as sqlite3 reject when the SQL does not use it; remove it from the comment".to_string(),
+    let sqlite3 = runs_on_sqlite3_only(dialect);
+    let unless = if sqlite3 {
+        ""
+    } else {
+        ", unless the driver writes values into the SQL, as PyMySQL and psycopg2 do, and the value is a number"
+    };
+    let message = match token {
+        EnclosingToken::Comment => format!(
+            "SQLAlchemy still binds the value as a parameter, which {} when the SQL does not use it; remove it from the comment",
+            if sqlite3 {
+                "sqlite3 rejects"
+            } else {
+                "drivers such as sqlite3 reject"
+            }
+        ),
+        EnclosingToken::Name => format!(
+            "SQLAlchemy binds the value as a parameter, which the database reads as part of the name it is glued to{unless}; interpolate a SQL element such as table() or literal_column() for the whole name"
         ),
         _ => {
             let hint = match token {
@@ -275,19 +312,20 @@ fn interpolation_in_quotes(
                 }
                 _ => "pass the whole string as the value",
             };
-            (
-                LintSeverity::Error,
-                format!(
-                    "SQLAlchemy binds the value as a parameter, which the database does not substitute inside {}; {hint}",
-                    rules::token_name(token)
-                ),
+            format!(
+                "SQLAlchemy binds the value as a parameter, which the database does not substitute inside {}{unless}; {hint}",
+                rules::token_name(token)
             )
         }
     };
     interpolation_diagnostic(
         path,
-        RULE_INTERPOLATION_IN_QUOTES,
-        severity,
+        rules::in_token_rule(token),
+        if sqlite3 {
+            LintSeverity::Error
+        } else {
+            LintSeverity::Warning
+        },
         message,
         interpolation,
         None,
@@ -296,12 +334,28 @@ fn interpolation_in_quotes(
     )
 }
 
-fn multi_statement(path: &Path, template: &TemplateStringInfo) -> LintDiagnostic {
+/// SQLAlchemy sends the statements to the driver in one call.
+fn multi_statement(
+    path: &Path,
+    dialect: SqlDialect,
+    template: &TemplateStringInfo,
+) -> LintDiagnostic {
+    let (severity, message) = if runs_on_sqlite3_only(dialect) {
+        (
+            LintSeverity::Error,
+            "SQLAlchemy sends the statements in one call, and sqlite3 executes one statement at a time; split into separate execute() calls",
+        )
+    } else {
+        (
+            LintSeverity::Warning,
+            "SQLAlchemy sends the statements in one call, which drivers such as PyMySQL, asyncpg and sqlite3 reject; split into separate execute() calls",
+        )
+    };
     template_diagnostic(
         path,
         RULE_MULTI_STATEMENT,
-        LintSeverity::Error,
-        "SQLAlchemy executes one statement at a time; split into separate execute() calls",
+        severity,
+        message,
         template,
         Some("single SQL statement"),
         Some("multiple SQL statements"),

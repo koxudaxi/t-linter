@@ -5,12 +5,14 @@
 //! parses it with `sqlparser` in a [`SqlDialect`], and reports errors with [`SourceSpan`]s
 //! in [`TemplateInput`] terms, or what the parse shows ([`ParsedSql`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::str::FromStr;
 
-use sqlparser::ast::{Expr, Ident, InTarget, Spanned, Statement, Visit, Visitor};
+use sqlparser::ast::{
+    Expr, Ident, InTarget, Spanned, Statement, Value, ValueWithSpan, Visit, Visitor,
+};
 use sqlparser::dialect::{
     AnsiDialect, BigQueryDialect, ClickHouseDialect, DatabricksDialect, Dialect, DuckDbDialect,
     GenericDialect, HiveDialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect,
@@ -50,10 +52,6 @@ pub enum SqlDialect {
     Oracle,
     Teradata,
 }
-
-/// The tstring backend contract calls a backend's language variant its profile; a SQL
-/// template's profile is its dialect.
-pub type SqlProfile = SqlDialect;
 
 impl SqlDialect {
     pub const ALL: [Self; 16] = [
@@ -203,8 +201,8 @@ pub enum SlotKind {
     /// follow.
     Call,
     /// Anything [`SlotKind::Unknown`] may be, or, in statements, SQL text that starts a
-    /// query, continues the statement where it is, or is empty, such as a variable that
-    /// may hold a query builder's raw SQL.
+    /// query or an `UPDATE`, continues the statement where it is, or is empty, such as a
+    /// variable that may hold a query builder's raw SQL.
     Element,
     /// Not known: a parameter, a literal, a name, `NULL`, or a parenthesized subquery or
     /// list, such as an element a query builder renders.
@@ -229,6 +227,7 @@ impl SlotKind {
                 StandIn::String,
                 StandIn::Select,
                 StandIn::Query,
+                StandIn::Update,
                 StandIn::Subquery,
                 StandIn::Null,
                 StandIn::Nothing,
@@ -252,9 +251,10 @@ pub enum SqlShape {
     #[default]
     Statement,
     /// A statement, or a clause embedded in one: expressions, such as a condition or a
-    /// column list without aliases, `ORDER BY` items, `FROM` items with their joins, or a
-    /// clause that continues a query, such as `WHERE ...` or `AND ...`, when its first
-    /// token is the keyword that starts it.
+    /// column list without aliases, `ORDER BY` items, `FROM` items with their joins, a
+    /// clause that continues a query, such as `WHERE ...` or `AND ...`, or the head of a
+    /// statement that the SQL after it completes, such as `WITH ... AS (...)`, when its
+    /// first token is the keyword that starts it.
     StatementOrClause,
 }
 
@@ -271,8 +271,14 @@ impl SqlShape {
                 Grammar::After(Host::Join),
                 Grammar::After(Host::Update),
                 Grammar::After(Host::Insert),
+                Grammar::After(Host::InsertedRow),
+                Grammar::After(Host::Select),
                 Grammar::After(Host::SelectList),
+                Grammar::After(Host::Call),
                 Grammar::Statements,
+                Grammar::Before(Tail::Query),
+                Grammar::Before(Tail::Row),
+                Grammar::Before(Tail::Set),
                 Grammar::Expressions,
                 Grammar::OrderByItems,
                 Grammar::FromItems,
@@ -289,9 +295,37 @@ pub struct ParsedSql {
     /// The interpolations that are on their own the right side of an `IN` or `NOT IN`
     /// predicate, by `interpolation_index`.
     pub in_operands: BTreeMap<usize, InOperand>,
-    /// The interpolations inside a token that starts before them, by
+    /// The interpolations inside a token that starts before them, or glued to a name, by
     /// `interpolation_index`: the SQL reads what they become as part of that token.
     pub enclosing_tokens: BTreeMap<usize, EnclosingToken>,
+    /// The bound parameters that the template's static text writes, such as `:id`, `$1`
+    /// or `?`, in template order. Not a parameter of a statement that names its own, as
+    /// `PREPARE` and the body of `CREATE FUNCTION` do, nor `@name`, which is a variable in
+    /// MySQL and MSSQL.
+    pub static_placeholders: Vec<StaticPlaceholder>,
+    /// The interpolations whose stand-in is a bound parameter where PostgreSQL takes a
+    /// constant, by `interpolation_index`.
+    pub constant_positions: BTreeMap<usize, ConstantPosition>,
+}
+
+/// Where a bound parameter stands that PostgreSQL takes only a constant in.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ConstantPosition {
+    /// A statement that takes no parameters: one other than `SELECT`, `VALUES`, `INSERT`,
+    /// `UPDATE`, `DELETE` and `MERGE`, and than `EXPLAIN`, `DECLARE`, `CREATE TABLE AS`
+    /// and `CALL`, which run one or take expressions, such as `SET` or `CREATE ROLE`.
+    Statement,
+    /// The value of a typed literal, such as `INTERVAL {x} DAY` or `DATE {x}`, which is a
+    /// quoted string.
+    TypedLiteral,
+}
+
+/// A bound parameter that a template's static text writes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StaticPlaceholder {
+    /// The parameter as the template writes it, such as `:id`.
+    pub text: String,
+    pub span: SourceSpan,
 }
 
 /// How an interpolation is the right side of an `IN` predicate.
@@ -314,12 +348,18 @@ pub enum EnclosingToken {
     QuotedIdentifier,
     /// A comment, such as `-- {x}`.
     Comment,
+    /// A name or keyword without quotes that the interpolation is glued to, such as
+    /// `logs_{day}`.
+    Name,
 }
 
 impl EnclosingToken {
     fn of(token: &Token) -> Option<Self> {
         match token {
-            Token::Word(word) => word.quote_style.map(|_| Self::QuotedIdentifier),
+            Token::Word(word) => Some(match word.quote_style {
+                Some(_) => Self::QuotedIdentifier,
+                None => Self::Name,
+            }),
             Token::DollarQuotedString(_) => Some(Self::DollarQuotedString),
             Token::Whitespace(
                 Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_),
@@ -356,12 +396,17 @@ enum Grammar {
     /// Statements after the host query's tokens, such as `WHERE ...` after
     /// `SELECT 1 FROM t`; only for SQL whose first token continues the host.
     After(Host),
+    /// Statements before the tail's tokens, such as `WITH t AS (...)` before `SELECT 1`;
+    /// only for SQL whose first token starts a statement the tail completes. A failure
+    /// may name a tail token, so it is never reported.
+    Before(Tail),
 }
 
 impl Grammar {
     fn fits_start(self, first_token: Option<&Token>) -> bool {
         match self {
             Self::After(host) => first_token.is_some_and(|token| host.continues_with(token)),
+            Self::Before(tail) => first_token.is_some_and(|token| tail.completes(token)),
             _ => true,
         }
     }
@@ -389,7 +434,10 @@ enum Host {
     Join,
     Update,
     Insert,
+    InsertedRow,
+    Select,
     SelectList,
+    Call,
 }
 
 impl Host {
@@ -401,7 +449,10 @@ impl Host {
             Self::Join => "SELECT 1 FROM t_linter_host JOIN t_linter_host_2",
             Self::Update => "UPDATE t_linter_host",
             Self::Insert => "INSERT INTO t_linter_host",
+            Self::InsertedRow => "INSERT INTO t_linter_host VALUES (1)",
+            Self::Select => "SELECT",
             Self::SelectList => "SELECT 1",
+            Self::Call => "SELECT t_linter_host()",
         }
     }
 
@@ -439,19 +490,64 @@ impl Host {
             Self::Join => matches!(keyword, Keyword::ON | Keyword::USING),
             Self::Update => keyword == Keyword::SET,
             Self::Insert => matches!(keyword, Keyword::VALUES | Keyword::DEFAULT),
-            Self::SelectList => false,
+            // `ON CONFLICT ...`, `ON DUPLICATE KEY UPDATE ...`.
+            Self::InsertedRow => matches!(keyword, Keyword::ON | Keyword::RETURNING),
+            Self::Select => keyword == Keyword::DISTINCT,
+            Self::SelectList => keyword == Keyword::FROM,
+            Self::Call => matches!(keyword, Keyword::OVER | Keyword::FILTER | Keyword::WITHIN),
         }
     }
 
     /// The host's tokens, which have no location, so errors point into the template.
     fn tokens(self, dialect: &dyn Dialect) -> Vec<TokenWithSpan> {
-        Tokenizer::new(dialect, self.sql())
-            .tokenize()
-            .expect("host queries tokenize")
-            .into_iter()
-            .map(TokenWithSpan::wrap)
-            .collect()
+        unlocated_tokens(dialect, self.sql())
     }
+}
+
+/// SQL that completes the head of a statement, such as a query after a `WITH` clause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Tail {
+    Query,
+    Row,
+    Set,
+}
+
+impl Tail {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::Query => "SELECT 1",
+            Self::Row => "VALUES (1)",
+            Self::Set => "SET t_linter_tail = 1",
+        }
+    }
+
+    /// Whether the tail completes a statement starting with `token`: `WITH ...` or
+    /// `EXPLAIN ...` before a query, `INSERT INTO t (a, b)` before its rows, and
+    /// `UPDATE t` before `SET`.
+    fn completes(self, token: &Token) -> bool {
+        let Token::Word(word) = token else {
+            return false;
+        };
+        match self {
+            Self::Query => matches!(word.keyword, Keyword::WITH | Keyword::EXPLAIN),
+            Self::Row => matches!(word.keyword, Keyword::INSERT | Keyword::REPLACE),
+            Self::Set => word.keyword == Keyword::UPDATE,
+        }
+    }
+
+    fn tokens(self, dialect: &dyn Dialect) -> Vec<TokenWithSpan> {
+        unlocated_tokens(dialect, self.sql())
+    }
+}
+
+/// The tokens of `sql`, which is valid SQL in every dialect, without locations.
+fn unlocated_tokens(dialect: &dyn Dialect, sql: &str) -> Vec<TokenWithSpan> {
+    Tokenizer::new(dialect, sql)
+        .tokenize()
+        .expect("t-linter's SQL tokenizes")
+        .into_iter()
+        .map(TokenWithSpan::wrap)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -470,23 +566,10 @@ enum StandIn {
     Select,
     /// `SELECT 1 FROM t`, which a clause may follow.
     Query,
+    /// `UPDATE t`, which `SET` follows.
+    Update,
     /// Nothing, for SQL text that is empty or that the statement goes on with.
     Nothing,
-}
-
-/// Checks `template` as generic SQL whose interpolations may be values, names or
-/// subqueries.
-pub fn check_template(template: &TemplateInput) -> BackendResult<()> {
-    check_template_with_profile(template, SqlProfile::default())
-}
-
-/// Checks `template` as SQL in the `profile` dialect whose interpolations may be values,
-/// names or subqueries.
-pub fn check_template_with_profile(
-    template: &TemplateInput,
-    profile: SqlProfile,
-) -> BackendResult<()> {
-    check_template_with_slots(template, profile, &[], SqlShape::Statement).map(|_| ())
 }
 
 /// Checks the SQL `template` becomes in `dialect` when each interpolation is the kind at
@@ -496,15 +579,17 @@ pub fn check_template_with_profile(
 /// Each slot becomes a token of its kind: a value the dialect's bound parameter, a literal
 /// a number or a string, an identifier or a fragment a name, a call a call of a name, an
 /// unknown slot any of these, a parenthesized subquery or `NULL`, and an element slot
-/// any token an unknown slot may be or, in statements, a query head or nothing. Where the
-/// SQL is rejected, a slot whose kind allows several tokens tries its next one, each once:
-/// a slot the error points at, or any slot when it points at none, as when the parser
-/// abandons a reading that a slot broke and reports where another reading fails. A try is
-/// kept when the SQL parses farther, so the template is reported only when the tries find
-/// no fitting tokens, with the error of the first rendering that got farthest.
+/// any token an unknown slot may be or, in statements, a query or `UPDATE` head or
+/// nothing. Where the SQL is rejected, a slot whose kind allows several tokens tries its
+/// next one, each once: a slot the error points at, or a slot beside it when it points at
+/// none, as when the parser abandons a reading that a slot broke and reports where another
+/// reading fails. A try is kept when the SQL parses farther, so the template is reported only when
+/// the tries find no fitting tokens, with the error of the first rendering that got
+/// farthest.
 ///
 /// The SQL is valid when it follows one of the `shape`'s grammars; when it follows none,
-/// the error is the one it has as the clause its first token starts, else as a statement.
+/// the error is the farthest one it has as a clause its first token starts, else the one
+/// it has as statements.
 ///
 /// Returns what the parse shows, or `None` when the SQL cannot be checked: it does not
 /// parse but the template has a [`SlotKind::Fragment`] slot, which may supply any SQL, or
@@ -532,7 +617,9 @@ pub fn check_template_with_slots(
         let parsed = sql.parse(parser_dialect.as_ref(), grammar);
         (sql, parsed)
     };
-    let mut statement_failure = None;
+    // The failure to report: the farthest as a clause the first token starts, else as
+    // statements.
+    let mut reported: Option<(RenderedSql<'_>, ParseFailure)> = None;
     for grammar in shape
         .grammars()
         .iter()
@@ -546,7 +633,9 @@ pub fn check_template_with_slots(
             (_, Ok(parsed)) => return Ok(parsed),
             (sql, Err(failure)) => (sql, failure),
         };
-        while let Some(index) = best.0.slot_to_try(&best.1, &tried) {
+        // The interpolations the rendering that got farthest has failed at.
+        let mut rejected = best.0.slots_at(&best.1).collect::<HashSet<_>>();
+        while let Some(index) = best.0.slot_to_try(&best.1, &tried, &rejected) {
             let choice = tried.entry(index).or_insert(0);
             *choice += 1;
             let mut next_choices = choices.clone();
@@ -554,15 +643,24 @@ pub fn check_template_with_slots(
             match parse(&next_choices, *grammar) {
                 (_, Ok(parsed)) => return Ok(parsed),
                 (sql, Err(failure)) if sql.progress(&failure) > best.0.progress(&best.1) => {
+                    rejected.extend(sql.slots_at(&failure));
                     best = (sql, failure);
                     choices = next_choices;
                 }
                 _ => {}
             }
         }
-        statement_failure.get_or_insert(best);
+        match (grammar, &reported) {
+            (Grammar::After(_) | Grammar::Statements, None) => reported = Some(best),
+            (Grammar::After(_), Some((sql, failure)))
+                if best.0.progress(&best.1) > sql.progress(failure) =>
+            {
+                reported = Some(best);
+            }
+            _ => {}
+        }
     }
-    let (sql, failure) = statement_failure.expect("every shape tries statements");
+    let (sql, failure) = reported.expect("every shape tries statements");
     if sql.has_fragment() {
         return Ok(None);
     }
@@ -683,6 +781,7 @@ impl<'a> RenderedSql<'a> {
                         }
                         StandIn::Select => ("SELECT 1".to_string(), None),
                         StandIn::Query => ("SELECT 1 FROM t_linter_query".to_string(), None),
+                        StandIn::Update => ("UPDATE t_linter_query".to_string(), None),
                         StandIn::Nothing => (String::new(), None),
                     };
                     text.push_str(&stand_in);
@@ -737,14 +836,19 @@ impl<'a> RenderedSql<'a> {
             .map(|token| token.span)
             .collect::<Vec<_>>();
         let enclosing_tokens = self.enclosing_tokens(&tokens);
-        let host = match grammar {
-            Grammar::After(host) => host.tokens(dialect),
-            _ => Vec::new(),
+        let (host, tail) = match grammar {
+            Grammar::After(host) => (host.tokens(dialect), Vec::new()),
+            Grammar::Before(tail) => (Vec::new(), tail.tokens(dialect)),
+            _ => (Vec::new(), Vec::new()),
         };
-        let tokens = host.into_iter().chain(tokens).collect::<Vec<_>>();
+        let tokens = host
+            .into_iter()
+            .chain(tokens)
+            .chain(tail)
+            .collect::<Vec<_>>();
         // A clause counts as one statement.
         let parsed = match grammar {
-            Grammar::Statements | Grammar::After(_) => self.parse_tokens(
+            Grammar::Statements | Grammar::After(_) | Grammar::Before(_) => self.parse_tokens(
                 dialect,
                 tokens,
                 &significant_spans,
@@ -880,11 +984,17 @@ impl<'a> RenderedSql<'a> {
             token_spans,
             in_operands: BTreeMap::new(),
             string_identifiers: Vec::new(),
+            static_placeholders: Vec::new(),
+            constant_positions: BTreeMap::new(),
+            statements_with_own_parameters: 0,
+            statements_take_parameters: Vec::new(),
         };
         let _ = ast.visit(&mut walk);
         let parsed = ParsedSql {
             statement_count,
             in_operands: walk.in_operands,
+            static_placeholders: walk.static_placeholders,
+            constant_positions: walk.constant_positions,
             ..ParsedSql::default()
         };
         (parsed, walk.string_identifiers)
@@ -939,11 +1049,18 @@ impl<'a> RenderedSql<'a> {
     }
 
     /// The `interpolation_index` of the slot to try next, whose kind has a stand-in after
-    /// the last one `tried`: one the failure points at, or the first when it points at
-    /// none, as when the parser gave up on an earlier reading. There a slot is not tried as
-    /// nothing, which would let a misspelt keyword after it, as in `= {x} ODER BY`, parse
+    /// the last one `tried`: one the failure points at, or, when it points at static text,
+    /// as when the parser gave up on an earlier reading or an earlier try moved the error
+    /// past the slot, one of the slots beside it. There a slot is tried as nothing only when
+    /// it is one of the `rejected` slots, which a failure has pointed at: nothing in place
+    /// of another slot would let a misspelt keyword after it, as in `= {x} ODER BY`, parse
     /// in its place and move the error past the keyword.
-    fn slot_to_try(&self, failure: &ParseFailure, tried: &HashMap<usize, usize>) -> Option<usize> {
+    fn slot_to_try(
+        &self,
+        failure: &ParseFailure,
+        tried: &HashMap<usize, usize>,
+        rejected: &HashSet<usize>,
+    ) -> Option<usize> {
         let next = |slot: &&Slot<'a>| {
             let index = slot.interpolation.interpolation_index;
             let choice = tried.get(&index).copied().unwrap_or(0) + 1;
@@ -956,12 +1073,35 @@ impl<'a> RenderedSql<'a> {
             .peekable();
         match at_failure.peek() {
             Some(_) => at_failure.find(|slot| next(slot).is_some()),
-            None => self
-                .slots()
-                .map(|(_, slot)| slot)
-                .find(|slot| next(slot).is_some_and(|stand_in| stand_in != StandIn::Nothing)),
+            None => self.slots_beside(failure).find(|slot| {
+                next(slot).is_some_and(|stand_in| {
+                    stand_in != StandIn::Nothing
+                        || rejected.contains(&slot.interpolation.interpolation_index)
+                })
+            }),
         }
         .map(|slot| slot.interpolation.interpolation_index)
+    }
+
+    /// The slots beside a failure in static text: the last one before it, whose stand-in
+    /// the parser read that text after, and the first one after it, which the parser looks
+    /// ahead to. Slots farther away would cost a parse of the whole template for each of
+    /// their stand-ins, so the tries for a misspelt keyword would grow with the square of
+    /// the slot count.
+    fn slots_beside(&self, failure: &ParseFailure) -> impl Iterator<Item = &Slot<'a>> {
+        let start = failure.range.map_or(usize::MAX, |(start, _)| start);
+        let before = self.slots().filter(|(piece, _)| piece.start < start).last();
+        let after = self.slots().find(|(piece, _)| start <= piece.start);
+        before.into_iter().chain(after).map(|(_, slot)| slot)
+    }
+
+    /// The `interpolation_index` of each slot the failure points at.
+    fn slots_at(&self, failure: &ParseFailure) -> impl Iterator<Item = usize> {
+        failure
+            .range
+            .into_iter()
+            .flat_map(|(start, end)| self.slots_in(start, end))
+            .map(|slot| slot.interpolation.interpolation_index)
     }
 
     /// Where in the template the parse failed; anywhere in an interpolation's stand-in is
@@ -972,7 +1112,8 @@ impl<'a> RenderedSql<'a> {
         Some((position.token_index, position.offset))
     }
 
-    /// The interpolations inside a token of `tokens` that starts before them.
+    /// The interpolations inside a token of `tokens` that starts before them, or, for a
+    /// name, that takes in static text next to them.
     fn enclosing_tokens(&self, tokens: &[TokenWithSpan]) -> BTreeMap<usize, EnclosingToken> {
         tokens
             .iter()
@@ -980,10 +1121,28 @@ impl<'a> RenderedSql<'a> {
             .flat_map(|(enclosing, span)| {
                 let (start, end) = self.span_range(span);
                 self.slots()
-                    .filter(move |(piece, _)| start < piece.start && piece.start < end)
+                    .filter(move |(piece, _)| match enclosing {
+                        EnclosingToken::Name => {
+                            (start < piece.start
+                                && piece.start < end
+                                && self.is_static_at(piece.start - 1))
+                                || (start < piece.end
+                                    && piece.end < end
+                                    && self.is_static_at(piece.end))
+                        }
+                        _ => start < piece.start && piece.start < end,
+                    })
                     .map(move |(_, slot)| (slot.interpolation.interpolation_index, enclosing))
             })
             .collect()
+    }
+
+    /// Whether the character at `offset` is the template's static text.
+    fn is_static_at(&self, offset: usize) -> bool {
+        self.pieces
+            .iter()
+            .find(|piece| piece.start <= offset && offset < piece.end)
+            .is_some_and(|piece| piece.slot.is_none())
     }
 
     fn error(&self, failure: ParseFailure) -> BackendError {
@@ -1168,14 +1327,89 @@ struct AstWalk<'s, 'a> {
     token_spans: &'s [Span],
     in_operands: BTreeMap<usize, InOperand>,
     string_identifiers: Vec<Span>,
+    static_placeholders: Vec<StaticPlaceholder>,
+    constant_positions: BTreeMap<usize, ConstantPosition>,
+    /// How many statements around the node name their own parameters.
+    statements_with_own_parameters: usize,
+    /// Whether PostgreSQL takes parameters in each statement around the node, innermost
+    /// last.
+    statements_take_parameters: Vec<bool>,
+}
+
+impl AstWalk<'_, '_> {
+    /// The interpolation whose stand-in is `value`, a placeholder.
+    fn parameter_stand_in(&self, value: &ValueWithSpan) -> Option<usize> {
+        let Value::Placeholder(_) = value.value else {
+            return None;
+        };
+        let (start, end) = self.sql.span_range(value.span);
+        self.sql
+            .slots()
+            .find(|(piece, _)| piece.start <= start && end <= piece.end)
+            .map(|(_, slot)| slot.interpolation.interpolation_index)
+    }
 }
 
 impl Visitor for AstWalk<'_, '_> {
     type Break = ();
 
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
+        if names_own_parameters(statement) {
+            self.statements_with_own_parameters += 1;
+        }
+        self.statements_take_parameters
+            .push(takes_parameters(statement));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
+        if names_own_parameters(statement) {
+            self.statements_with_own_parameters -= 1;
+        }
+        self.statements_take_parameters.pop();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<Self::Break> {
+        let Value::Placeholder(text) = &value.value else {
+            return ControlFlow::Continue(());
+        };
+        match self.parameter_stand_in(value) {
+            Some(index) => {
+                if self.statements_take_parameters.last() == Some(&false) {
+                    self.constant_positions
+                        .insert(index, ConstantPosition::Statement);
+                }
+            }
+            None if !text.starts_with('@') && self.statements_with_own_parameters == 0 => {
+                let (start, end) = self.sql.span_range(value.span);
+                self.static_placeholders.push(StaticPlaceholder {
+                    text: text.clone(),
+                    span: self.sql.source_span(start, end),
+                });
+            }
+            None => {}
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         self.in_operands
             .extend(self.sql.in_operand(expr, self.token_spans));
+        let typed_literal_value = match expr {
+            Expr::Interval(interval) => match interval.value.as_ref() {
+                Expr::Value(value) => Some(value),
+                _ => None,
+            },
+            Expr::TypedString(typed) => Some(&typed.value),
+            _ => None,
+        };
+        if let Some(index) = typed_literal_value.and_then(|value| self.parameter_stand_in(value)) {
+            // In a statement that takes no parameters, the statement is the position.
+            self.constant_positions
+                .entry(index)
+                .or_insert(ConstantPosition::TypedLiteral);
+        }
         ControlFlow::Continue(())
     }
 
@@ -1197,6 +1431,36 @@ fn is_stand_in(expr: &Expr, sql: &RenderedSql<'_>) -> bool {
         Expr::Function(call) => sql
             .slots()
             .any(|(_, slot)| slot.name.as_deref() == Some(call.to_string().as_str())),
+        _ => false,
+    }
+}
+
+/// Whether the statement's placeholders are its own parameters: `PREPARE`'s, or a
+/// function's or procedure's in its body.
+fn names_own_parameters(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Prepare { .. }
+            | Statement::CreateFunction(_)
+            | Statement::CreateProcedure { .. }
+    )
+}
+
+/// Whether PostgreSQL takes bound parameters in the statement, as its parse analysis does
+/// for the statements it plans, and for `EXPLAIN`, `DECLARE`, `CREATE TABLE AS` and
+/// `CALL`, which plan one or take expressions; its other statements, such as `SET`,
+/// `CREATE ROLE` or `CREATE VIEW`, reject them.
+fn takes_parameters(statement: &Statement) -> bool {
+    match statement {
+        Statement::Query(_)
+        | Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
+        | Statement::Merge(_)
+        | Statement::Explain { .. }
+        | Statement::Declare { .. }
+        | Statement::Call(_) => true,
+        Statement::CreateTable(table) => table.query.is_some(),
         _ => false,
     }
 }
@@ -1504,6 +1768,24 @@ mod tests {
             &[T("VALUES ("), S("{a}"), T(", "), S("{b}"), T(")")],
             &[T(", u.name")],
             &[T("-- only active users\nWHERE u.active = 1")],
+            &[
+                T("FROM users u JOIN orders o ON o.uid = u.id WHERE u.id = "),
+                S("{uid}"),
+            ],
+            &[T("FROM users")],
+            &[T("ON CONFLICT (id) DO UPDATE SET name = excluded.name")],
+            &[T("ON DUPLICATE KEY UPDATE name = VALUES(name)")],
+            &[T("RETURNING id")],
+            &[T("DISTINCT u.id")],
+            &[T("OVER (PARTITION BY u.id ORDER BY u.created)")],
+            // The head of a statement that the SQL after it completes.
+            &[
+                T("WITH recent AS (SELECT id FROM users WHERE id > "),
+                S("{n}"),
+                T(")"),
+            ],
+            &[T("INSERT INTO users (id, name)")],
+            &[T("UPDATE users")],
         ];
         for dialect in [
             SqlDialect::Generic,
@@ -1525,6 +1807,10 @@ mod tests {
         }
         // A statement is no clause.
         assert!(check(&[T("WHERE x = 1")], SqlDialect::Generic, &[]).is_err());
+        assert_eq!(
+            clause(&[T("EXPLAIN QUERY PLAN")], SqlDialect::Sqlite, &[]),
+            Ok(Some(1))
+        );
 
         // A misspelt keyword starts no clause, so the SQL is reported as a statement.
         for (sql, found) in [
@@ -1534,6 +1820,7 @@ mod tests {
             ("AN active = 1", "AN"),
             ("ODER BY id", "ODER"),
             ("JION users u2 ON u2.id = u.id", "JION"),
+            ("WIHT recent AS (SELECT 1)", "WIHT"),
         ] {
             let (message, _) = clause_error(&[T(sql)], SqlDialect::Generic, &[]);
             assert_eq!(
@@ -1553,6 +1840,33 @@ mod tests {
         let (message, span) = clause_error(&[T("AND active =")], SqlDialect::Generic, &[]);
         assert_eq!(message, "Expected: an expression, found: EOF");
         assert_eq!(span, SourceSpan::between(position(0, 11), position(0, 12)));
+        // Of the clauses a keyword starts, the one that got farthest: `ON` after a join
+        // stops at `DO`.
+        let (message, _) = clause_error(
+            &[T("ON CONFLICT (id) DO NOTHNG")],
+            SqlDialect::PostgreSql,
+            &[],
+        );
+        assert_eq!(message, "Expected: UPDATE, found: NOTHNG");
+
+        // The head of a statement reports its error as a statement, never naming the SQL
+        // that completes it.
+        let (message, span) = clause_error(
+            &[T("INSERT INTO users (id, name")],
+            SqlDialect::Generic,
+            &[],
+        );
+        assert_eq!(message, "Expected: ), found: EOF");
+        assert_eq!(span, SourceSpan::between(position(0, 23), position(0, 27)));
+        let (message, _) = clause_error(
+            &[T("WITH recent AS (SELEC id FROM users)")],
+            SqlDialect::Generic,
+            &[],
+        );
+        assert_eq!(
+            message,
+            "Expected: SELECT, VALUES, or a subquery in the query body, found: SELEC"
+        );
     }
 
     #[test]
@@ -1581,6 +1895,10 @@ mod tests {
             &[S("{base}"), T(" WHERE id = 1")],
             &[S("{head}"), T(" FROM t WHERE id = 1")],
             &[S("{base}"), T(" JOIN u ON u.id = t.id WHERE t.id = 1")],
+            &[S("{head}"), T(" SET name = 1 WHERE id = 1")],
+            // A head that may be empty or a `WITH` clause.
+            &[S("{prefix}"), T(" SELECT * FROM t")],
+            &[S("{prefix}"), T(" SELECT * FROM t "), S("{where}")],
         ] {
             assert_eq!(
                 clause(parts, SqlDialect::Generic, &slots),
@@ -1610,6 +1928,13 @@ mod tests {
             &slots,
         );
         assert_eq!(message, "Expected: end of statement, found: ODER");
+        // An element read as a query head leaves a misspelt keyword after it.
+        let (message, _) = clause_error(
+            &[S("{prefix}"), T(" SELEC * FROM t")],
+            SqlDialect::Generic,
+            &slots,
+        );
+        assert_eq!(message, "Expected: end of statement, found: *");
     }
 
     #[test]
@@ -2295,15 +2620,20 @@ mod tests {
                 SqlDialect::MySql,
                 token(EnclosingToken::Comment),
             ),
-            // On their own, or glued to a name, interpolations are tokens of their own or
-            // part of a name.
-            (
-                &[T("SELECT '%' || "), S("{x}"), T(" || '%'")],
-                SqlDialect::PostgreSql,
-                none.clone(),
-            ),
+            // Glued to letters, an interpolation is part of a name.
             (
                 &[T("SELECT a_"), S("{x}"), T(" FROM t")],
+                SqlDialect::PostgreSql,
+                token(EnclosingToken::Name),
+            ),
+            (
+                &[T("SELECT * FROM "), S("{x}"), T("_archive")],
+                SqlDialect::Sqlite,
+                token(EnclosingToken::Name),
+            ),
+            // On their own, interpolations are tokens of their own.
+            (
+                &[T("SELECT '%' || "), S("{x}"), T(" || '%'")],
                 SqlDialect::PostgreSql,
                 none.clone(),
             ),
@@ -2312,9 +2642,34 @@ mod tests {
                 SqlDialect::PostgreSql,
                 none.clone(),
             ),
+            (
+                &[T("SELECT * FROM "), S("{schema}"), T("."), S("{table}")],
+                SqlDialect::PostgreSql,
+                none.clone(),
+            ),
+            (
+                &[T("SELECT "), S("{f}"), T("(1)")],
+                SqlDialect::PostgreSql,
+                none.clone(),
+            ),
+            // Next to another interpolation, which may hold its own spacing.
+            (
+                &[T("TRUNCATE TABLE "), S("{table}"), S("{cascade}")],
+                SqlDialect::PostgreSql,
+                none.clone(),
+            ),
         ] {
             assert_eq!(enclosing(parts, dialect, &[]), expected, "{dialect}");
         }
+        // PostgreSQL reads `logs_$1` as one name.
+        assert_eq!(
+            enclosing(
+                &[T("SELECT * FROM logs_"), S("{day}")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Value]
+            ),
+            token(EnclosingToken::Name)
+        );
         // A literal stand-in that is a string is a token of its own.
         assert_eq!(
             enclosing(
@@ -2322,6 +2677,169 @@ mod tests {
                 SqlDialect::PostgreSql,
                 &[SlotKind::Literal]
             ),
+            none
+        );
+    }
+
+    #[test]
+    fn placeholders_the_static_text_writes_are_told_from_stand_ins() {
+        let placeholders = |parts: &[Part<'_>], dialect: SqlDialect, slots: &[SlotKind]| {
+            check_template_with_slots(&template(parts), dialect, slots, SqlShape::Statement).map(
+                |parsed| {
+                    parsed.map(|parsed| {
+                        parsed
+                            .static_placeholders
+                            .into_iter()
+                            .map(|placeholder| (placeholder.text, placeholder.span))
+                            .collect::<Vec<_>>()
+                    })
+                },
+            )
+        };
+        let at = |text: &str, start: usize| {
+            Ok(Some(vec![(
+                text.to_string(),
+                SourceSpan::between(position(0, start), position(0, start + text.len())),
+            )]))
+        };
+        let none = Ok(Some(Vec::new()));
+        let value = [SlotKind::Value];
+        let filter = "SELECT * FROM t WHERE id = ";
+        for (sql, dialect) in [
+            (":uid", SqlDialect::Generic),
+            (":uid", SqlDialect::PostgreSql),
+            ("$1", SqlDialect::PostgreSql),
+            ("?", SqlDialect::Sqlite),
+            ("?", SqlDialect::MySql),
+            (":1", SqlDialect::Oracle),
+        ] {
+            let parts = [T(&format!("{filter}{sql} AND name = ")), S("{name}")];
+            assert_eq!(
+                placeholders(&parts, dialect, &value),
+                at(sql, filter.len()),
+                "{dialect}: {sql}"
+            );
+        }
+        // The stand-in of an unknown slot that parses as a parameter is no placeholder.
+        assert_eq!(
+            placeholders(
+                &[T("SELECT * FROM t LIMIT "), S("{n}")],
+                SqlDialect::Snowflake,
+                &[]
+            ),
+            none
+        );
+
+        // Casts, PostgreSQL's `?` operators, strings and comments write no parameter, nor
+        // does a statement with parameters of its own, nor a MySQL variable.
+        for (sql, dialect) in [
+            (
+                "SELECT data::jsonb ? 'a', data ?| array['a'] FROM t WHERE note = ':x' -- :y",
+                SqlDialect::PostgreSql,
+            ),
+            (
+                "PREPARE p (int) AS SELECT * FROM t WHERE id = $1",
+                SqlDialect::PostgreSql,
+            ),
+            ("SELECT * FROM t WHERE id = @id", SqlDialect::MySql),
+        ] {
+            assert_eq!(placeholders(&[T(sql)], dialect, &[]), none, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_misspelt_keyword_after_many_interpolations_is_found_beside_them() {
+        let count = 300;
+        let names = (0..count)
+            .map(|at| format!("c{at}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let head = format!("INSERT INTO t ({names}) VALUES (");
+        let mut parts = vec![T(&head)];
+        for at in 0..count {
+            if at > 0 {
+                parts.push(T(", "));
+            }
+            parts.push(S("{v}"));
+        }
+        parts.push(T(") RETURNIG id"));
+        let error = check_template_with_slots(
+            &template(&parts),
+            SqlDialect::PostgreSql,
+            &vec![SlotKind::Element; count],
+            SqlShape::StatementOrClause,
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "Expected: end of statement, found: RETURNIG");
+    }
+
+    #[test]
+    fn parameters_where_postgresql_takes_a_constant_are_found() {
+        let positions = |sql: &str, slots: &[SlotKind]| {
+            let mut parts = Vec::new();
+            for (at, text) in sql.split("{x}").enumerate() {
+                if at > 0 {
+                    parts.push(S("{x}"));
+                }
+                parts.push(T(text));
+            }
+            check_template_with_slots(
+                &template(&parts),
+                SqlDialect::PostgreSql,
+                slots,
+                SqlShape::Statement,
+            )
+            .map(|parsed| parsed.map(|parsed| parsed.constant_positions.into_iter().collect()))
+        };
+        let value = [SlotKind::Value];
+        let at = |position| Ok(Some(vec![(0, position)]));
+        let none = Ok(Some(Vec::new()));
+        for sql in [
+            "SET statement_timeout = {x}",
+            "SET LOCAL app.tenant_id = {x}",
+            "CREATE ROLE app LOGIN PASSWORD {x}",
+            "CREATE TABLE t (a int DEFAULT {x})",
+            "CREATE VIEW v AS SELECT * FROM t WHERE a = {x}",
+            "COPY (SELECT * FROM t WHERE a = {x}) TO STDOUT",
+            "SET search_path = {x}; SELECT 1",
+            "SET x = 1; SET y = {x}",
+        ] {
+            assert_eq!(
+                positions(sql, &value),
+                at(ConstantPosition::Statement),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT * FROM t WHERE ts > now() - INTERVAL {x} DAY",
+            "SELECT * FROM t WHERE d = DATE {x}",
+            "SELECT TIMESTAMP {x}",
+        ] {
+            assert_eq!(
+                positions(sql, &value),
+                at(ConstantPosition::TypedLiteral),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT * FROM t WHERE a = {x}",
+            "INSERT INTO t VALUES ({x}) RETURNING id",
+            "UPDATE t SET a = {x}",
+            "DELETE FROM t WHERE a = {x}",
+            "VALUES ({x})",
+            "WITH c AS (SELECT {x}) SELECT * FROM c",
+            "EXPLAIN SELECT * FROM t WHERE a = {x}",
+            "CREATE TABLE t2 AS SELECT * FROM t WHERE a = {x}",
+            "CALL p({x})",
+            "SET x = 1; SELECT {x}",
+            "SELECT * FROM t WHERE ts > now() - {x} * INTERVAL '1 day'",
+            "SELECT CAST({x} AS date)",
+        ] {
+            assert_eq!(positions(sql, &value), none, "{sql}");
+        }
+        // A literal is a constant.
+        assert_eq!(
+            positions("SET statement_timeout = {x}", &[SlotKind::Literal]),
             none
         );
     }
@@ -2480,23 +2998,27 @@ mod tests {
     }
 
     #[test]
-    fn plain_check_is_generic_sql_with_unknown_slots() {
+    fn slots_past_the_kinds_given_are_unknown() {
+        let parses = |parts: &[Part<'_>], dialect| {
+            check_template_with_slots(&template(parts), dialect, &[], SqlShape::Statement)
+                .map(|parsed| parsed.is_some())
+        };
         assert_eq!(
-            check_template(&template(&[
-                T("SELECT * FROM "),
-                S("{table}"),
-                T(" WHERE id = "),
-                S("{id}")
-            ])),
-            Ok(())
-        );
-        assert!(check_template(&template(&[T("SELECT * FROM")])).is_err());
-        assert_eq!(
-            check_template_with_profile(
-                &template(&[T("SELECT TOP 5 [id] FROM [users]")]),
-                SqlDialect::MsSql
+            parses(
+                &[
+                    T("SELECT * FROM "),
+                    S("{table}"),
+                    T(" WHERE id = "),
+                    S("{id}")
+                ],
+                SqlDialect::Generic
             ),
-            Ok(())
+            Ok(true)
+        );
+        assert!(parses(&[T("SELECT * FROM")], SqlDialect::Generic).is_err());
+        assert_eq!(
+            parses(&[T("SELECT TOP 5 [id] FROM [users]")], SqlDialect::MsSql),
+            Ok(true)
         );
     }
 

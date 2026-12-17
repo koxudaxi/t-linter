@@ -1194,6 +1194,196 @@ literal_comment: Annotated[Template, "sql"] = t"SELECT 1 -- {name:l}\n"
 }
 
 #[test]
+fn check_sql_placeholders_in_static_text_are_reported_where_only_interpolations_bind() {
+    let dir = test_dir("sql-static-placeholders");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"sqlite\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import sql
+from sqlalchemy import tstring
+
+uid = 1
+conn = psycopg.connect("")
+conn.execute(t"SELECT * FROM users WHERE id = :uid")
+conn.execute(t"SELECT * FROM users WHERE id = $1 AND name = {uid}")
+conn.execute(t"SELECT data::jsonb ? 'a' FROM users WHERE note = ':x' -- $1\n")
+sql.as_string(t"SELECT * FROM users WHERE id = $1")
+tstring(t"SELECT * FROM users WHERE id = :uid")
+tstring(t"SELECT * FROM users WHERE id = ? AND name = {uid}")
+tstring(t"SELECT * FROM users WHERE name = ':uid' AND id = {uid}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["start_column"].as_u64().unwrap(),
+                diagnostic["end_column"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (7, 47, 51, "sql-static-placeholder", "error"),
+            (8, 47, 49, "sql-static-placeholder", "error"),
+            (11, 42, 46, "sql-static-placeholder", "error"),
+            (12, 42, 43, "sql-static-placeholder", "error"),
+        ],
+        "{stdout}"
+    );
+    assert!(
+        json["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("psycopg sends ':uid' as written")
+    );
+    assert!(
+        json["diagnostics"][2]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("SQLAlchemy sends ':uid' as written")
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sql_interpolations_glued_to_a_name_are_reported() {
+    let dir = test_dir("sql-glued-names");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"sqlite\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import sql
+from sqlalchemy import literal_column, tstring
+
+day = "20261217"
+conn = psycopg.connect("")
+conn.execute(t"SELECT * FROM logs_{day}")
+sql.as_string(t"SELECT * FROM logs_{day}")
+conn.execute(t"SELECT * FROM {day:i}_archive")
+conn.execute(t"SELECT * FROM logs_{day:q}")
+conn.execute(t"SELECT * FROM app.{day:i}")
+tstring(t"SELECT * FROM logs_{day}")
+tstring(t"SELECT * FROM logs_{literal_column(day)}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (7, "sql-interpolation-in-name", "error"),
+            (8, "sql-interpolation-in-name", "warning"),
+            (9, "sql-interpolation-in-name", "error"),
+            (12, "sql-interpolation-in-name", "error"),
+        ],
+        "{stdout}"
+    );
+    assert!(
+        json["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("reads as part of the name it is glued to")
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_psycopg_parameters_where_postgresql_takes_a_constant_are_reported() {
+    let dir = test_dir("psycopg-constant-positions");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import sql
+
+ms, tenant, name, pw, days, d = 5000, "t", "app", "pw", 7, "2024-01-01"
+conn = psycopg.connect("")
+conn.execute(t"SET statement_timeout = {ms}")
+conn.execute(t"SET LOCAL app.tenant_id = {tenant}")
+conn.execute(t"CREATE ROLE {name:i} LOGIN PASSWORD {pw}")
+conn.execute(t"SELECT * FROM t WHERE ts > CURRENT_DATE - INTERVAL {days} DAY")
+conn.execute(t"SELECT * FROM t WHERE d = DATE {d}")
+conn.execute(t"SET statement_timeout = {ms:l}")
+conn.execute(t"SELECT * FROM t WHERE ts > CURRENT_DATE - {days} * INTERVAL '1 day'")
+conn.execute(t"EXPLAIN SELECT * FROM t WHERE d = {d}")
+sql.as_string(t"SET statement_timeout = {ms}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["start_column"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (6, 41, "sql-parameter-not-allowed", "error"),
+            (7, 43, "sql-parameter-not-allowed", "error"),
+            (8, 53, "sql-parameter-not-allowed", "error"),
+            (9, 68, "sql-parameter-not-allowed", "error"),
+            (10, 48, "sql-parameter-not-allowed", "error"),
+        ],
+        "{stdout}"
+    );
+    let message = |at: usize| json["diagnostics"][at]["message"].as_str().unwrap();
+    assert!(message(0).contains("write the value into the SQL with ':l'"));
+    assert!(message(3).contains("{x} * INTERVAL '1 day'"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_psycopg_multi_statement_is_an_error_only_with_bound_parameters() {
     let dir = test_dir("psycopg-sql-multi-statement");
     write_file(
@@ -1638,7 +1828,7 @@ tstring(t"SELECT * FROM users WHERE id NOT IN {ids} AND active")
             (11, "sql-in-clause", "warning", 0),
             (12, "sql-in-clause", "warning", 0),
             (13, "sql-in-clause", "warning", 0),
-            (14, "sql-multi-statement", "error", 0),
+            (14, "sql-multi-statement", "warning", 0),
             (15, "sql-in-clause", "warning", 0),
         ],
         "{stdout}"
@@ -1649,6 +1839,41 @@ tstring(t"SELECT * FROM users WHERE id NOT IN {ids} AND active")
     assert!(message(11).contains("'IN ({x})' fails for a list"));
     assert!(message(12).contains("runs only when x is a SQL element"));
     assert!(message(15).contains("runs only when x is a SQL element"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_multi_statement_is_an_error_only_where_sqlite3_runs_it() {
+    let dir = test_dir("sqlalchemy-multi-statement");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import tstring
+
+tstring(t"CREATE TABLE a (id int); CREATE INDEX a_id ON a (id)")
+"#,
+    );
+
+    // sqlite3 executes one statement at a time; mysqlclient and psycopg2 run them all.
+    for (dialect, severity) in [
+        ("sqlite", "error"),
+        ("generic", "warning"),
+        ("postgresql", "warning"),
+        ("mysql", "warning"),
+    ] {
+        write_file(
+            &dir.join("pyproject.toml"),
+            &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+        );
+        let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let diagnostics = json["diagnostics"].as_array().unwrap();
+
+        assert_eq!(diagnostics.len(), 1, "{dialect}: {stdout}");
+        assert_eq!(diagnostics[0]["rule"], "sql-multi-statement");
+        assert_eq!(diagnostics[0]["severity"], severity, "{dialect}");
+    }
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -1825,7 +2050,23 @@ tstring(t"SELECT * FROM users WHERE id = ANY({ {1, 2} })")
 
 #[test]
 fn check_sqlalchemy_values_in_quotes_are_reported_and_elements_are_not() {
+    // sqlite3 binds a value only where the SQL takes a parameter; PyMySQL and psycopg2
+    // write a number into the SQL, which runs there.
+    for (dialect, severity) in [
+        ("sqlite", "error"),
+        ("generic", "warning"),
+        ("postgresql", "warning"),
+    ] {
+        check_sqlalchemy_values_in_quotes_in(dialect, severity);
+    }
+}
+
+fn check_sqlalchemy_values_in_quotes_in(dialect: &str, severity: &str) {
     let dir = test_dir("sqlalchemy-in-quotes");
+    write_file(
+        &dir.join("pyproject.toml"),
+        &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+    );
     write_file(
         &dir.join("query.py"),
         r#"from sqlalchemy import column, literal_column, tstring
@@ -1866,18 +2107,19 @@ tstring(t"SELECT * FROM users WHERE name LIKE '%' || {name} || '%'")
             .map(|(line, rule, severity, _)| (*line, *rule, *severity))
             .collect::<Vec<_>>(),
         [
-            (5, "sql-interpolation-in-quotes", "error"),
-            (6, "sql-interpolation-in-quotes", "error"),
-            (7, "sql-interpolation-in-quotes", "warning"),
-            (8, "sql-interpolation-in-quotes", "error"),
+            (5, "sql-interpolation-in-quotes", severity),
+            (6, "sql-interpolation-in-quotes", severity),
+            (7, "sql-interpolation-in-quotes", severity),
+            (8, "sql-interpolation-in-quotes", severity),
         ],
-        "{stdout}"
+        "{dialect}: {stdout}"
     );
     assert!(diagnostics[0].3.contains("inside a string literal"));
     assert!(
         diagnostics[1]
             .3
-            .contains("column() or table() without the quotes")
+            .contains("column() or table() without the quotes"),
+        "{dialect}: {stdout}"
     );
     assert!(diagnostics[2].3.contains("remove it from the comment"));
 
@@ -1925,7 +2167,17 @@ tstring(t"a = = {user_id}")
 
 #[test]
 fn check_sqlalchemy_clauses_and_statements_composed_from_them_are_not_reported() {
+    for dialect in ["generic", "sqlite", "postgresql", "mysql"] {
+        check_sqlalchemy_composition_in(dialect);
+    }
+}
+
+fn check_sqlalchemy_composition_in(dialect: &str) {
     let dir = test_dir("sqlalchemy-composition");
+    write_file(
+        &dir.join("pyproject.toml"),
+        &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+    );
     write_file(
         &dir.join("query.py"),
         r#"from sqlalchemy import column, func, text, tstring
@@ -1955,6 +2207,23 @@ tstring(t"{head} FROM users WHERE id = {uid}")
 tstring(t"SELECT {func.count()} OVER (ORDER BY id) FROM users")
 tstring(t"SELECT * FROM users WHERE name IS {None}")
 
+from_users = tstring(t"FROM users u JOIN orders o ON o.uid = u.id WHERE u.active = {True}")
+tstring(t"SELECT count(*) {from_users}")
+tstring(t"SELECT u.id {from_users} LIMIT {n}")
+recent = tstring(t"WITH recent AS (SELECT id FROM users WHERE id > {n})")
+insert_head = tstring(t"INSERT INTO users (id, name)")
+tstring(t"{insert_head} VALUES ({uid}, {n})")
+update_head = tstring(t"UPDATE users")
+tstring(t"{update_head} SET name = {n} WHERE id = {uid}")
+upsert = tstring(t"ON CONFLICT (id) DO UPDATE SET name = excluded.name")
+tstring(t"INSERT INTO users (id, name) VALUES ({uid}, {n}) {upsert}")
+on_duplicate = tstring(t"ON DUPLICATE KEY UPDATE name = VALUES(name)")
+returning = tstring(t"RETURNING id")
+window = tstring(t"OVER (PARTITION BY u.active ORDER BY u.id)")
+nothing = tstring(t"")
+tstring(t"{nothing} SELECT * FROM users")
+tstring(t"{recent} SELECT * FROM recent")
+
 
 def build(where, limit):
     return tstring(t"SELECT id FROM users {where} {limit}")
@@ -1966,8 +2235,8 @@ def build(where, limit):
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(json["summary"]["templates_scanned"], 19);
-    assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
+    assert_eq!(json["summary"]["templates_scanned"], 35);
+    assert_eq!(json["summary"]["diagnostics"], 0, "{dialect}: {stdout}");
 
     let _ = fs::remove_dir_all(dir);
 }

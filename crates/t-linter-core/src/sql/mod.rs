@@ -66,6 +66,7 @@ impl SqlLibrary {
     pub fn lint_rules(
         self,
         path: &Path,
+        config: &SqlConfig,
         template: &TemplateStringInfo,
         parsed: Option<&ParsedSql>,
         module_context: &ModuleContext,
@@ -74,7 +75,13 @@ impl SqlLibrary {
             Self::Psycopg { server_params } => {
                 psycopg::lint_rules(path, template, parsed, module_context, server_params)
             }
-            Self::SqlAlchemy => sqlalchemy::lint_rules(path, template, parsed, module_context),
+            Self::SqlAlchemy => sqlalchemy::lint_rules(
+                path,
+                dialect(config, Some(self)),
+                template,
+                parsed,
+                module_context,
+            ),
         }
     }
 
@@ -128,10 +135,7 @@ pub fn check_template(
     library: Option<SqlLibrary>,
     module_context: &ModuleContext,
 ) -> BackendResult<Option<ParsedSql>> {
-    let dialect = library
-        .and_then(SqlLibrary::dialect)
-        .or_else(|| config.dialect.as_deref().and_then(|name| name.parse().ok()))
-        .unwrap_or_default();
+    let dialect = dialect(config, library);
     // The parser numbers interpolations in template order.
     let slots = template
         .parts
@@ -147,6 +151,14 @@ pub fn check_template(
         .collect::<Vec<_>>();
     let shape = library.map_or(SqlShape::Statement, SqlLibrary::shape);
     tstring_sql::check_template_with_slots(&template.to_template_input(), dialect, &slots, shape)
+}
+
+/// The dialect a template's SQL parses as: the library's, else the configured one.
+fn dialect(config: &SqlConfig, library: Option<SqlLibrary>) -> SqlDialect {
+    library
+        .and_then(SqlLibrary::dialect)
+        .or_else(|| config.dialect.as_deref().and_then(|name| name.parse().ok()))
+        .unwrap_or_default()
 }
 
 /// The library the template's call site names, else the configured one.
