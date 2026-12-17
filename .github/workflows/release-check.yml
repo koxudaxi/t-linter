@@ -51,6 +51,10 @@ jobs:
             runner: windows-latest
             target: x86_64-pc-windows-msvc
             maturin_args: --release --out dist --compatibility pypi
+          - os: linux
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            maturin_args: --release --out dist --compatibility pypi -i python3.14
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -73,6 +77,7 @@ jobs:
         if: ${{ matrix.os == 'linux' }}
         uses: PyO3/maturin-action@v1
         with:
+          before-script-linux: dnf install -y clang-devel
           target: ${{ matrix.target }}
           args: ${{ matrix.maturin_args }}
           manylinux: "2_28"
