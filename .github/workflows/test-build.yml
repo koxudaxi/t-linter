@@ -40,7 +40,8 @@ jobs:
       with:
         args: --release --out dist
         manylinux: '2_28'
-    
+        sccache: 'true'
+
     - name: Test installation
       run: |
         pip install dist/*.whl

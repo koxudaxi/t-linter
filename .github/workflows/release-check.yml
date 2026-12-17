@@ -69,6 +69,14 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # The Linux leg builds in docker and caches with sccache instead.
+      # Outside pull requests: build from scratch, store only new keys.
+      - name: Cache Rust dependencies
+        if: ${{ matrix.os != 'linux' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          lookup-only: ${{ github.event_name != 'pull_request' }}
+
       - name: Build wheel (Linux manylinux)
         if: ${{ matrix.os == 'linux' }}
         uses: PyO3/maturin-action@v1
@@ -124,6 +132,12 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.94.0
+
+      # Outside pull requests: build from scratch, store only new keys.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          lookup-only: ${{ github.event_name != 'pull_request' }}
 
       - name: Build bundled t-linter binary
         run: cargo build --release --bin t-linter
