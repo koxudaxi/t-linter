@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
 
+# Cancel superseded runs of a pull request. Other runs get their own group,
+# so every push to main runs to the end.
+concurrency:
+  group: test-build-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test-build:
     runs-on: ubuntu-latest
@@ -34,13 +40,35 @@ jobs:
 
     - name: Run Rust tests
       run: cargo test --workspace
-    
+
+  build-wheel:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    # Also puts ~/.local/bin on PATH, where pip installs the t-linter script.
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v7
+
+    # maturin-action pulls the image without retrying; a flaky registry read
+    # failed the job before, so pull it here with retries first.
+    - name: Pull manylinux image
+      run: |
+        for attempt in 1 2 3; do
+          docker pull quay.io/pypa/manylinux_2_28_x86_64:latest && exit 0
+          sleep $((attempt * 5))
+        done
+        exit 1
+
     - name: Build wheel
       uses: PyO3/maturin-action@v1
       with:
         args: --release --out dist
         manylinux: '2_28'
-    
+        sccache: 'true'
+
     - name: Test installation
       run: |
         pip install dist/*.whl

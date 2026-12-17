@@ -14,6 +14,12 @@ on:
       - 'zensical.toml'
       - 'scripts/build_llms_txt.py'
 
+# Cancel superseded runs of a pull request. Other runs get their own group,
+# so every push to main runs to the end.
+concurrency:
+  group: llms-txt-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: write
 
@@ -43,9 +49,9 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install dependencies
-        run: uv sync --group docs
+        run: uv sync --group docs --no-install-project
       - name: Build llms.txt
-        run: uv run python scripts/build_llms_txt.py
+        run: uv run --no-sync python scripts/build_llms_txt.py
       - name: Commit and push if changed
         if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         run: |

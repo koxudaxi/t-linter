@@ -69,6 +69,25 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # The Linux leg builds in docker and caches with sccache instead.
+      # Outside pull requests: build from scratch, store only new keys.
+      - name: Cache Rust dependencies
+        if: ${{ matrix.os != 'linux' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          lookup-only: ${{ github.event_name != 'pull_request' }}
+
+      # maturin-action pulls the image without retrying; a flaky registry read
+      # failed the job before, so pull it here with retries first.
+      - name: Pull manylinux image
+        if: ${{ matrix.os == 'linux' }}
+        run: |
+          for attempt in 1 2 3; do
+            docker pull quay.io/pypa/manylinux_2_28_x86_64:latest && exit 0
+            sleep $((attempt * 5))
+          done
+          exit 1
+
       - name: Build wheel (Linux manylinux)
         if: ${{ matrix.os == 'linux' }}
         uses: PyO3/maturin-action@v1
@@ -82,7 +101,7 @@ jobs:
         if: ${{ matrix.os != 'linux' }}
         shell: bash
         run: |
-          PYTHON_BIN="$(uv run --python 3.14 python - <<'PY'
+          PYTHON_BIN="$(uv run --no-project --python 3.14 python - <<'PY'
           import sys
           print(sys.executable)
           PY
@@ -124,6 +143,12 @@ jobs:
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.94.0
+
+      # Outside pull requests: build from scratch, store only new keys.
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          lookup-only: ${{ github.event_name != 'pull_request' }}
 
       - name: Build bundled t-linter binary
         run: cargo build --release --bin t-linter
