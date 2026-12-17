@@ -2050,7 +2050,23 @@ tstring(t"SELECT * FROM users WHERE id = ANY({ {1, 2} })")
 
 #[test]
 fn check_sqlalchemy_values_in_quotes_are_reported_and_elements_are_not() {
+    // sqlite3 binds a value only where the SQL takes a parameter; PyMySQL and psycopg2
+    // write a number into the SQL, which runs there.
+    for (dialect, severity) in [
+        ("sqlite", "error"),
+        ("generic", "warning"),
+        ("postgresql", "warning"),
+    ] {
+        check_sqlalchemy_values_in_quotes_in(dialect, severity);
+    }
+}
+
+fn check_sqlalchemy_values_in_quotes_in(dialect: &str, severity: &str) {
     let dir = test_dir("sqlalchemy-in-quotes");
+    write_file(
+        &dir.join("pyproject.toml"),
+        &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+    );
     write_file(
         &dir.join("query.py"),
         r#"from sqlalchemy import column, literal_column, tstring
@@ -2091,18 +2107,19 @@ tstring(t"SELECT * FROM users WHERE name LIKE '%' || {name} || '%'")
             .map(|(line, rule, severity, _)| (*line, *rule, *severity))
             .collect::<Vec<_>>(),
         [
-            (5, "sql-interpolation-in-quotes", "error"),
-            (6, "sql-interpolation-in-quotes", "error"),
-            (7, "sql-interpolation-in-quotes", "warning"),
-            (8, "sql-interpolation-in-quotes", "error"),
+            (5, "sql-interpolation-in-quotes", severity),
+            (6, "sql-interpolation-in-quotes", severity),
+            (7, "sql-interpolation-in-quotes", severity),
+            (8, "sql-interpolation-in-quotes", severity),
         ],
-        "{stdout}"
+        "{dialect}: {stdout}"
     );
     assert!(diagnostics[0].3.contains("inside a string literal"));
     assert!(
         diagnostics[1]
             .3
-            .contains("column() or table() without the quotes")
+            .contains("column() or table() without the quotes"),
+        "{dialect}: {stdout}"
     );
     assert!(diagnostics[2].3.contains("remove it from the comment"));
 
