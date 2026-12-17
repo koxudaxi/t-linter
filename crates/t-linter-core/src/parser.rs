@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
-use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
+use tree_sitter::{Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 use tstring_syntax::{
     SourcePosition, SourceSpan, TemplateInput, TemplateInterpolation, TemplateSegment,
 };
@@ -1243,7 +1243,8 @@ impl TemplateStringParser {
 
     /// The signature a module gets under `name` through its imports:
     /// `from pkg.api import render` binds it as `render` and `pkg.api.render`, and
-    /// `import pkg.api` or `from pkg import api` binds `pkg.api.render`.
+    /// `import pkg.api` or `from pkg import api` binds `pkg.api.render`. An import in a
+    /// function or class body binds only the import target, which its callees resolve to.
     fn imported_callable_signature(
         &self,
         module_type_data: &ModuleTypeData,
@@ -1254,13 +1255,16 @@ impl TemplateStringParser {
         let mut import_targets = module_type_data
             .imports
             .iter()
+            .filter(|(alias, _)| alias.as_str() == name)
+            .chain(
+                module_type_data
+                    .scoped_import_bindings
+                    .iter()
+                    .map(|binding| (&binding.name, &binding.import_target))
+                    .filter(|(_, import_target)| import_target.as_str() == name),
+            )
             .filter(|(alias, import_target)| {
-                (alias.as_str() == name || import_target.as_str() == name)
-                    && import_matches_resolution_filter(
-                        alias,
-                        import_target,
-                        import_resolution_filter,
-                    )
+                import_matches_resolution_filter(alias, import_target, import_resolution_filter)
             })
             .map(|(_, import_target)| import_target.as_str())
             .collect::<Vec<_>>();
@@ -1783,7 +1787,7 @@ impl TemplateStringParser {
                     .map(|node| node.utf8_text(source.as_bytes()))
                     .transpose()?;
                 processed_nodes.insert(node_id);
-                let info = self.extract_template_info(
+                let mut info = self.extract_template_info(
                     node,
                     source,
                     var_name,
@@ -1797,6 +1801,31 @@ impl TemplateStringParser {
                     scope_directives,
                     name_bindings,
                 )?;
+                // Each interpolation's name resolves where the template is, as a callee there.
+                for part in &mut info.parts {
+                    let TemplatePart::Interpolation(interpolation) = part else {
+                        continue;
+                    };
+                    let location = &interpolation.location;
+                    let Some(reference) = node
+                        .descendant_for_point_range(
+                            Point::new(location.start_line - 1, location.start_column - 1),
+                            Point::new(location.end_line - 1, location.end_column - 1),
+                        )
+                        .and_then(interpolation_reference)
+                    else {
+                        continue;
+                    };
+                    interpolation.import_target = self.resolve_callee_import_target(
+                        reference.utf8_text(source.as_bytes())?,
+                        Some(reference),
+                        source,
+                        context,
+                        assignments,
+                        scope_directives,
+                        name_bindings,
+                    )?;
+                }
                 templates.push(info);
             }
         }
@@ -2284,6 +2313,7 @@ impl TemplateStringParser {
                         .to_string(),
                     location,
                     interpolation_index,
+                    import_target: None,
                 },
                 format_expressions,
             }
@@ -2600,34 +2630,6 @@ impl TemplateStringParser {
         scope_directives: &[ScopeDirective],
         name_bindings: &[NameBinding],
     ) -> Result<Option<&'a CallableSignature>> {
-        if let Some(signatures) = context.callable_signatures.get(callee) {
-            if !self.callee_matches_lookup_target(
-                callee,
-                callee_node,
-                source,
-                context,
-                assignments,
-                scope_directives,
-                name_bindings,
-            )? {
-                return Ok(None);
-            }
-            if !callee.contains('.')
-                && context.imports.contains_key(callee)
-                && direct_callable_reference_is_shadowed(
-                    callee_node,
-                    source,
-                    assignments,
-                    scope_directives,
-                    name_bindings,
-                    context.local_callable_signature_names.contains(callee),
-                )?
-            {
-                return Ok(None);
-            }
-            return Ok(Some(signatures));
-        }
-
         let Some(import_target) = self.resolve_callee_import_target(
             callee,
             callee_node,
@@ -2641,39 +2643,17 @@ impl TemplateStringParser {
             return Ok(None);
         };
 
+        if let Some(signatures) = context.callable_signatures.get(callee)
+            && callee_matches_lookup_target(callee, &import_target, context)
+        {
+            return Ok(Some(signatures));
+        }
+
         Ok(context.callable_signatures.get(&import_target))
     }
 
-    fn callee_matches_lookup_target(
-        &self,
-        callee: &str,
-        callee_node: Option<Node>,
-        source: &str,
-        context: &ModuleContext,
-        assignments: &[VariableAssignment],
-        scope_directives: &[ScopeDirective],
-        name_bindings: &[NameBinding],
-    ) -> Result<bool> {
-        if !callee.contains('.') {
-            return Ok(true);
-        }
-
-        let Some(import_target) = self.resolve_callee_import_target(
-            callee,
-            callee_node,
-            source,
-            context,
-            assignments,
-            scope_directives,
-            name_bindings,
-        )?
-        else {
-            return Ok(false);
-        };
-
-        Ok(callable_matches_import_target(callee, &import_target))
-    }
-
+    /// What the callee refers to through the imports in scope where it is called, with the
+    /// attributes written after its root name; a local definition refers to itself.
     fn resolve_callee_import_target(
         &self,
         callee: &str,
@@ -2684,36 +2664,39 @@ impl TemplateStringParser {
         scope_directives: &[ScopeDirective],
         name_bindings: &[NameBinding],
     ) -> Result<Option<String>> {
-        if callee.contains('.') {
-            if module_reference_is_shadowed(
-                callee_node,
-                source,
-                assignments,
-                scope_directives,
-                name_bindings,
-            )? {
-                return Ok(None);
-            }
-
-            let Some(root_identifier) = callee_node.and_then(root_identifier_node) else {
-                return Ok(None);
-            };
-            let import_target = resolve_import_target_for_identifier(
-                root_identifier,
+        let root = root_identifier_text(callee);
+        let root_identifier = callee_node.and_then(root_identifier_node);
+        let import_target = match root_identifier {
+            Some(identifier) => resolve_import_target_for_identifier(
+                identifier,
                 source,
                 scope_directives,
                 &context.scoped_import_bindings,
-            )?
-            .or_else(|| context.imports.get(root_identifier_text(callee)).cloned());
+            )?,
+            None => None,
+        }
+        .or_else(|| context.imports.get(root).cloned());
+
+        if callee.contains('.') {
             let Some(import_target) = import_target else {
                 return Ok(None);
             };
-
-            let suffix = &callee[root_identifier_text(callee).len()..];
+            if root_identifier.is_none()
+                || module_reference_is_shadowed(
+                    callee_node,
+                    source,
+                    assignments,
+                    scope_directives,
+                    name_bindings,
+                )?
+            {
+                return Ok(None);
+            }
+            let suffix = &callee[root.len()..];
             return Ok(Some(format!("{import_target}{suffix}")));
         }
 
-        if context.imports.contains_key(callee)
+        if import_target.is_some()
             && direct_callable_reference_is_shadowed(
                 callee_node,
                 source,
@@ -2726,7 +2709,7 @@ impl TemplateStringParser {
             return Ok(None);
         }
 
-        Ok(context.imports.get(callee).cloned().or_else(|| {
+        Ok(import_target.or_else(|| {
             context
                 .callable_signatures
                 .contains_key(callee)
@@ -4000,6 +3983,24 @@ fn root_identifier_text(callee: &str) -> &str {
 
 fn callable_matches_import_target(callee: &str, import_target: &str) -> bool {
     callee == import_target || callee.starts_with(&format!("{import_target}."))
+}
+
+/// Whether the signature keyed by the callee as written is the one of what it refers to.
+/// The key names a module-level definition or import, which an import in a function or
+/// class body rebinds there.
+fn callee_matches_lookup_target(
+    callee: &str,
+    import_target: &str,
+    context: &ModuleContext,
+) -> bool {
+    if callee.contains('.') {
+        return callable_matches_import_target(callee, import_target);
+    }
+    import_target == callee
+        || context
+            .imports
+            .get(callee)
+            .is_some_and(|target| target == import_target)
 }
 
 fn import_matches_resolution_filter(
@@ -5638,6 +5639,21 @@ fn root_identifier_node(node: Node) -> Option<Node> {
     }
 }
 
+/// The name an interpolation refers to: the callee of the call its expression starts with,
+/// as `func.count` in `{func.count(x).label('n')}`, else the expression, as in `{Card}`.
+/// `None` when that is not a name or an attribute of one.
+fn interpolation_reference(expression: Node) -> Option<Node> {
+    let mut reference = expression;
+    let mut node = Some(expression);
+    while let Some(current) = node {
+        if current.kind() == "call" {
+            reference = current.child_by_field_name("function")?;
+        }
+        node = current.child(0);
+    }
+    root_identifier_node(reference).map(|_| reference)
+}
+
 fn is_comprehension_node(node: Node) -> bool {
     matches!(
         node.kind(),
@@ -5942,6 +5958,11 @@ pub struct InterpolationInfo {
     pub raw_source: String,
     pub location: Location,
     pub interpolation_index: usize,
+    /// What the interpolation's name refers to through the imports in scope at the
+    /// template, with the attributes written after it, as `sqlalchemy.func.count` for
+    /// `{func.count(x)}` after `from sqlalchemy import func`. The name is the callee of the
+    /// call the expression starts with, else the expression when it is a name.
+    pub import_target: Option<String>,
 }
 
 impl TemplateStringInfo {
@@ -6973,6 +6994,7 @@ html = t"""
                     end_column: 8,
                 },
                 interpolation_index: 0,
+                import_target: None,
             }),
             TemplatePart::Static(StaticTextSegment {
                 text: "<span>".to_string(),
@@ -7043,6 +7065,7 @@ html = t"""
                     end_column: 8,
                 },
                 interpolation_index: 0,
+                import_target: None,
             }),
             TemplatePart::Static(StaticTextSegment {
                 text: "<span>".to_string(),
@@ -7112,6 +7135,7 @@ html = t"""
                         end_column: 6,
                     },
                     interpolation_index: 0,
+                    import_target: None,
                 }),
                 TemplatePart::Static(StaticTextSegment {
                     text: String::new(),
@@ -7130,6 +7154,7 @@ html = t"""
                         end_column: 4,
                     },
                     interpolation_index: 1,
+                    import_target: None,
                 }),
             ],
             flags: TemplateStringFlags::default(),
@@ -7183,6 +7208,7 @@ html = t"""
                         end_column: 15,
                     },
                     interpolation_index: 0,
+                    import_target: None,
                 }),
             ],
             flags: TemplateStringFlags::default(),

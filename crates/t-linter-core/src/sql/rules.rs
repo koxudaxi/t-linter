@@ -52,7 +52,6 @@ pub(super) enum Finding<'a> {
 pub(super) fn findings<'a>(
     template: &'a TemplateStringInfo,
     parsed: Option<&ParsedSql>,
-    module_context: &ModuleContext,
 ) -> Vec<Finding<'a>> {
     let mut findings = Vec::new();
 
@@ -70,7 +69,7 @@ pub(super) fn findings<'a>(
             findings.push(Finding::FormatSpec(interpolation, spec));
         }
 
-        if let Some(target) = resolve_expression_target(&interpolation.expression, module_context) {
+        if let Some(target) = resolve_expression_target(interpolation) {
             findings.push(Finding::ExpressionTarget(interpolation, target));
         }
 
@@ -139,25 +138,20 @@ pub(super) fn in_token_rule(token: EnclosingToken) -> &'static str {
     }
 }
 
-pub(super) fn resolve_expression_target(
-    expression: &str,
-    context: &ModuleContext,
-) -> Option<String> {
-    let expression = expression.trim();
+/// What the interpolation calls: the import target its callee refers to where the template
+/// is, else the callee as written; `string.templatelib.Template` for a nested t-string.
+pub(super) fn resolve_expression_target(interpolation: &InterpolationInfo) -> Option<String> {
+    let expression = interpolation.expression.trim();
     if is_nested_template_literal(expression) {
         return Some("string.templatelib.Template".to_string());
     }
     let callee = expression.split_once('(')?.0.trim();
-    let root = callee.split('.').next()?;
-    let target = context
-        .imports
-        .get(root)
-        .map(|import_target| {
-            let suffix = callee.strip_prefix(root).unwrap_or_default();
-            format!("{import_target}{suffix}")
-        })
-        .unwrap_or_else(|| callee.to_string());
-    Some(target)
+    Some(
+        interpolation
+            .import_target
+            .clone()
+            .unwrap_or_else(|| callee.to_string()),
+    )
 }
 
 /// How the module can write `path`, a library name that importing the library makes

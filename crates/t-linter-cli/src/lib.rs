@@ -269,6 +269,14 @@ pub fn check(
         for rendered_diff in rendered_diffs {
             print!("{rendered_diff}");
         }
+        // The diff is the output, so the inputs that failed are reported on stderr.
+        for diagnostic in report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| is_read_failure(diagnostic))
+        {
+            eprintln!("{}", render_human_diagnostic(diagnostic));
+        }
     } else {
         match format {
             OutputFormat::Human => print_human_report(&report),
@@ -596,10 +604,11 @@ fn check_failure_to_result(failure: &DiscoveryFailure) -> LintFileResult {
 }
 
 fn has_read_failure(result: &LintFileResult) -> bool {
-    result
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.rule == "file-read-error")
+    result.diagnostics.iter().any(is_read_failure)
+}
+
+fn is_read_failure(diagnostic: &LintDiagnostic) -> bool {
+    diagnostic.rule == "file-read-error"
 }
 
 fn rewrite_lint_result_path(result: &mut LintFileResult, display_path: &Path) {
@@ -840,22 +849,7 @@ fn print_format_summary(summary: &FormatSummary, check: bool) {
 
 fn print_human_report(report: &CheckReport) {
     for diagnostic in &report.diagnostics {
-        let language = diagnostic
-            .language
-            .as_ref()
-            .map(|language| format!(" (language={language})"))
-            .unwrap_or_default();
-
-        println!(
-            "{}:{}:{}: {}[{}] {}{}",
-            diagnostic.file.display(),
-            diagnostic.start_line,
-            diagnostic.start_column,
-            severity_label(diagnostic.severity),
-            diagnostic.rule,
-            diagnostic.message,
-            language
-        );
+        println!("{}", render_human_diagnostic(diagnostic));
     }
 
     println!(
@@ -865,6 +859,24 @@ fn print_human_report(report: &CheckReport) {
         report.summary.diagnostics,
         report.summary.failed_files
     );
+}
+
+fn render_human_diagnostic(diagnostic: &LintDiagnostic) -> String {
+    let language = diagnostic
+        .language
+        .as_ref()
+        .map(|language| format!(" (language={language})"))
+        .unwrap_or_default();
+    format!(
+        "{}:{}:{}: {}[{}] {}{}",
+        diagnostic.file.display(),
+        diagnostic.start_line,
+        diagnostic.start_column,
+        severity_label(diagnostic.severity),
+        diagnostic.rule,
+        diagnostic.message,
+        language
+    )
 }
 
 fn print_github_report(report: &CheckReport) {

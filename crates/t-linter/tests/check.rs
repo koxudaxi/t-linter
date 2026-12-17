@@ -737,6 +737,60 @@ cur.execute(t"SELECT * FROM users WHERE id = {user_id!r}")
     let _ = fs::remove_dir_all(dir);
 }
 
+/// psycopg names imported in a function make its calls psycopg's there only.
+#[test]
+fn check_psycopg_imported_in_a_function_applies_in_its_scope() {
+    let dir = test_dir("psycopg-scoped-imports");
+    write_file(
+        &dir.join("query.py"),
+        r#"def render(user_id):
+    from psycopg.sql import as_string
+    return as_string(t"SELECT * FROM users WHERE id = {user_id!r}")
+
+
+def render_aliased(user_id):
+    from psycopg.sql import as_string as render
+    from psycopg import sql
+    render(t"SELECT * FROM users WHERE id = {user_id!r}")
+    return sql.as_string(t"SELECT * FROM users WHERE id = {user_id!r}")
+
+
+def run(user_id):
+    from psycopg import connect
+    import psycopg
+    with connect() as conn, psycopg.connect() as other:
+        conn.execute(t"SELECT * FROM users WHERE id = {user_id!r}")
+        other.execute(t"SELECT * FROM users WHERE id = {user_id!r}")
+
+
+def sibling(user_id):
+    as_string(t"SELECT * FROM users WHERE id = {user_id!r}")
+    with connect() as conn:
+        conn.execute(t"SELECT * FROM users WHERE id = {user_id!r}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "sql-conversion-unsupported");
+            assert_eq!(diagnostic["severity"], "error");
+            diagnostic["start_line"].as_u64().unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["templates_scanned"], 7);
+    assert_eq!(lines, [3, 9, 10, 17, 18], "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn check_fix_applies_suggested_edits_and_reports_remaining_diagnostics() {
     let dir = test_dir("check-fix");
@@ -1215,6 +1269,7 @@ sql.as_string(t"SELECT * FROM users WHERE id = $1")
 tstring(t"SELECT * FROM users WHERE id = :uid")
 tstring(t"SELECT * FROM users WHERE id = ? AND name = {uid}")
 tstring(t"SELECT * FROM users WHERE name = ':uid' AND id = {uid}")
+tstring(t"SELECT * FROM users WHERE id = @uid")
 "#,
     );
 
@@ -1244,6 +1299,7 @@ tstring(t"SELECT * FROM users WHERE name = ':uid' AND id = {uid}")
             (8, 47, 49, "sql-static-placeholder", "error"),
             (11, 42, 46, "sql-static-placeholder", "error"),
             (12, 42, 43, "sql-static-placeholder", "error"),
+            (14, 42, 46, "sql-static-placeholder", "error"),
         ],
         "{stdout}"
     );
@@ -1310,7 +1366,7 @@ tstring(t"SELECT * FROM logs_{literal_column(day)}")
         [
             (7, "sql-interpolation-in-name", "error"),
             (8, "sql-interpolation-in-name", "warning"),
-            (9, "sql-interpolation-in-name", "error"),
+            (9, "sql-interpolation-in-name", "warning"),
             (12, "sql-interpolation-in-name", "error"),
         ],
         "{stdout}"
@@ -1344,6 +1400,7 @@ conn.execute(t"SET statement_timeout = {ms:l}")
 conn.execute(t"SELECT * FROM t WHERE ts > CURRENT_DATE - {days} * INTERVAL '1 day'")
 conn.execute(t"EXPLAIN SELECT * FROM t WHERE d = {d}")
 sql.as_string(t"SET statement_timeout = {ms}")
+conn.execute(t"EXECUTE p({ms})")
 "#,
     );
 
@@ -1757,6 +1814,185 @@ with engine.connect() as conn, Session(engine) as session:
 
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(lines, (11..=19).collect::<Vec<_>>(), "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// An import in a function or class body binds its name there and in the functions nested
+/// in it, as Python does: not in sibling functions, methods or a function that rebinds it.
+#[test]
+fn check_sqlalchemy_tstring_imported_in_a_function_or_class_applies_in_its_scope() {
+    let dir = test_dir("sqlalchemy-scoped-imports");
+    write_file(
+        &dir.join("query.py"),
+        r#"def find(session, user_id):
+    from sqlalchemy import tstring
+    return session.execute(tstring(t"SELECT * FROM users WHERE id = {user_id!r}"))
+
+
+def sibling(session, user_id):
+    return session.execute(tstring(t"SELECT * FROM users WHERE id = {user_id!r}"))
+
+
+def aliased(session, user_id):
+    from sqlalchemy import tstring as ts
+    import sqlalchemy as sa
+    session.execute(ts(t"SELECT * FROM users WHERE id = {user_id!r}"))
+    return session.execute(sa.tstring(t"SELECT * FROM users WHERE id = {user_id!r}"))
+
+
+def outer(session, user_id):
+    from sqlalchemy import tstring
+
+    def nested():
+        return session.execute(tstring(t"SELECT * FROM users WHERE id = {user_id!r}"))
+
+    def rebound(tstring):
+        return session.execute(tstring(t"SELECT * FROM users WHERE id = {user_id!r}"))
+
+    return nested, rebound
+
+
+class Repository:
+    from sqlalchemy import tstring
+
+    query = tstring(t"SELECT * FROM users WHERE id = {user_id!r}")
+
+    def find(self, session, user_id):
+        return session.execute(tstring(t"SELECT * FROM users WHERE id = {user_id!r}"))
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "sql-conversion-unsupported");
+            assert_eq!(diagnostic["severity"], "warning");
+            diagnostic["start_line"].as_u64().unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["templates_scanned"], 8);
+    assert_eq!(lines, [3, 13, 14, 21, 32], "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A module import applies in every function unless the function binds the name itself.
+#[test]
+fn check_sqlalchemy_module_import_applies_in_functions_that_do_not_rebind_it() {
+    let dir = test_dir("sqlalchemy-shadowed-imports");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import literal_column, tstring
+
+
+def module_level(user_id):
+    return tstring(t"SELECT * FROM users WHERE id = {user_id!r}")
+
+
+def imported_again(user_id):
+    from templates import tstring
+    return tstring(t"SELECT * FROM users WHERE id = {user_id!r}")
+
+
+def parameter(tstring, user_id):
+    return tstring(t"SELECT * FROM users WHERE id = {user_id!r}")
+
+
+def element(literal_column):
+    return tstring(t"SELECT * FROM users WHERE name LIKE '%{literal_column}%' OR name LIKE '%{literal_column('x')}%'")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["start_column"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (5, 54, "sql-conversion-unsupported"),
+            (18, 61, "sql-interpolation-in-quotes"),
+            (18, 95, "sql-interpolation-in-quotes"),
+        ],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// SQL elements built from names a function imports render as SQL there; in a sibling
+/// function the same names are values that SQLAlchemy binds.
+#[test]
+fn check_sqlalchemy_elements_imported_in_a_function_are_elements_in_its_scope() {
+    let dir = test_dir("sqlalchemy-scoped-elements");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import tstring
+
+
+def find(session):
+    from sqlalchemy import func, literal_column, select, text
+    session.execute(tstring(t"SELECT * FROM users WHERE name LIKE '%{literal_column('x')}%'"))
+    session.execute(tstring(t"SELECT * FROM users WHERE id IN ({select(literal_column('id'))})"))
+    session.execute(tstring(t"SELECT {func.count(literal_column('id'))} OVER (PARTITION BY x) FROM users"))
+    session.execute(tstring(t"SELECT 1 {text('UNION ALL')} SELECT 2"))
+
+
+def sibling(session):
+    session.execute(tstring(t"SELECT * FROM users WHERE name LIKE '%{literal_column('x')}%'"))
+    session.execute(tstring(t"SELECT * FROM users WHERE id IN ({select(literal_column('id'))})"))
+    session.execute(tstring(t"SELECT {func.count(literal_column('id'))} OVER (PARTITION BY x) FROM users"))
+    session.execute(tstring(t"SELECT 1 {text('UNION ALL')} SELECT 2"))
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (13, "sql-interpolation-in-quotes"),
+            (14, "sql-in-clause"),
+            (15, "embedded-parse-error"),
+            (16, "embedded-parse-error"),
+        ],
+        "{stdout}"
+    );
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -3780,6 +4016,64 @@ def render_yaml(template: Annotated[Template, "yaml"]) -> object:
 }
 
 #[test]
+fn check_uses_function_local_from_import_within_scope() {
+    let dir = test_dir("installed-package-function-local-from-import-check");
+    let site_packages = dir.join("site-packages");
+    write_file(
+        &site_packages.join("typed_api").join("__init__.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+def render_yaml(template: Annotated[Template, "yaml"]) -> object:
+    return None
+"#,
+    );
+    write_file(
+        &dir.join("broken.py"),
+        r#"def outer():
+    from typed_api import render_yaml as render
+    config = t"name: bad: {name}"
+    render(config)
+    render(t"name: bad: {name}")
+
+
+def sibling():
+    render(t"name: bad: {name}")
+
+
+class Page:
+    from typed_api import render_yaml
+    body = render_yaml(t"name: bad: {name}")
+
+    def method(self):
+        return render_yaml(t"name: bad: {name}")
+"#,
+    );
+
+    let output = run_check_with_pythonpath(
+        &dir,
+        &["check", "broken.py", "--format", "json"],
+        Some(&site_packages),
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["language"], "yaml");
+            diagnostic["start_line"].as_u64().unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(lines, [3, 5, 14], "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_function_local_import_does_not_leak_to_module_scope() {
     let dir = test_dir("installed-package-function-local-import-no-leak-check");
     let site_packages = dir.join("site-packages");
@@ -4351,6 +4645,44 @@ page = html(t"<{Button} disabled />")
             .unwrap()
             .contains("missing required prop 'label'")
     );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A component imported in a function is checked against its signature there; a sibling
+/// function that does not import it has no signature to check against.
+#[test]
+fn check_reports_tdom_component_props_via_function_local_import() {
+    let dir = test_dir("tdom-function-local-import");
+    write_file(
+        &dir.join("components.py"),
+        r#"def Button(*, label: str, disabled: bool = False) -> object:
+    return None
+"#,
+    );
+    write_file(
+        &dir.join("broken.py"),
+        r#"from tdom import html
+
+
+def page():
+    from components import Button as PrimaryButton
+    return html(t"<{PrimaryButton} disabled />")
+
+
+def sibling():
+    return html(t"<{PrimaryButton} disabled />")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "broken.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 1, "{stdout}");
+    assert_eq!(json["diagnostics"][0]["start_line"], 6);
+    assert_eq!(json["diagnostics"][0]["rule"], "component-missing-prop");
 
     let _ = fs::remove_dir_all(dir);
 }

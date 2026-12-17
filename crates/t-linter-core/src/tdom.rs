@@ -1,6 +1,7 @@
 use tstring_tdom::ComponentPropValueKind;
 
 use crate::parser::{CallableParameter, CallableSignature, CallableValueType, ModuleContext};
+use crate::{TemplatePart, TemplateStringInfo};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ComponentPropExpectedType {
@@ -8,20 +9,20 @@ pub(crate) struct ComponentPropExpectedType {
     pub import_module: Option<String>,
 }
 
+/// The signature of the component the template's interpolation `expression` names, as the
+/// parser resolved the name where the template is.
 pub(crate) fn resolve_component_signature<'a>(
     module_context: &'a ModuleContext,
+    template: &TemplateStringInfo,
     expression: &str,
 ) -> Option<&'a CallableSignature> {
-    module_context
-        .callable_signatures
-        .get(expression)
-        .or_else(|| {
-            let (base, suffix) = expression.split_once('.')?;
-            let import_target = module_context.imports.get(base)?;
-            module_context
-                .callable_signatures
-                .get(&format!("{import_target}.{suffix}"))
-        })
+    let import_target = template.parts.iter().find_map(|part| match part {
+        TemplatePart::Interpolation(interpolation) if interpolation.expression == expression => {
+            interpolation.import_target.as_deref()
+        }
+        _ => None,
+    })?;
+    module_context.callable_signatures.get(import_target)
 }
 
 pub(crate) fn expected_type_for_component_prop(

@@ -388,8 +388,11 @@ fn tdom_interpolation_type_requirements(
             if context.prop_name.as_ref() == "children" {
                 return None;
             }
-            let signature =
-                resolve_component_signature(module_context, context.component_expression)?;
+            let signature = resolve_component_signature(
+                module_context,
+                template,
+                context.component_expression,
+            )?;
             if signature.requires_positional {
                 return None;
             }

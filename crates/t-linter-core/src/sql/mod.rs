@@ -86,14 +86,10 @@ impl SqlLibrary {
     }
 
     /// What the interpolation becomes in the SQL the library sends.
-    pub fn slot_kind(
-        self,
-        interpolation: &InterpolationInfo,
-        module_context: &ModuleContext,
-    ) -> SlotKind {
+    pub fn slot_kind(self, interpolation: &InterpolationInfo) -> SlotKind {
         match self {
             Self::Psycopg { server_params } => psycopg::slot_kind(interpolation, server_params),
-            Self::SqlAlchemy => sqlalchemy::slot_kind(interpolation, module_context),
+            Self::SqlAlchemy => sqlalchemy::slot_kind(interpolation),
         }
     }
 
@@ -133,7 +129,6 @@ pub fn check_template(
     config: &SqlConfig,
     template: &TemplateStringInfo,
     library: Option<SqlLibrary>,
-    module_context: &ModuleContext,
 ) -> BackendResult<Option<ParsedSql>> {
     let dialect = dialect(config, library);
     // The parser numbers interpolations in template order.
@@ -143,7 +138,7 @@ pub fn check_template(
         .filter_map(|part| match part {
             TemplatePart::Interpolation(interpolation) => {
                 Some(library.map_or(SlotKind::Unknown, |library| {
-                    library.slot_kind(interpolation, module_context)
+                    library.slot_kind(interpolation)
                 }))
             }
             TemplatePart::Static(_) => None,
