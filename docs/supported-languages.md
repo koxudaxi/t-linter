@@ -140,7 +140,11 @@ Each dialect's syntax is that of the `sqlparser` crate, which lacks parts of
 some databases' grammars. With `dialect = "sqlite"` and with `postgresql`
 (psycopg templates included), SQL that `sqlparser` rejects is also parsed with
 the database's own grammar: SQLite's (the `sqlite3-parser` crate) or the
-PostgreSQL server's (the `pg_query` crate). It is valid when the database takes
+PostgreSQL server's (the `pg_query` crate). With no dialect set (`generic`),
+which names no database, SQLite's grammar judges it. PostgreSQL's does not
+there: it reads a name before a string as a typed literal, as in
+`date '2024-01-01'`, so it would take two interpolations side by side, such as
+`id = {a} {b}`, as one value. It is valid when the database takes
 it, with every interpolation as one of the tokens it may become (up to 256
 combinations of them; PostgreSQL gives no error position, so in a statement with
 more, only the last interpolation is tried again and valid SQL may still be
@@ -170,8 +174,9 @@ changed, or two letters swapped), or two in a word of six letters or more, and
 `form` in `PRAGMA table_info(form)` are not reported. SQL that only the database's grammar takes reports no
 `sql-in-clause`, `sql-static-placeholder` or `sql-parameter-not-allowed`
 findings, which come from `sqlparser`'s parse. Other dialects use `sqlparser`
-alone, and SQL is not checked when `sqlparser` knows its kind of statement in
-another dialect but not in this one: it stops at the statement's first word,
+alone. In them, and in the generic one when SQLite rejects the SQL, SQL is not
+checked when `sqlparser` knows its kind of statement in another dialect but not
+in this one: it stops at the statement's first word,
 such as PostgreSQL's `LISTEN` with no dialect set, or at the object type after
 `CREATE`, `ALTER` or `DROP`, such as MySQL's `CREATE FUNCTION`, and another
 dialect parses past it. A misspelt word or a clause such as `WHERE x = 1`

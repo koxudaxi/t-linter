@@ -3114,6 +3114,45 @@ tstring(t"SELECT id FROM users WHERE id {n}")
     }
 }
 
+/// Without a dialect, SQLite's grammar judges SQL that `sqlparser` rejects, so SQLite's
+/// `PRAGMA` values parse, while interpolations side by side are still reported.
+#[test]
+fn check_generic_dialect_takes_sql_that_sqlite_takes() {
+    let dir = test_dir("sql-generic-sqlite");
+    write_file(
+        &dir.join("query.py"),
+        r#"from string.templatelib import Template
+from typing import Annotated
+
+journal: Annotated[Template, "sql"] = t"PRAGMA journal_mode=WAL"
+
+
+def find(uid, name):
+    query: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id = {uid} {name}"
+    return query
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let reported = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(reported, [(8, "embedded-parse-error")], "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn check_skips_statements_sqlparser_lacks_in_dialects_without_a_database_grammar() {
     let dir = test_dir("sql-unknown-statement");

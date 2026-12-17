@@ -150,27 +150,18 @@ impl SqlDialect {
         self != Self::PostgreSql
     }
 
-    /// The database's own grammar, which judges SQL that `sqlparser` rejects: SQLite's,
+    /// The databases' own grammars, which judge SQL that `sqlparser` rejects: SQLite's,
     /// which `sqlite3-parser` generates from SQLite's Lemon grammar, and PostgreSQL's,
-    /// which `pg_query` builds from the PostgreSQL server's source.
-    fn exact_grammar(self) -> Option<ExactGrammar> {
+    /// which `pg_query` builds from the PostgreSQL server's source. The generic dialect
+    /// names no database, so SQL that SQLite takes is valid in it. PostgreSQL's grammar
+    /// reads a name before a string as a typed literal, as in `date '2024-01-01'`, which
+    /// would take two interpolations side by side, `id = {a} {b}`, as one.
+    fn exact_grammars(self) -> &'static [ExactGrammar] {
         match self {
-            Self::Sqlite => Some(ExactGrammar {
-                database: "SQLite",
-                parse: parse_sqlite,
-                // The guard of SQLite's lexer, as the lookup takes words of two bytes or more.
-                is_keyword: |word| {
-                    word.len() >= 2
-                        && word.is_ascii()
-                        && sqlite3_parser::dialect::keyword_token(word.as_bytes()).is_some()
-                },
-            }),
-            Self::PostgreSql => Some(ExactGrammar {
-                database: "PostgreSQL",
-                parse: parse_postgresql,
-                is_keyword: is_postgresql_keyword,
-            }),
-            _ => None,
+            Self::Sqlite => &[SQLITE_GRAMMAR],
+            Self::PostgreSql => &[POSTGRESQL_GRAMMAR],
+            Self::Generic => &[SQLITE_GRAMMAR],
+            _ => &[],
         }
     }
 
@@ -670,11 +661,12 @@ pub fn check_template_with_slots(
 ) -> BackendResult<Option<ParsedSql>> {
     let parser_dialect = dialect.parser_dialect();
     let name_prefix = &stand_in_name_prefix(template);
-    let render = |grammar| {
+    let render_in = |dialect, grammar| {
         move |choices: &HashMap<usize, usize>| {
             RenderedSql::new(template, dialect, grammar, slots, name_prefix, choices)
         }
     };
+    let render = |grammar| render_in(dialect, grammar);
     // No slot's first stand-in is a keyword, so stand-ins do not start a clause.
     let first_token =
         render(Grammar::Statements)(&HashMap::new()).first_token(parser_dialect.as_ref());
@@ -711,9 +703,11 @@ pub fn check_template_with_slots(
     if sql.has_fragment() {
         return Ok(None);
     }
-    if let Some(exact) = dialect.exact_grammar() {
+    let exact_grammars = dialect.exact_grammars();
+    for exact in exact_grammars {
         for exact_grammar in grammars().filter(|grammar| grammar.parses_statements()) {
-            if let ControlFlow::Break(parsed) = search_every(render(exact_grammar), |sql| {
+            let render = render_in(exact.dialect, exact_grammar);
+            if let ControlFlow::Break(parsed) = search_every(render, |sql| {
                 sql.parse_exact(parser_dialect.as_ref(), exact_grammar, exact.parse)
             }) {
                 return Ok(parsed.map(|parsed| ParsedSql {
@@ -721,16 +715,18 @@ pub fn check_template_with_slots(
                         parser_dialect.as_ref(),
                         grammar,
                         &failure,
-                        exact,
+                        *exact,
                     ),
                     ..parsed
                 }));
             }
         }
-    } else if grammar == Grammar::Statements
+    }
+    if exact_grammars.iter().all(|exact| exact.dialect != dialect)
+        && grammar == Grammar::Statements
         && sql.fails_at_statement_kind(parser_dialect.as_ref(), &failure)
     {
-        // `sqlparser` lacks the statement, and no grammar of the database is at hand.
+        // `sqlparser` lacks the statement, and the database's own grammar is not at hand.
         return Ok(None);
     }
     Err(sql.error(failure))
@@ -1981,9 +1977,33 @@ type ExactParse = fn(&str) -> Result<usize, (String, Option<usize>)>;
 struct ExactGrammar {
     /// The database, as a message names it.
     database: &'static str,
+    /// The dialect the SQL is rendered in for the database, as its parameters are written.
+    dialect: SqlDialect,
     parse: ExactParse,
     /// Whether a word is one of the database's keywords, in any case.
     is_keyword: fn(&str) -> bool,
+}
+
+const SQLITE_GRAMMAR: ExactGrammar = ExactGrammar {
+    database: "SQLite",
+    dialect: SqlDialect::Sqlite,
+    parse: parse_sqlite,
+    is_keyword: is_sqlite_keyword,
+};
+
+const POSTGRESQL_GRAMMAR: ExactGrammar = ExactGrammar {
+    database: "PostgreSQL",
+    dialect: SqlDialect::PostgreSql,
+    parse: parse_postgresql,
+    is_keyword: is_postgresql_keyword,
+};
+
+/// [`ExactGrammar::is_keyword`] for SQLite, with the guard of SQLite's lexer, as the
+/// lookup takes words of two bytes or more.
+fn is_sqlite_keyword(word: &str) -> bool {
+    word.len() >= 2
+        && word.is_ascii()
+        && sqlite3_parser::dialect::keyword_token(word.as_bytes()).is_some()
 }
 
 /// [`ExactGrammar::parse`] with SQLite's grammar.
@@ -3503,14 +3523,17 @@ mod tests {
                 1,
             ),
         ] {
-            assert_eq!(
-                check(&[T(sql)], SqlDialect::Sqlite, &[]),
-                Ok(Some(count)),
-                "{sql}"
-            );
+            // The generic dialect names no database: SQLite's grammar judges it too.
+            for dialect in [SqlDialect::Sqlite, SqlDialect::Generic] {
+                assert_eq!(
+                    check(&[T(sql)], dialect, &[]),
+                    Ok(Some(count)),
+                    "{dialect:?}: {sql}"
+                );
+            }
             // `sqlparser` alone does not parse it.
             assert!(
-                !matches!(check(&[T(sql)], SqlDialect::Generic, &[]), Ok(Some(_))),
+                !matches!(check(&[T(sql)], SqlDialect::MySql, &[]), Ok(Some(_))),
                 "{sql}"
             );
         }
@@ -3717,7 +3740,7 @@ mod tests {
             ("WHERE x = 1", SqlDialect::Generic),
             ("SELECT * FROM t WHERE", SqlDialect::MySql),
             ("CREATE TABLE t (id INT DEFUALT 0)", SqlDialect::Generic),
-            ("PRAGMA journal_mode=WAL", SqlDialect::Generic),
+            ("PRAGMA journal_mode=WAL", SqlDialect::MySql),
             (
                 "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM t",
                 SqlDialect::MySql,
