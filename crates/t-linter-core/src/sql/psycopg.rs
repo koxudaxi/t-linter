@@ -7,10 +7,9 @@ use tstring_syntax::InterpolationTypeRequirement;
 
 use super::catalog::{CachedSqlCatalog, SqlCatalogQuery};
 use super::rules::{
-    self, Finding, IndexedPart, PartRef, RULE_COMPOSABLE_SPEC_MISMATCH,
-    RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER, RULE_FORMAT_SPEC_UNKNOWN,
-    RULE_IN_CLAUSE, RULE_MULTI_STATEMENT, RULE_TUPLE_PARAMETER, content_subrange,
-    interpolation_diagnostic, interpolation_raw_subrange, is_identifier_byte, location_range,
+    self, Finding, RULE_COMPOSABLE_SPEC_MISMATCH, RULE_CONVERSION_UNSUPPORTED,
+    RULE_DICT_NEEDS_JSON_WRAPPER, RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_MULTI_STATEMENT,
+    RULE_TUPLE_PARAMETER, interpolation_diagnostic, interpolation_raw_subrange, location_range,
     remove_conversion_edit, template_diagnostic,
 };
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
@@ -59,16 +58,14 @@ pub(super) fn lint_rules(
                     .then(|| composable_spec_mismatch(path, interpolation, expected_spec, &target))
             }
             Finding::DictLiteral(interpolation) => is_plain_parameter(interpolation)
-                .then(|| dict_needs_json_wrapper(path, interpolation)),
+                .then(|| dict_needs_json_wrapper(path, interpolation, module_context)),
             Finding::TupleLiteral(interpolation) => {
                 is_plain_parameter(interpolation).then(|| tuple_parameter(path, interpolation))
             }
-            Finding::InClause(interpolation, previous, next) => {
-                // The fix edits the static text after the interpolation.
-                let next = next?;
-                is_plain_parameter(interpolation)
-                    .then(|| in_clause(path, template, previous, interpolation, next))
-            }
+            // PostgreSQL rejects `IN {x}` for any parameter, which the SQL parse reports.
+            Finding::InClause(interpolation, parenthesized) => (parenthesized
+                && is_plain_parameter(interpolation))
+            .then(|| in_clause(path, interpolation)),
             Finding::MultiStatement => Some(multi_statement(path, template)),
         })
         .map(|mut diagnostic| {
@@ -321,7 +318,16 @@ fn composable_spec_mismatch(
 fn dict_needs_json_wrapper(
     path: &Path,
     interpolation: &crate::parser::InterpolationInfo,
+    module_context: &ModuleContext,
 ) -> LintDiagnostic {
+    // `import psycopg` loads `psycopg.types.json`.
+    let suggested_edits = rules::imported_name("psycopg.types.json.Json", module_context)
+        .map(|json| DiagnosticEdit {
+            range: location_range(&interpolation.location),
+            new_text: format!("{json}({})", interpolation.expression),
+        })
+        .into_iter()
+        .collect();
     interpolation_diagnostic(
         path,
         RULE_DICT_NEEDS_JSON_WRAPPER,
@@ -330,22 +336,16 @@ fn dict_needs_json_wrapper(
         interpolation,
         Some("psycopg.types.json.Json | psycopg.types.json.Jsonb"),
         Some("dict"),
-        vec![DiagnosticEdit {
-            range: location_range(&interpolation.location),
-            new_text: format!("Json({})", interpolation.expression),
-        }],
+        suggested_edits,
     )
 }
 
+/// psycopg sends a tuple as a composite value, which a composite, point or range target
+/// accepts, so a list does not fit every use.
 fn tuple_parameter(
     path: &Path,
     interpolation: &crate::parser::InterpolationInfo,
 ) -> LintDiagnostic {
-    let mut list_expr = interpolation.expression.trim().to_string();
-    if list_expr.starts_with('(') && list_expr.ends_with(')') {
-        list_expr.replace_range(..1, "[");
-        list_expr.replace_range(list_expr.len() - 1.., "]");
-    }
     interpolation_diagnostic(
         path,
         RULE_TUPLE_PARAMETER,
@@ -354,35 +354,13 @@ fn tuple_parameter(
         interpolation,
         Some("list"),
         Some("tuple"),
-        vec![DiagnosticEdit {
-            range: location_range(&interpolation.location),
-            new_text: list_expr,
-        }],
+        Vec::new(),
     )
 }
 
-fn in_clause(
-    path: &Path,
-    template: &TemplateStringInfo,
-    previous: IndexedPart<'_>,
-    interpolation: &crate::parser::InterpolationInfo,
-    next: IndexedPart<'_>,
-) -> LintDiagnostic {
-    let previous_text = match previous.part {
-        PartRef::Static(text) => text,
-        PartRef::Interpolation(_) => "",
-    };
-    let next_text = match next.part {
-        PartRef::Static(text) => text,
-        PartRef::Interpolation(_) => "",
-    };
-    let mut suggested_edits = Vec::new();
-    if let Some(edit) = replace_in_prefix_edit(template, previous, previous_text) {
-        suggested_edits.push(edit);
-    }
-    if let Some(edit) = remove_closing_paren_edit(template, next, next_text) {
-        suggested_edits.push(edit);
-    }
+/// psycopg binds `{x}` as one parameter, so `IN ({x})` runs for a scalar and fails for a
+/// list, which takes `= ANY({x})`; no edit fits both.
+fn in_clause(path: &Path, interpolation: &crate::parser::InterpolationInfo) -> LintDiagnostic {
     interpolation_diagnostic(
         path,
         RULE_IN_CLAUSE,
@@ -391,7 +369,7 @@ fn in_clause(
         interpolation,
         Some("list usable with = ANY(...)"),
         None,
-        suggested_edits,
+        Vec::new(),
     )
 }
 
@@ -423,48 +401,6 @@ fn replace_format_spec_edit(
     Some(DiagnosticEdit {
         range: interpolation_raw_subrange(interpolation, spec_start, spec_end),
         new_text: expected_spec.to_string(),
-    })
-}
-
-fn replace_in_prefix_edit(
-    template: &TemplateStringInfo,
-    previous: IndexedPart<'_>,
-    previous_text: &str,
-) -> Option<DiagnosticEdit> {
-    let trimmed = previous_text.trim_end();
-    let in_start = trimmed
-        .to_ascii_lowercase()
-        .rfind("in")
-        .filter(|start| *start == 0 || !is_identifier_byte(trimmed.as_bytes()[start - 1]))?;
-    let prefix_after_in = &trimmed[in_start + 2..];
-    let has_open_paren = prefix_after_in.trim_end().ends_with('(');
-    let end = if has_open_paren {
-        previous.content_start + trimmed.len()
-    } else {
-        previous.content_start + in_start + 2
-    };
-    let range = content_subrange(template, previous.content_start + in_start, end);
-    Some(DiagnosticEdit {
-        range,
-        new_text: if has_open_paren {
-            "= ANY(".to_string()
-        } else {
-            "= ANY".to_string()
-        },
-    })
-}
-
-fn remove_closing_paren_edit(
-    template: &TemplateStringInfo,
-    next: IndexedPart<'_>,
-    next_text: &str,
-) -> Option<DiagnosticEdit> {
-    let leading_ws = next_text.len() - next_text.trim_start().len();
-    let start = next.content_start + leading_ws;
-    let end = start + 1;
-    Some(DiagnosticEdit {
-        range: content_subrange(template, start, end),
-        new_text: String::new(),
     })
 }
 

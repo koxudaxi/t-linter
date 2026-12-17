@@ -26,13 +26,8 @@ pub(super) enum Finding<'a> {
     ExpressionTarget(&'a InterpolationInfo, String),
     DictLiteral(&'a InterpolationInfo),
     TupleLiteral(&'a InterpolationInfo),
-    /// `IN ({x})` or `IN {x}`: the static parts before and after the interpolation, none
-    /// after `IN {x}` at the end of the template.
-    InClause(
-        &'a InterpolationInfo,
-        IndexedPart<'a>,
-        Option<IndexedPart<'a>>,
-    ),
+    /// `IN ({x})`, which is parenthesized, or `IN {x}`.
+    InClause(&'a InterpolationInfo, bool),
     /// More than one statement in a template that parses.
     MultiStatement,
 }
@@ -43,10 +38,9 @@ pub(super) fn findings<'a>(
     module_context: &ModuleContext,
 ) -> Vec<Finding<'a>> {
     let mut findings = Vec::new();
-    let indexed = indexed_parts(template);
 
-    for (index, part) in indexed.iter().enumerate() {
-        let PartRef::Interpolation(interpolation) = part.part else {
+    for (index, part) in template.parts.iter().enumerate() {
+        let TemplatePart::Interpolation(interpolation) = part else {
             continue;
         };
         let spec = interpolation.format_spec.trim();
@@ -71,8 +65,8 @@ pub(super) fn findings<'a>(
             findings.push(Finding::TupleLiteral(interpolation));
         }
 
-        if let Some((previous, next)) = in_clause_static_neighbors(&indexed, index) {
-            findings.push(Finding::InClause(interpolation, previous, next));
+        if let Some(parenthesized) = in_clause_form(&template.parts, index) {
+            findings.push(Finding::InClause(interpolation, parenthesized));
         }
     }
 
@@ -81,44 +75,6 @@ pub(super) fn findings<'a>(
     }
 
     findings
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) enum PartRef<'a> {
-    Static(&'a str),
-    Interpolation(&'a InterpolationInfo),
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct IndexedPart<'a> {
-    pub(super) part: PartRef<'a>,
-    pub(super) content_start: usize,
-}
-
-fn indexed_parts(template: &TemplateStringInfo) -> Vec<IndexedPart<'_>> {
-    let mut parts = Vec::with_capacity(template.parts.len());
-    let mut offset = 0;
-    for part in &template.parts {
-        match part {
-            TemplatePart::Static(part) => {
-                let end = offset + part.text.len();
-                parts.push(IndexedPart {
-                    part: PartRef::Static(&part.text),
-                    content_start: offset,
-                });
-                offset = end;
-            }
-            TemplatePart::Interpolation(part) => {
-                let end = offset + 2;
-                parts.push(IndexedPart {
-                    part: PartRef::Interpolation(part),
-                    content_start: offset,
-                });
-                offset = end;
-            }
-        }
-    }
-    parts
 }
 
 pub(super) fn resolve_expression_target(
@@ -140,6 +96,37 @@ pub(super) fn resolve_expression_target(
         })
         .unwrap_or_else(|| callee.to_string());
     Some(target)
+}
+
+/// How the module can write `path`, a library name that importing the library makes
+/// reachable: the name it imports from the library, else `path` through a module on it
+/// that the module imports. A fix writes it so; `None` when the module imports neither.
+pub(super) fn imported_name(path: &str, module_context: &ModuleContext) -> Option<String> {
+    let (module, name) = path.rsplit_once('.')?;
+    let library = module.split('.').next()?;
+    let imports = &module_context.imports;
+    let imported = imports
+        .iter()
+        .filter(|(_, target)| {
+            target
+                .rsplit_once('.')
+                .is_some_and(|(parent, last)| last == name && is_within(parent, library))
+        })
+        .map(|(local, _)| local.clone())
+        .min();
+    imported.or_else(|| {
+        imports
+            .iter()
+            .filter(|(_, target)| is_within(module, target))
+            .map(|(local, target)| format!("{local}{}.{name}", &module[target.len()..]))
+            .min()
+    })
+}
+
+/// Whether the dotted `name` is `module` or a name in it.
+pub(super) fn is_within(name: &str, module: &str) -> bool {
+    name.strip_prefix(module)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
 }
 
 fn is_nested_template_literal(expression: &str) -> bool {
@@ -172,44 +159,22 @@ fn is_tuple_literal(expression: &str) -> bool {
     expression.starts_with('(') && expression.ends_with(')') && expression.contains(',')
 }
 
-fn in_clause_static_neighbors<'a>(
-    parts: &[IndexedPart<'a>],
-    interpolation_index: usize,
-) -> Option<(IndexedPart<'a>, Option<IndexedPart<'a>>)> {
-    let previous = previous_static(parts, interpolation_index)?;
-    let next = next_static(parts, interpolation_index);
-    let previous_text = match previous.part {
-        PartRef::Static(text) => text,
-        PartRef::Interpolation(_) => return None,
-    };
-    let next_text = match next.map(|next| next.part) {
-        Some(PartRef::Static(text)) => text,
-        Some(PartRef::Interpolation(_)) => return None,
-        None => "",
-    };
-
-    if static_ends_with_in_open_paren(previous_text) && next_text.trim_start().starts_with(')') {
-        return Some((previous, next));
+/// `Some(true)` for `IN ({x})` and `Some(false)` for `IN {x}`, from the static parts
+/// around the interpolation.
+fn in_clause_form(parts: &[TemplatePart], interpolation_index: usize) -> Option<bool> {
+    let previous = static_text(parts[..interpolation_index].iter().rev())?;
+    let next = static_text(parts[interpolation_index + 1..].iter()).unwrap_or_default();
+    if static_ends_with_in_open_paren(previous) && next.trim_start().starts_with(')') {
+        return Some(true);
     }
-    if static_ends_with_in(previous_text) {
-        return Some((previous, next));
-    }
-    None
+    static_ends_with_in(previous).then_some(false)
 }
 
-fn previous_static<'a>(parts: &[IndexedPart<'a>], index: usize) -> Option<IndexedPart<'a>> {
-    parts[..index]
-        .iter()
-        .rev()
-        .copied()
-        .find(|part| matches!(part.part, PartRef::Static(_)))
-}
-
-fn next_static<'a>(parts: &[IndexedPart<'a>], index: usize) -> Option<IndexedPart<'a>> {
-    parts[index + 1..]
-        .iter()
-        .copied()
-        .find(|part| matches!(part.part, PartRef::Static(_)))
+fn static_text<'a>(mut parts: impl Iterator<Item = &'a TemplatePart>) -> Option<&'a str> {
+    parts.find_map(|part| match part {
+        TemplatePart::Static(part) => Some(part.text.as_str()),
+        TemplatePart::Interpolation(_) => None,
+    })
 }
 
 fn static_ends_with_in_open_paren(text: &str) -> bool {
@@ -233,7 +198,7 @@ fn static_ends_with_in(text: &str) -> bool {
     end == 0 || !is_identifier_byte(trimmed.as_bytes()[end - 1])
 }
 
-pub(super) fn is_identifier_byte(byte: u8) -> bool {
+fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
@@ -349,21 +314,6 @@ fn raw_source_position(interpolation: &InterpolationInfo, offset: usize) -> (usi
             text.len() - newline,
         ),
         None => (location.start_line, location.start_column + text.len()),
-    }
-}
-
-pub(super) fn content_subrange(
-    template: &TemplateStringInfo,
-    start: usize,
-    end: usize,
-) -> DiagnosticEditRange {
-    let ((start_line, start_column), (end_line, end_column)) =
-        template.map_content_range_to_document(start, end);
-    DiagnosticEditRange {
-        start_line,
-        start_column,
-        end_line,
-        end_column,
     }
 }
 

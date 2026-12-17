@@ -912,6 +912,145 @@ multi_statement: Annotated[Template, "sql"] = t"SELECT 1; SELECT 2"
 }
 
 #[test]
+fn check_fix_applies_psycopg_edits_only_to_code_that_always_fails() {
+    let dir = test_dir("psycopg-fix");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\nlibrary = \"psycopg\"\n",
+    );
+    let path = dir.join("query.py");
+    let unchanged = r#"in_scalar: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN ({user_id}) AND active"
+not_in: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id NOT IN ({user_id})"
+tuple_param: Annotated[Template, "sql"] = t"INSERT INTO places (location) VALUES ({(1, 2)})"
+in_value: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN {ids} AND active"
+in_value_at_end: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN {ids}"
+position: Annotated[Template, "sql"] = t"SELECT position('a' IN {name})"
+"#;
+    let header = r#"from typing import Annotated
+from string.templatelib import Template
+import psycopg as pg
+
+user_id = 1
+ids = [1, 2]
+name = "users"
+
+"#;
+    write_file(
+        &path,
+        &format!(
+            "{header}{}{unchanged}",
+            r#"conversion: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id = {user_id!r}"
+dict_param: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE data = { {'a': 1} }"
+"#
+        ),
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--fix", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+                diagnostic["suggested_edits"].as_array().unwrap().len(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!(
+            "{header}{}{unchanged}",
+            r#"conversion: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id = {user_id}"
+dict_param: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE data = { pg.types.json.Json({'a': 1}) }"
+"#
+        )
+    );
+    assert_eq!(
+        diagnostics,
+        [
+            (11, "sql-in-clause", "warning", 0),
+            (12, "sql-in-clause", "warning", 0),
+            (13, "sql-tuple-parameter", "warning", 0),
+            (14, "embedded-parse-error", "error", 0),
+            (15, "embedded-parse-error", "error", 0),
+        ],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_psycopg_json_fix_writes_the_name_the_module_imports() {
+    let dir = test_dir("psycopg-json-fix-names");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\nlibrary = \"psycopg\"\n",
+    );
+    let cases = [
+        (
+            "from psycopg.types.json import Json as J",
+            Some("J({'a': 1})"),
+        ),
+        (
+            "import psycopg.types.json",
+            Some("psycopg.types.json.Json({'a': 1})"),
+        ),
+        (
+            "from psycopg.types import json",
+            Some("json.Json({'a': 1})"),
+        ),
+        ("from psycopg import sql", None),
+        ("import json", None),
+    ];
+    for (index, (import, _)) in cases.iter().enumerate() {
+        write_file(
+            &dir.join(format!("query{index}.py")),
+            &r#"IMPORT
+from typing import Annotated
+from string.templatelib import Template
+
+query: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE data = { {'a': 1} }"
+"#
+            .replace("IMPORT", import),
+        );
+    }
+
+    for (index, (import, expected)) in cases.iter().enumerate() {
+        let file = format!("query{index}.py");
+        let output = run_check(&dir, &["check", &file, "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+        assert_eq!(json["summary"]["diagnostics"], 1, "{import}: {stdout}");
+        assert_eq!(
+            json["diagnostics"][0]["rule"],
+            "sql-dict-needs-json-wrapper"
+        );
+        let edits = json["diagnostics"][0]["suggested_edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edit| edit["new_text"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            edits,
+            expected.iter().copied().collect::<Vec<_>>(),
+            "{import}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_psycopg_identifier_literal_and_fragment_slots_parse_as_sql() {
     let dir = test_dir("psycopg-sql-slots");
     write_file(
