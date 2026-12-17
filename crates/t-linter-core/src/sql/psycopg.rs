@@ -43,6 +43,7 @@ pub(super) fn lint_rules(
     template: &TemplateStringInfo,
     parsed: Option<&ParsedSql>,
     module_context: &ModuleContext,
+    server_params: bool,
 ) -> Vec<LintDiagnostic> {
     rules::findings(template, parsed, module_context)
         .into_iter()
@@ -66,7 +67,16 @@ pub(super) fn lint_rules(
             Finding::InClause(interpolation, operand) => (operand == InOperand::ListItem
                 && is_plain_parameter(interpolation))
             .then(|| in_clause(path, interpolation)),
-            Finding::MultiStatement => Some(multi_statement(path, template)),
+            // psycopg sends SQL without bound parameters, such as `sql.as_string()` makes, with
+            // the simple query protocol, which runs every statement in it.
+            Finding::MultiStatement => template
+                .parts
+                .iter()
+                .any(|part| {
+                    matches!(part, TemplatePart::Interpolation(interpolation)
+                        if slot_kind(interpolation, server_params) == SlotKind::Value)
+                })
+                .then(|| multi_statement(path, template)),
         })
         .map(|mut diagnostic| {
             diagnostic.source_of_truth = Some(psycopg_source_of_truth());
@@ -81,29 +91,20 @@ pub(super) fn interpolation_type_requirements(
     catalog: Option<(&SqlCatalogQuery, &CachedSqlCatalog)>,
 ) -> Vec<InterpolationTypeRequirement> {
     let mut requirements = Vec::new();
-    let mut server_param_index = 0;
     for part in &template.parts {
         let TemplatePart::Interpolation(interpolation) = part else {
             continue;
         };
         let spec = interpolation.format_spec.trim();
-        let catalog_type = if is_server_parameter(interpolation) {
-            let current_index = server_param_index;
-            server_param_index += 1;
-            catalog
-                .and_then(|(query, entry)| {
-                    query
-                        .parameter_interpolation_indices
-                        .get(current_index)
-                        .filter(|interpolation_index| {
-                            **interpolation_index == interpolation.interpolation_index
-                        })
-                        .and_then(|_| entry.params.get(current_index))
-                })
-                .map(|param| (current_index + 1, param.type_name.as_str()))
-        } else {
-            None
-        };
+        // The catalog describes the interpolations that the query sends as parameters.
+        let catalog_type = catalog.and_then(|(query, entry)| {
+            let index = query
+                .parameter_interpolation_indices
+                .iter()
+                .position(|index| *index == interpolation.interpolation_index)?;
+            let param = entry.params.get(index)?;
+            Some((index + 1, param.type_name.as_str()))
+        });
         let expected_type = catalog_type
             .map(|(_, type_name)| expected_type_for_pg_type(type_name))
             .unwrap_or_else(|| expected_type_for_spec(spec, config));
@@ -195,21 +196,25 @@ fn param_key_matches(key: &str, type_name: &str) -> bool {
     key.split('|').any(|part| part.trim() == type_name)
 }
 
-/// psycopg sends `{x}`, `:s`, `:b` and `:t` as bound parameters and writes `:l` into the
-/// SQL as a literal; `:i` is a quoted name and `:q` SQL text.
-pub(super) fn slot_kind(interpolation: &crate::parser::InterpolationInfo) -> SlotKind {
+/// psycopg sends `{x}`, `:s`, `:b` and `:t` as bound parameters with `server_params`, else
+/// writes them into the SQL as literals, as it always writes `:l`; `:i` is a quoted name and
+/// `:q` SQL text.
+pub(super) fn slot_kind(
+    interpolation: &crate::parser::InterpolationInfo,
+    server_params: bool,
+) -> SlotKind {
     match interpolation.format_spec.trim() {
-        "" | "s" | "b" | "t" => SlotKind::Value,
-        "l" => SlotKind::Literal,
+        "" | "s" | "b" | "t" if server_params => SlotKind::Value,
+        "" | "s" | "b" | "t" | "l" => SlotKind::Literal,
         "i" => SlotKind::Identifier,
         "q" => SlotKind::Fragment,
         _ => SlotKind::Unknown,
     }
 }
 
-/// Whether psycopg sends the interpolation to the server as a bound parameter.
+/// Whether `execute()` sends the interpolation to the server as a bound parameter.
 pub(super) fn is_server_parameter(interpolation: &crate::parser::InterpolationInfo) -> bool {
-    matches!(interpolation.format_spec.trim(), "" | "s" | "b" | "t")
+    slot_kind(interpolation, true) == SlotKind::Value
 }
 
 fn extend_union(expected_type: &mut String, extra_param_types: &[String]) {
@@ -377,8 +382,8 @@ fn multi_statement(path: &Path, template: &TemplateStringInfo) -> LintDiagnostic
     template_diagnostic(
         path,
         RULE_MULTI_STATEMENT,
-        LintSeverity::Warning,
-        "multiple SQL statements in one template cannot be prepared; split into separate execute() calls",
+        LintSeverity::Error,
+        "PostgreSQL rejects more than one statement in a query with bound parameters; split into separate execute() calls",
         template,
         Some("single SQL statement"),
         Some("multiple SQL statements"),
@@ -466,22 +471,40 @@ conn.execute(t"SELECT {a}, {b:s}, {c:b}, {d:t}, {e:l}, {f:i}, {g:q}, {h:x}")
 "#,
         );
 
-        let kinds = template
-            .parts
-            .iter()
-            .filter_map(|part| match part {
-                TemplatePart::Interpolation(interpolation) => Some(slot_kind(interpolation)),
-                TemplatePart::Static(_) => None,
-            })
-            .collect::<Vec<_>>();
+        let kinds = |server_params| {
+            template
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    TemplatePart::Interpolation(interpolation) => {
+                        Some(slot_kind(interpolation, server_params))
+                    }
+                    TemplatePart::Static(_) => None,
+                })
+                .collect::<Vec<_>>()
+        };
 
         assert_eq!(
-            kinds,
+            kinds(true),
             [
                 SlotKind::Value,
                 SlotKind::Value,
                 SlotKind::Value,
                 SlotKind::Value,
+                SlotKind::Literal,
+                SlotKind::Identifier,
+                SlotKind::Fragment,
+                SlotKind::Unknown,
+            ]
+        );
+        // `sql.as_string()` writes every value as a literal.
+        assert_eq!(
+            kinds(false),
+            [
+                SlotKind::Literal,
+                SlotKind::Literal,
+                SlotKind::Literal,
+                SlotKind::Literal,
                 SlotKind::Literal,
                 SlotKind::Identifier,
                 SlotKind::Fragment,

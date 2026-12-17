@@ -397,6 +397,35 @@ impl LspClient {
         }
     }
 
+    /// The first message with `method`, and the messages before it.
+    fn wait_for_method(&mut self, method: &str) -> (Value, Vec<Value>) {
+        let deadline = Instant::now() + LSP_REQUEST_TIMEOUT;
+        let mut earlier = Vec::new();
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .unwrap_or_default();
+            let message = self
+                .messages
+                .recv_timeout(remaining)
+                .unwrap_or_else(|error| panic!("no '{method}' ({error}); observed: {earlier:?}"));
+            if message["method"] == method {
+                return (message, earlier);
+            }
+            earlier.push(message);
+        }
+    }
+
+    fn did_change(&mut self, uri: &str, version: i32, text: &str) {
+        self.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": {"uri": uri, "version": version},
+                "contentChanges": [{"text": text}]
+            }),
+        );
+    }
+
     fn shutdown(mut self) {
         let response = self.request_without_params("shutdown");
         assert!(
@@ -854,4 +883,54 @@ fn lsp_reports_interpolation_type_error_from_real_type_checkers() {
         client.shutdown();
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+/// Every diagnostic run reloads `pyproject.toml`, so the LSP shows a config error once,
+/// and again only after the config has loaded in between.
+#[test]
+fn lsp_shows_an_invalid_config_once_until_it_is_fixed() {
+    let dir = test_dir("invalid-config");
+    let invalid = "[tool.t-linter.sql]\ndialect = \"postgre\"\n";
+    write_file(&dir.join("pyproject.toml"), invalid);
+    let file = dir.join("app.py");
+    let source = "print('hello')\n";
+    write_file(&file, source);
+    let uri = file_uri(&file);
+
+    let mut client = LspClient::start(&dir);
+    let response = client.request(
+        "initialize",
+        json!({"processId": null, "rootUri": file_uri(&dir), "capabilities": {}}),
+    );
+    assert!(response.get("error").is_none(), "{response}");
+    client.notify("initialized", json!({}));
+    client.did_open(&uri, source);
+    let (message, _) = client.wait_for_method("window/showMessage");
+    let text = message["params"]["message"].as_str().unwrap();
+    assert!(text.contains("pyproject.toml"), "{text}");
+    assert!(
+        text.contains("Unsupported SQL dialect \"postgre\""),
+        "{text}"
+    );
+
+    // An edit runs the diagnostics again without showing the error again.
+    client.did_change(&uri, 2, source);
+    thread::sleep(Duration::from_secs(1));
+    write_file(&dir.join("pyproject.toml"), "");
+    client.did_change(&uri, 3, source);
+    let (_, earlier) = client.wait_for_method("textDocument/publishDiagnostics");
+    assert!(
+        earlier
+            .iter()
+            .all(|message| message["method"] != "window/showMessage"),
+        "{earlier:?}"
+    );
+
+    write_file(&dir.join("pyproject.toml"), invalid);
+    client.did_change(&uri, 4, source);
+    let (message, _) = client.wait_for_method("window/showMessage");
+    assert_eq!(message["params"]["message"].as_str().unwrap(), text);
+
+    client.shutdown();
+    let _ = fs::remove_dir_all(dir);
 }

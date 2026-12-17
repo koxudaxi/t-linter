@@ -18,7 +18,11 @@ use crate::{TemplatePart, TemplateStringInfo};
 /// type requirements and catalog parameters that apply to the template.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlLibrary {
-    Psycopg,
+    /// psycopg sends values as server parameters from `execute()`, and writes them into the
+    /// SQL as literals in `sql.as_string()` and `sql.as_bytes()`, which run nothing.
+    Psycopg {
+        server_params: bool,
+    },
     SqlAlchemy,
 }
 
@@ -26,7 +30,12 @@ impl SqlLibrary {
     /// The library a template's inferred `library` or `[tool.t-linter.sql] library` names.
     fn from_name(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
-            "psycopg" => Some(Self::Psycopg),
+            "psycopg" => Some(Self::Psycopg {
+                server_params: true,
+            }),
+            "psycopg.sql" => Some(Self::Psycopg {
+                server_params: false,
+            }),
             "sqlalchemy" => Some(Self::SqlAlchemy),
             _ => None,
         }
@@ -37,7 +46,7 @@ impl SqlLibrary {
     fn dialect(self) -> Option<SqlDialect> {
         match self {
             // psycopg connects to PostgreSQL only.
-            Self::Psycopg => Some(SqlDialect::PostgreSql),
+            Self::Psycopg { .. } => Some(SqlDialect::PostgreSql),
             // The engine URL picks the database.
             Self::SqlAlchemy => None,
         }
@@ -48,7 +57,7 @@ impl SqlLibrary {
     /// clause, which the call does not show.
     fn shape(self) -> SqlShape {
         match self {
-            Self::Psycopg => SqlShape::Statement,
+            Self::Psycopg { .. } => SqlShape::Statement,
             Self::SqlAlchemy => SqlShape::StatementOrClause,
         }
     }
@@ -62,7 +71,9 @@ impl SqlLibrary {
         module_context: &ModuleContext,
     ) -> Vec<LintDiagnostic> {
         match self {
-            Self::Psycopg => psycopg::lint_rules(path, template, parsed, module_context),
+            Self::Psycopg { server_params } => {
+                psycopg::lint_rules(path, template, parsed, module_context, server_params)
+            }
             Self::SqlAlchemy => sqlalchemy::lint_rules(path, template, parsed, module_context),
         }
     }
@@ -74,7 +85,7 @@ impl SqlLibrary {
         module_context: &ModuleContext,
     ) -> SlotKind {
         match self {
-            Self::Psycopg => psycopg::slot_kind(interpolation),
+            Self::Psycopg { server_params } => psycopg::slot_kind(interpolation, server_params),
             Self::SqlAlchemy => sqlalchemy::slot_kind(interpolation, module_context),
         }
     }
@@ -86,7 +97,9 @@ impl SqlLibrary {
         catalog: Option<(&SqlCatalogQuery, &CachedSqlCatalog)>,
     ) -> Vec<InterpolationTypeRequirement> {
         match self {
-            Self::Psycopg => psycopg::interpolation_type_requirements(template, config, catalog),
+            Self::Psycopg { .. } => {
+                psycopg::interpolation_type_requirements(template, config, catalog)
+            }
             // SQLAlchemy binds any Python value its driver adapts, and renders SQL elements.
             Self::SqlAlchemy => Vec::new(),
         }
@@ -96,7 +109,10 @@ impl SqlLibrary {
     /// type the catalog describes; `None` when no catalog describes the library's SQL.
     pub fn catalog_parameter_test(self) -> Option<fn(&InterpolationInfo) -> bool> {
         match self {
-            Self::Psycopg => Some(psycopg::is_server_parameter),
+            // `sql.as_string()` sends nothing to the server.
+            Self::Psycopg { server_params } => {
+                server_params.then_some(psycopg::is_server_parameter)
+            }
             // The engine URL picks the database at runtime.
             Self::SqlAlchemy => None,
         }

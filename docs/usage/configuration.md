@@ -20,6 +20,11 @@ component-missing-prop = "warning"
 "tests/**" = ["component-unexpected-prop"]
 ```
 
+A `pyproject.toml` that t-linter cannot read, such as one with an unknown SQL
+dialect, is an error: the CLI prints the reason and exits with code `2`, and the
+LSP shows the reason and publishes no diagnostics for the project's files until
+it is fixed.
+
 ### Supported Keys
 
 | Key | Description |

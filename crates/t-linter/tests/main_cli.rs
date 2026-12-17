@@ -139,6 +139,47 @@ fn check_command_reports_invalid_config_errors() {
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("Failed to parse"));
     assert!(stderr.contains("pyproject.toml"));
+    assert!(stderr.contains("TOML parse error"), "{stderr}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A config error names its cause in every command, also for a project inside the checked
+/// directory, whose config each file loads.
+#[test]
+fn commands_report_why_a_config_is_invalid() {
+    let dir = test_dir("invalid-sql-dialect");
+    write_file(&dir.join("pyproject.toml"), "");
+    write_file(
+        &dir.join("sub/pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"postgre\"\n",
+    );
+    write_file(&dir.join("sub/example.py"), "print('hello')\n");
+
+    for args in [
+        &["check", "sub"][..],
+        &["check", "."],
+        &["check", "--fix", "."],
+        &["format", "--check", "."],
+        &["sql", "prepare", "."],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_t-linter"))
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        let text = format!(
+            "{}{}",
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap()
+        );
+        assert!(
+            text.contains("Unsupported SQL dialect \"postgre\""),
+            "{args:?}: {text}"
+        );
+    }
 
     let _ = fs::remove_dir_all(dir);
 }

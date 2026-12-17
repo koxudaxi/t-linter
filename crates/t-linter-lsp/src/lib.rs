@@ -8,8 +8,9 @@ use std::time::Duration;
 use t_linter_core::{
     DiagnosticData, DiagnosticEdit, FormatOptions as CoreFormatOptions, LintDiagnostic,
     LintSeverity, ShadowDocument, SqlConfig, TemplateHighlighter, TemplateStringInfo,
-    TemplateStringParser, format_document_range_with_options, format_document_with_options,
-    lint_source_with_config, load_project_config_for_path, synthesize_for_type_check_with_config,
+    TemplateStringParser, find_config_root, format_document_range_with_options,
+    format_document_with_options, lint_source_with_config, load_project_config,
+    load_project_config_for_path, synthesize_for_type_check_with_config,
 };
 use tower_lsp::jsonrpc::Result as JsonRpcResult;
 use tower_lsp::lsp_types::*;
@@ -41,6 +42,8 @@ pub struct TLinterLanguageServer {
     document_cache: Arc<DashMap<Url, DocumentState>>,
     diagnostic_tasks: Arc<DashMap<Url, DiagnosticTask>>,
     ruff_document_locks: Arc<DashMap<Url, Arc<tokio::sync::Mutex<()>>>>,
+    /// The config error shown for each project root, which every diagnostic run reloads.
+    config_errors: Arc<DashMap<PathBuf, String>>,
     parser: Arc<tokio::sync::Mutex<TemplateStringParser>>,
     highlighter: Arc<tokio::sync::Mutex<TemplateHighlighter>>,
     config: Arc<tokio::sync::RwLock<TLinterConfig>>,
@@ -105,6 +108,7 @@ impl TLinterLanguageServer {
             document_cache: Arc::new(DashMap::new()),
             diagnostic_tasks: Arc::new(DashMap::new()),
             ruff_document_locks: Arc::new(DashMap::new()),
+            config_errors: Arc::new(DashMap::new()),
             parser: Arc::new(tokio::sync::Mutex::new(TemplateStringParser::new()?)),
             highlighter: Arc::new(tokio::sync::Mutex::new(TemplateHighlighter::new()?)),
             config: Arc::new(tokio::sync::RwLock::new(config)),
@@ -876,6 +880,7 @@ impl TLinterLanguageServer {
         let client = self.client.clone();
         let document_cache = Arc::clone(&self.document_cache);
         let diagnostic_tasks = Arc::clone(&self.diagnostic_tasks);
+        let config_errors = Arc::clone(&self.config_errors);
         let type_checker_state = Arc::clone(&self.type_checker);
         let config = Arc::clone(&self.config);
         let task_uri = uri.clone();
@@ -902,19 +907,20 @@ impl TLinterLanguageServer {
                 return;
             };
 
-            let mut project_config = match load_project_config_for_path(&path) {
-                Ok(config) => config,
+            let root = find_config_root(path.parent().unwrap_or(&path));
+            let mut project_config = match load_project_config(&root) {
+                Ok(config) => {
+                    config_errors.remove(&root);
+                    config
+                }
                 Err(err) => {
-                    client
-                        .log_message(
-                            MessageType::ERROR,
-                            format!(
-                                "Failed to load t-linter config for {}: {}",
-                                path.display(),
-                                err
-                            ),
-                        )
-                        .await;
+                    // Shown once per error, not on every edit.
+                    let message = format!(
+                        "Invalid t-linter config, no diagnostics until it is fixed: {err:#}"
+                    );
+                    if config_errors.insert(root, message.clone()).as_ref() != Some(&message) {
+                        client.show_message(MessageType::ERROR, message).await;
+                    }
                     remove_diagnostic_task_if_current(&diagnostic_tasks, &task_uri, generation);
                     return;
                 }

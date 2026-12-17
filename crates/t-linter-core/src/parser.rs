@@ -2411,7 +2411,7 @@ impl TemplateStringParser {
                 name_bindings,
             )?
             && let Some(processor) = template_processor(&target)
-            && processor.library == PSYCOPG_SQL.library
+            && processor.library == PSYCOPG_SQL_STRING.library
         {
             return Ok(Some(processor.template_hint()));
         }
@@ -5840,6 +5840,12 @@ const PSYCOPG_SQL: ProcessorHint = ProcessorHint {
     profile: None,
     library: Some("psycopg"),
 };
+/// `psycopg.sql.as_string()` and `as_bytes()`, which write values into the SQL as literals.
+const PSYCOPG_SQL_STRING: ProcessorHint = ProcessorHint {
+    language: "sql",
+    profile: None,
+    library: Some("psycopg.sql"),
+};
 const SQLALCHEMY_SQL: ProcessorHint = ProcessorHint {
     language: "sql",
     profile: None,
@@ -5860,7 +5866,7 @@ const TDOM_SVG: ProcessorHint = ProcessorHint {
 /// profile and library.
 fn template_processor(target: &str) -> Option<ProcessorHint> {
     match target {
-        "psycopg.sql.as_string" | "psycopg.sql.as_bytes" => Some(PSYCOPG_SQL),
+        "psycopg.sql.as_string" | "psycopg.sql.as_bytes" => Some(PSYCOPG_SQL_STRING),
         "sqlalchemy.tstring"
         | "sqlalchemy.TString"
         | "sqlalchemy.sql.tstring"
@@ -8095,7 +8101,7 @@ rendered = psql.as_string(t"SELECT * FROM users WHERE id = {user_id}")
 
         assert_eq!(templates.len(), 1);
         assert_eq!(templates[0].language, Some("sql".to_string()));
-        assert_eq!(templates[0].library, Some("psycopg".to_string()));
+        assert_eq!(templates[0].library, Some("psycopg.sql".to_string()));
     }
 
     #[test]

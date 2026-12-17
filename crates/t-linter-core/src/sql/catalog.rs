@@ -344,6 +344,22 @@ query: Annotated[Template, "sql"] = t"SELECT * FROM {table:i} WHERE id = {user_i
     }
 
     #[test]
+    fn catalog_query_skips_psycopg_as_string_templates() {
+        let template = first_template(
+            r#"from psycopg import sql
+
+rendered = sql.as_string(t"SELECT * FROM users WHERE id = {user_id}")
+"#,
+        );
+        let config = SqlConfig {
+            library: Some("psycopg".to_string()),
+            ..SqlConfig::default()
+        };
+
+        assert!(catalog_query_for_template(&template, &config).is_none());
+    }
+
+    #[test]
     fn catalog_query_skips_non_sql_templates_even_when_config_enabled() {
         let template = first_template(
             r#"from typing import Annotated
