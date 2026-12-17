@@ -710,7 +710,7 @@ pub fn check_template_with_slots(
     }
     if let Some(exact) = dialect.exact_grammar() {
         for exact_grammar in grammars().filter(|grammar| grammar.parses_statements()) {
-            if let ControlFlow::Break(parsed) = search(render(exact_grammar), |sql| {
+            if let ControlFlow::Break(parsed) = search_every(render(exact_grammar), |sql| {
                 sql.parse_exact(parser_dialect.as_ref(), exact_grammar, exact.parse)
             }) {
                 return Ok(parsed.map(|parsed| ParsedSql {
@@ -784,6 +784,62 @@ fn search<'a>(
         }
     }
     ControlFlow::Continue(best)
+}
+
+/// The renderings [`search_every`] tries at most.
+const EVERY_RENDERING: usize = 256;
+
+/// Tries [`search`]'s renderings, then every combination of the stand-ins the slots may
+/// hold but nothing, when there are at most [`EVERY_RENDERING`] of them, until `parse`
+/// accepts one. A database's parser may give no error position, as `pg_query` does not,
+/// and then no failure says which slot to try next: in `PASSWORD {pw:l} VALID UNTIL
+/// {expiry:l}` both slots must hold a string. A slot holds nothing only where [`search`]
+/// tries it, after the SQL fails at the slot.
+fn search_every<'a>(
+    render: impl Fn(&HashMap<usize, usize>) -> RenderedSql<'a>,
+    parse: impl Fn(&RenderedSql<'a>) -> Result<Option<ParsedSql>, ParseFailure>,
+) -> ControlFlow<Option<ParsedSql>> {
+    if let ControlFlow::Break(parsed) = search(&render, &parse) {
+        return ControlFlow::Break(parsed);
+    }
+    let counts = render(&HashMap::new())
+        .slots()
+        .map(|(_, slot)| {
+            let stand_ins = slot.kind.stand_ins().iter();
+            let count = stand_ins.take_while(|s| **s != StandIn::Nothing).count();
+            (slot.interpolation.interpolation_index, count)
+        })
+        .filter(|(_, count)| *count > 1)
+        .collect::<Vec<_>>();
+    let renderings = counts
+        .iter()
+        .try_fold(1usize, |product, (_, count)| product.checked_mul(*count));
+    if renderings.is_none_or(|renderings| renderings > EVERY_RENDERING) {
+        return ControlFlow::Continue(());
+    }
+    let mut choices = counts
+        .iter()
+        .map(|(index, _)| (*index, 0))
+        .collect::<HashMap<_, _>>();
+    loop {
+        if let Ok(parsed) = parse(&render(&choices)) {
+            return ControlFlow::Break(parsed);
+        }
+        // The next combination, counting with each slot as a digit.
+        let mut carried = true;
+        for (index, count) in &counts {
+            let choice = choices.entry(*index).or_insert(0);
+            *choice += 1;
+            if *choice < *count {
+                carried = false;
+                break;
+            }
+            *choice = 0;
+        }
+        if carried {
+            return ControlFlow::Continue(());
+        }
+    }
 }
 
 /// A prefix that no static text contains, so no stand-in name equals a name the template
@@ -1878,7 +1934,7 @@ fn parse_sqlite(sql: &str) -> Result<usize, (String, Option<usize>)> {
 }
 
 /// [`ExactGrammar::parse`] with PostgreSQL's grammar. `pg_query` gives no error position
-/// (pganalyze/pg_query.rs#90), so the tries after a failure are the last slot's.
+/// (pganalyze/pg_query.rs#90), so [`search_every`] tries the combinations of stand-ins.
 fn parse_postgresql(sql: &str) -> Result<usize, (String, Option<usize>)> {
     pg_query::split_with_parser(sql)
         .map(|statements| statements.len())
@@ -3582,8 +3638,23 @@ mod tests {
             Ok(Some(2))
         );
 
-        // psycopg's slots: the tries after a failure are the last slot's, as `pg_query`
-        // gives no error position.
+        // psycopg's slots: `pg_query` gives no error position, so every combination of
+        // the slots' stand-ins is tried.
+        assert_eq!(
+            check(
+                &[
+                    T("CREATE USER "),
+                    S("{name:i}"),
+                    T(" WITH PASSWORD "),
+                    S("{pw:l}"),
+                    T(" VALID UNTIL "),
+                    S("{expiry:l}"),
+                ],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Identifier, SlotKind::Literal, SlotKind::Literal]
+            ),
+            Ok(Some(1))
+        );
         let user = [
             T("CREATE USER "),
             S("{name:i}"),
