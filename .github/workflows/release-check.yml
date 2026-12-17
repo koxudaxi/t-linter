@@ -82,7 +82,7 @@ jobs:
         if: ${{ matrix.os != 'linux' }}
         shell: bash
         run: |
-          PYTHON_BIN="$(uv run --python 3.14 python - <<'PY'
+          PYTHON_BIN="$(uv run --no-project --python 3.14 python - <<'PY'
           import sys
           print(sys.executable)
           PY

@@ -27,7 +27,7 @@ jobs:
       with:
         python-version: "3.13"
     - name: Install dependencies
-      run: uv sync --group docs
+      run: uv sync --group docs --no-install-project
     - name: Copy CHANGELOG to docs
       run: |
         if [ -f CHANGELOG.md ]; then
@@ -38,11 +38,11 @@ jobs:
           echo "Changelog will be available after the first release." >> docs/changelog.md
         fi
     - name: Update GitHub Action version in docs
-      run: uv run python scripts/update_docs_version.py
+      run: uv run --no-sync python scripts/update_docs_version.py
       env:
         GH_TOKEN: ${{ github.token }}
     - name: Build site
-      run: uv run zensical build --clean
+      run: uv run --no-sync zensical build --clean
 
     # PR Preview Deploy (skip forked PRs as secrets are not available)
     - name: Deploy Preview
