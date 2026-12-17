@@ -85,9 +85,12 @@ jobs:
       # failed the job before, so pull it here with retries first.
       - name: Pull manylinux image
         if: ${{ matrix.os == 'linux' }}
+        env:
+          # The image maturin-action builds the target's wheel in.
+          ARCH: ${{ startsWith(matrix.target, 'aarch64') && 'aarch64' || 'x86_64' }}
         run: |
           for attempt in 1 2 3; do
-            docker pull quay.io/pypa/manylinux_2_28_x86_64:latest && exit 0
+            docker pull "quay.io/pypa/manylinux_2_28_${ARCH}:latest" && exit 0
             sleep $((attempt * 5))
           done
           exit 1
