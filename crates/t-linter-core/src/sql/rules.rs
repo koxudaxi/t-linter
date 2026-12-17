@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use tree_sitter::Parser;
-use tstring_sql::{InOperand, ParsedSql};
+use tstring_sql::{EnclosingToken, InOperand, ParsedSql};
 
 use crate::lint::{DiagnosticEdit, DiagnosticEditRange, LintDiagnostic, LintSeverity};
 use crate::parser::{InterpolationInfo, ModuleContext};
@@ -15,6 +15,7 @@ pub(super) const RULE_FORMAT_SPEC_UNKNOWN: &str = "sql-format-spec-unknown";
 pub(super) const RULE_COMPOSABLE_SPEC_MISMATCH: &str = "sql-composable-spec-mismatch";
 pub(super) const RULE_DICT_NEEDS_JSON_WRAPPER: &str = "sql-dict-needs-json-wrapper";
 pub(super) const RULE_IN_CLAUSE: &str = "sql-in-clause";
+pub(super) const RULE_INTERPOLATION_IN_QUOTES: &str = "sql-interpolation-in-quotes";
 pub(super) const RULE_MULTI_STATEMENT: &str = "sql-multi-statement";
 pub(super) const RULE_NESTED_TEMPLATE: &str = "sql-nested-template";
 pub(super) const RULE_TUPLE_PARAMETER: &str = "sql-tuple-parameter";
@@ -31,6 +32,8 @@ pub(super) enum Finding<'a> {
     TupleLiteral(&'a InterpolationInfo),
     /// `IN ({x})` or `IN {x}`, where the parse shows an `IN` predicate.
     InClause(&'a InterpolationInfo, InOperand),
+    /// `'%{x}%'`: inside a string literal, a quoted identifier or a comment.
+    InQuotes(&'a InterpolationInfo, EnclosingToken),
     /// More than one statement in a template that parses.
     MultiStatement,
 }
@@ -75,6 +78,14 @@ pub(super) fn findings<'a>(
         {
             findings.push(Finding::InClause(interpolation, *operand));
         }
+
+        if let Some(token) = parsed.and_then(|parsed| {
+            parsed
+                .enclosing_tokens
+                .get(&interpolation.interpolation_index)
+        }) {
+            findings.push(Finding::InQuotes(interpolation, *token));
+        }
     }
 
     if parsed.is_some_and(|parsed| parsed.statement_count > 1) {
@@ -82,6 +93,16 @@ pub(super) fn findings<'a>(
     }
 
     findings
+}
+
+/// The token as a message names it.
+pub(super) fn token_name(token: EnclosingToken) -> &'static str {
+    match token {
+        EnclosingToken::String => "a string literal",
+        EnclosingToken::DollarQuotedString => "a dollar-quoted string",
+        EnclosingToken::QuotedIdentifier => "a quoted identifier",
+        EnclosingToken::Comment => "a comment",
+    }
 }
 
 pub(super) fn resolve_expression_target(

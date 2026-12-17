@@ -4,12 +4,13 @@
 
 use std::path::Path;
 
-use tstring_sql::{InOperand, ParsedSql, SlotKind};
+use tstring_sql::{EnclosingToken, InOperand, ParsedSql, SlotKind};
 
 use super::rules::{
     self, Finding, RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER,
-    RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_MULTI_STATEMENT, RULE_NESTED_TEMPLATE,
-    interpolation_diagnostic, location_range, remove_conversion_edit, template_diagnostic,
+    RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_INTERPOLATION_IN_QUOTES, RULE_MULTI_STATEMENT,
+    RULE_NESTED_TEMPLATE, interpolation_diagnostic, location_range, remove_conversion_edit,
+    template_diagnostic,
 };
 use crate::TemplateStringInfo;
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
@@ -44,6 +45,11 @@ pub(super) fn lint_rules(
             Finding::InClause(interpolation, operand) => {
                 (!is_sql_element(interpolation, module_context))
                     .then(|| in_clause(path, interpolation, operand))
+            }
+            // A SQL element renders its SQL there as written.
+            Finding::InQuotes(interpolation, token) => {
+                (!is_sql_element(interpolation, module_context))
+                    .then(|| interpolation_in_quotes(path, interpolation, token))
             }
             Finding::MultiStatement => Some(multi_statement(path, template)),
         })
@@ -192,6 +198,48 @@ fn in_clause(path: &Path, interpolation: &InterpolationInfo, operand: InOperand)
         message,
         interpolation,
         Some("bindparam(..., expanding=True)"),
+        None,
+        Vec::new(),
+    )
+}
+
+/// The database reads the placeholder of a bound value as part of the token around it, so
+/// the value is never used. In a comment, where it is meant to be unused, the parameter the
+/// SQL does not take fails on drivers such as sqlite3 and runs on drivers that write values
+/// into the SQL.
+fn interpolation_in_quotes(
+    path: &Path,
+    interpolation: &InterpolationInfo,
+    token: EnclosingToken,
+) -> LintDiagnostic {
+    let (severity, message) = match token {
+        EnclosingToken::Comment => (
+            LintSeverity::Warning,
+            "SQLAlchemy still binds the value as a parameter, which drivers such as sqlite3 reject when the SQL does not use it; remove it from the comment".to_string(),
+        ),
+        _ => {
+            let hint = match token {
+                EnclosingToken::QuotedIdentifier => {
+                    "interpolate a SQL element such as column() or table() without the quotes"
+                }
+                _ => "pass the whole string as the value",
+            };
+            (
+                LintSeverity::Error,
+                format!(
+                    "SQLAlchemy binds the value as a parameter, which the database does not substitute inside {}; {hint}",
+                    rules::token_name(token)
+                ),
+            )
+        }
+    };
+    interpolation_diagnostic(
+        path,
+        RULE_INTERPOLATION_IN_QUOTES,
+        severity,
+        message,
+        interpolation,
+        None,
         None,
         Vec::new(),
     )

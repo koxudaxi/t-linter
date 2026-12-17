@@ -17,7 +17,7 @@ use sqlparser::dialect::{
     RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect, SparkSqlDialect, TeradataDialect,
 };
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Location, Span, Token, Tokenizer};
+use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer, Whitespace};
 use tstring_syntax::{
     BackendError, BackendResult, SourcePosition, SourceSpan, TemplateInput, TemplateInterpolation,
     TemplateSegment,
@@ -239,6 +239,9 @@ pub struct ParsedSql {
     /// The interpolations that are on their own the right side of an `IN` or `NOT IN`
     /// predicate, by `interpolation_index`.
     pub in_operands: BTreeMap<usize, InOperand>,
+    /// The interpolations inside a token that starts before them, by
+    /// `interpolation_index`: the SQL reads what they become as part of that token.
+    pub enclosing_tokens: BTreeMap<usize, EnclosingToken>,
 }
 
 /// How an interpolation is the right side of an `IN` predicate.
@@ -248,6 +251,50 @@ pub enum InOperand {
     ListItem,
     /// `a IN {x}`: the whole list, subquery or table.
     Whole,
+}
+
+/// A token whose text an interpolation is part of.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum EnclosingToken {
+    /// A quoted string literal, such as `'%{x}%'` or `E'{x}'`.
+    String,
+    /// A dollar-quoted string, such as a function body: `$$ ... {x} ... $$`.
+    DollarQuotedString,
+    /// A quoted identifier, such as `"{x}"`.
+    QuotedIdentifier,
+    /// A comment, such as `-- {x}`.
+    Comment,
+}
+
+impl EnclosingToken {
+    fn of(token: &Token) -> Option<Self> {
+        match token {
+            Token::Word(word) => word.quote_style.map(|_| Self::QuotedIdentifier),
+            Token::DollarQuotedString(_) => Some(Self::DollarQuotedString),
+            Token::Whitespace(
+                Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_),
+            ) => Some(Self::Comment),
+            Token::SingleQuotedString(_)
+            | Token::DoubleQuotedString(_)
+            | Token::TripleSingleQuotedString(_)
+            | Token::TripleDoubleQuotedString(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+            | Token::DoubleQuotedByteStringLiteral(_)
+            | Token::TripleSingleQuotedByteStringLiteral(_)
+            | Token::TripleDoubleQuotedByteStringLiteral(_)
+            | Token::SingleQuotedRawStringLiteral(_)
+            | Token::DoubleQuotedRawStringLiteral(_)
+            | Token::TripleSingleQuotedRawStringLiteral(_)
+            | Token::TripleDoubleQuotedRawStringLiteral(_)
+            | Token::NationalStringLiteral(_)
+            | Token::QuoteDelimitedStringLiteral(_)
+            | Token::NationalQuoteDelimitedStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_) => Some(Self::String),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -289,9 +336,12 @@ pub fn check_template_with_profile(
 ///
 /// Each slot becomes a token of its kind: a value the dialect's bound parameter, a literal
 /// a number or a string, an identifier or a fragment a name, and an unknown slot any of
-/// these or a parenthesized subquery. A slot whose kind allows
-/// several tokens tries the next one where the SQL rejects the current one, so the
-/// template is reported only when no token of the kind fits.
+/// these or a parenthesized subquery. Where the SQL is rejected, a slot whose kind allows
+/// several tokens tries its next one, each once: a slot the error points at, or any slot
+/// when it points at none, as when the parser abandons a reading that a slot broke and
+/// reports where another reading fails. A try is kept when the SQL parses farther, so the
+/// template is reported only when the tries find no fitting tokens, with the error of the
+/// first rendering that got farthest.
 ///
 /// The SQL is valid when it follows one of the `shape`'s grammars; when it follows none,
 /// the error is the one it has as a statement.
@@ -307,25 +357,36 @@ pub fn check_template_with_slots(
 ) -> BackendResult<Option<ParsedSql>> {
     let parser_dialect = dialect.parser_dialect();
     let name_prefix = stand_in_name_prefix(template);
+    let parse = |choices: &HashMap<usize, usize>, grammar| {
+        let sql = RenderedSql::new(template, dialect, slots, &name_prefix, choices);
+        let parsed = sql.parse(parser_dialect.as_ref(), grammar);
+        (sql, parsed)
+    };
     let mut statement_failure = None;
     for grammar in shape.grammars() {
-        // The stand-in each interpolation currently tries, by `interpolation_index`.
+        // The stand-in each interpolation holds in the rendering that got farthest, and the
+        // last one it has tried, by `interpolation_index`.
         let mut choices = HashMap::new();
-        loop {
-            let sql = RenderedSql::new(template, dialect, slots, &name_prefix, &choices);
-            let failure = match sql.parse(parser_dialect.as_ref(), *grammar) {
-                Ok(parsed) => return Ok(parsed),
-                Err(failure) => failure,
-            };
-            if let Some(slot) = sql.slot_with_next_stand_in_at(&failure) {
-                choices.insert(slot.interpolation.interpolation_index, slot.choice + 1);
-                continue;
+        let mut tried = HashMap::new();
+        let mut best = match parse(&choices, *grammar) {
+            (_, Ok(parsed)) => return Ok(parsed),
+            (sql, Err(failure)) => (sql, failure),
+        };
+        while let Some(index) = best.0.slot_to_try(&best.1, &tried) {
+            let choice = tried.entry(index).or_insert(0);
+            *choice += 1;
+            let mut next_choices = choices.clone();
+            next_choices.insert(index, *choice);
+            match parse(&next_choices, *grammar) {
+                (_, Ok(parsed)) => return Ok(parsed),
+                (sql, Err(failure)) if sql.progress(&failure) > best.0.progress(&best.1) => {
+                    best = (sql, failure);
+                    choices = next_choices;
+                }
+                _ => {}
             }
-            if statement_failure.is_none() {
-                statement_failure = Some((sql, failure));
-            }
-            break;
         }
+        statement_failure.get_or_insert(best);
     }
     let (sql, failure) = statement_failure.expect("every shape tries statements first");
     if sql.has_fragment() {
@@ -381,8 +442,6 @@ struct Piece<'a> {
 struct Slot<'a> {
     interpolation: &'a TemplateInterpolation,
     kind: SlotKind,
-    /// The position in `kind.stand_ins()` of the stand-in the SQL holds.
-    choice: usize,
     /// The stand-in name, or `None` when the stand-in is not a name.
     name: Option<String>,
 }
@@ -445,7 +504,6 @@ impl<'a> RenderedSql<'a> {
                     Some(Slot {
                         interpolation,
                         kind,
-                        choice,
                         name,
                     })
                 }
@@ -491,6 +549,7 @@ impl<'a> RenderedSql<'a> {
             .filter(|token| !matches!(token.token, Token::Whitespace(_)))
             .map(|token| token.span)
             .collect::<Vec<_>>();
+        let enclosing_tokens = self.enclosing_tokens(&tokens);
         let mut parser = Parser::new(dialect).with_tokens_with_locations(tokens);
         // A clause counts as one statement.
         let parsed = match grammar {
@@ -509,7 +568,12 @@ impl<'a> RenderedSql<'a> {
         }
         .and_then(|parsed| parser.expect_token(&Token::EOF).map(|_| parsed));
         let error = match parsed {
-            Ok(parsed) => return Ok(Some(parsed)),
+            Ok(parsed) => {
+                return Ok(Some(ParsedSql {
+                    enclosing_tokens,
+                    ..parsed
+                }));
+            }
             Err(error) => error,
         };
         let (message, location) = match error {
@@ -543,6 +607,7 @@ impl<'a> RenderedSql<'a> {
         ParsedSql {
             statement_count,
             in_operands,
+            ..ParsedSql::default()
         }
     }
 
@@ -583,11 +648,46 @@ impl<'a> RenderedSql<'a> {
             .any(|(_, slot)| slot.kind == SlotKind::Fragment)
     }
 
-    /// The slot the failure points at, when its kind has a stand-in left to try.
-    fn slot_with_next_stand_in_at(&self, failure: &ParseFailure) -> Option<&Slot<'a>> {
-        let (start, end) = failure.range?;
-        self.slots_in(start, end)
-            .find(|slot| slot.choice + 1 < slot.kind.stand_ins().len())
+    /// The `interpolation_index` of the slot to try next, whose kind has a stand-in after
+    /// the last one `tried`: one the failure points at, or the first when it points at
+    /// none, as when the parser gave up on an earlier reading.
+    fn slot_to_try(&self, failure: &ParseFailure, tried: &HashMap<usize, usize>) -> Option<usize> {
+        let untried = |slot: &&Slot<'a>| {
+            let index = slot.interpolation.interpolation_index;
+            tried.get(&index).copied().unwrap_or(0) + 1 < slot.kind.stand_ins().len()
+        };
+        let mut at_failure = failure
+            .range
+            .into_iter()
+            .flat_map(|(start, end)| self.slots_in(start, end))
+            .peekable();
+        match at_failure.peek() {
+            Some(_) => at_failure.find(untried),
+            None => self.slots().map(|(_, slot)| slot).find(untried),
+        }
+        .map(|slot| slot.interpolation.interpolation_index)
+    }
+
+    /// Where in the template the parse failed; anywhere in an interpolation's stand-in is
+    /// its start, so stand-ins of any length compare the same.
+    fn progress(&self, failure: &ParseFailure) -> Option<(usize, usize)> {
+        let (start, _) = failure.range?;
+        let position = self.position_at(start);
+        Some((position.token_index, position.offset))
+    }
+
+    /// The interpolations inside a token of `tokens` that starts before them.
+    fn enclosing_tokens(&self, tokens: &[TokenWithSpan]) -> BTreeMap<usize, EnclosingToken> {
+        tokens
+            .iter()
+            .filter_map(|token| Some((EnclosingToken::of(&token.token)?, token.span)))
+            .flat_map(|(enclosing, span)| {
+                let (start, end) = self.span_range(span);
+                self.slots()
+                    .filter(move |(piece, _)| start < piece.start && piece.start < end)
+                    .map(move |(_, slot)| (slot.interpolation.interpolation_index, enclosing))
+            })
+            .collect()
     }
 
     fn error(&self, failure: ParseFailure) -> BackendError {
@@ -1350,6 +1450,147 @@ mod tests {
             &[],
         );
         assert_eq!(message, "Expected: end of statement, found: {x}");
+    }
+
+    #[test]
+    fn slots_are_tried_where_the_parser_gave_up_on_an_earlier_reading() {
+        // The parser rejects a name in AGAINST (...), gives up on MATCH ... AGAINST, and
+        // reports AGAINST.
+        let parts = [
+            T("SELECT * FROM t WHERE MATCH (title) AGAINST ("),
+            S("{q}"),
+            T(" IN BOOLEAN MODE)"),
+        ];
+        for dialect in [SqlDialect::MySql, SqlDialect::Generic] {
+            assert_eq!(check(&parts, dialect, &[]), Ok(Some(1)), "{dialect}");
+            let (message, _) = error(&parts, dialect, &[SlotKind::Identifier]);
+            assert_eq!(message, "Expected: end of statement, found: AGAINST");
+        }
+
+        // Real errors stay where they are.
+        let (message, _) = error(
+            &[
+                T("SELECT "),
+                S("{a}"),
+                T(" FROM t WHERE b = "),
+                S("{c}"),
+                T(" LIMT 1"),
+            ],
+            SqlDialect::Generic,
+            &[],
+        );
+        assert_eq!(message, "Expected: end of statement, found: LIMT");
+    }
+
+    #[test]
+    fn errors_come_from_the_first_rendering_that_got_farthest() {
+        // Every stand-in of {name} fails there; the subquery one as `Expected: )`.
+        let (message, span) = error(
+            &[
+                T("SELECT * FROM users WHERE id = "),
+                S("{uid}"),
+                T(" "),
+                S("{name}"),
+            ],
+            SqlDialect::Generic,
+            &[],
+        );
+        assert_eq!(message, "Expected: end of statement, found: {name}");
+        assert_eq!(span, SourceSpan::between(position(3, 0), position(4, 0)));
+    }
+
+    #[test]
+    fn enclosing_tokens_are_strings_quoted_names_and_comments_around_interpolations() {
+        let enclosing = |parts: &[Part<'_>], dialect: SqlDialect, slots: &[SlotKind]| {
+            check_template_with_slots(&template(parts), dialect, slots, SqlShape::Statement)
+                .map(|parsed| parsed.map(|parsed| parsed.enclosing_tokens.into_iter().collect()))
+        };
+        let token = |token| Ok(Some(vec![(0, token)]));
+        let none = Ok(Some(Vec::new()));
+        for (parts, dialect, expected) in [
+            (
+                &[T("SELECT * FROM t WHERE name LIKE '%"), S("{x}"), T("%'")][..],
+                SqlDialect::PostgreSql,
+                token(EnclosingToken::String),
+            ),
+            (
+                &[T("SELECT E'a\\n"), S("{x}"), T("'")],
+                SqlDialect::PostgreSql,
+                token(EnclosingToken::String),
+            ),
+            (
+                &[T("SELECT \"a"), S("{x}"), T("\"")],
+                SqlDialect::MySql,
+                token(EnclosingToken::String),
+            ),
+            (
+                &[
+                    T("CREATE FUNCTION f() RETURNS int AS $$ SELECT "),
+                    S("{x}"),
+                    T(" $$ LANGUAGE sql"),
+                ],
+                SqlDialect::PostgreSql,
+                token(EnclosingToken::DollarQuotedString),
+            ),
+            (
+                &[T("SELECT * FROM \""), S("{x}"), T("\"")],
+                SqlDialect::PostgreSql,
+                token(EnclosingToken::QuotedIdentifier),
+            ),
+            (
+                &[T("SELECT * FROM `"), S("{x}"), T("`")],
+                SqlDialect::MySql,
+                token(EnclosingToken::QuotedIdentifier),
+            ),
+            (
+                &[T("SELECT * FROM [t_"), S("{x}"), T("]")],
+                SqlDialect::MsSql,
+                token(EnclosingToken::QuotedIdentifier),
+            ),
+            (
+                &[T("SELECT 1 -- "), S("{x}")],
+                SqlDialect::PostgreSql,
+                token(EnclosingToken::Comment),
+            ),
+            (
+                &[T("SELECT 1 /* "), S("{x}"), T(" */")],
+                SqlDialect::Sqlite,
+                token(EnclosingToken::Comment),
+            ),
+            (
+                &[T("SELECT 1 # "), S("{x}"), T("\n")],
+                SqlDialect::MySql,
+                token(EnclosingToken::Comment),
+            ),
+            // On their own, or glued to a name, interpolations are tokens of their own or
+            // part of a name.
+            (
+                &[T("SELECT '%' || "), S("{x}"), T(" || '%'")],
+                SqlDialect::PostgreSql,
+                none.clone(),
+            ),
+            (
+                &[T("SELECT a_"), S("{x}"), T(" FROM t")],
+                SqlDialect::PostgreSql,
+                none.clone(),
+            ),
+            (
+                &[T("SELECT * FROM t WHERE a = "), S("{x}")],
+                SqlDialect::PostgreSql,
+                none.clone(),
+            ),
+        ] {
+            assert_eq!(enclosing(parts, dialect, &[]), expected, "{dialect}");
+        }
+        // A literal stand-in that is a string is a token of its own.
+        assert_eq!(
+            enclosing(
+                &[T("SELECT * FROM t WHERE a = "), S("{x:l}")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Literal]
+            ),
+            none
+        );
     }
 
     #[test]
