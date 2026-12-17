@@ -102,6 +102,7 @@ external type checkers are not suppressed by these comments.
 - `sql-dict-needs-json-wrapper`
 - `sql-in-clause`
 - `sql-interpolation-in-quotes`
+- `sql-misspelt-keyword`
 - `sql-multi-statement`
 - `sql-nested-template`
 - `sql-tuple-parameter`

@@ -3202,6 +3202,84 @@ typo: Annotated[Template, "sql"] = t"PRAGMA journal_mode="
 }
 
 #[test]
+fn check_sql_misspelt_keyword_the_database_reads_as_a_name_is_a_warning() {
+    let reported = |dialect: &str, source: &str| {
+        let dir = test_dir(&format!("misspelt-keyword-{dialect}"));
+        write_file(
+            &dir.join("pyproject.toml"),
+            &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+        );
+        write_file(&dir.join("query.py"), source);
+        let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{stdout}");
+        let _ = fs::remove_dir_all(dir);
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic["rule"].as_str().unwrap().to_string(),
+                    diagnostic["severity"].as_str().unwrap().to_string(),
+                    diagnostic["start_line"].as_u64().unwrap(),
+                    diagnostic["start_column"].as_u64().unwrap(),
+                    diagnostic["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let warning = |line, column, word: &str, keyword: &str, database: &str| {
+        (
+            "sql-misspelt-keyword".to_string(),
+            "warning".to_string(),
+            line,
+            column,
+            format!(
+                "`{word}` is close to the keyword `{keyword}`, but {database} reads it as a \
+                 name here: the statement means something else or fails when it runs"
+            ),
+        )
+    };
+
+    // SQLite reads a type name of several words, and PostgreSQL any name as a privilege;
+    // names that only resemble keywords are not reported.
+    assert_eq!(
+        reported(
+            "sqlite",
+            r#"from typing import Annotated
+from string.templatelib import Template
+
+a: Annotated[Template, "sql"] = t"CREATE TABLE t (created_at DATETIME DEFUALT CURRENT_TIMESTAMP)"
+b: Annotated[Template, "sql"] = t"PRAGMA journal_mode=WAL"
+c: Annotated[Template, "sql"] = t"PRAGMA table_info(form)"
+d: Annotated[Template, "sql"] = t"PRAGMA table_info(selected)"
+"#
+        ),
+        [warning(4, 71, "DEFUALT", "DEFAULT", "SQLite")]
+    );
+    assert_eq!(
+        reported(
+            "postgresql",
+            r#"from typing import Annotated
+from string.templatelib import Template
+
+a: Annotated[Template, "sql"] = t"GRANT SELEC ON ALL TABLES IN SCHEMA public TO app"
+b: Annotated[Template, "sql"] = t"GRANT insrt, UPDATE ON logs TO app"
+c: Annotated[Template, "sql"] = t"GRANT DELET ON logs TO app"
+d: Annotated[Template, "sql"] = t"CREATE DATABASE form OWNER selected"
+"#
+        ),
+        [
+            warning(4, 41, "SELEC", "SELECT", "PostgreSQL"),
+            warning(5, 41, "insrt", "INSERT", "PostgreSQL"),
+            warning(6, 41, "DELET", "DELETE", "PostgreSQL"),
+        ]
+    );
+}
+
+#[test]
 fn sql_prepare_skips_sqlalchemy_templates() {
     let dir = test_dir("sqlalchemy-sql-prepare");
     write_file(

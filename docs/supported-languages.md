@@ -153,7 +153,16 @@ still reports an `embedded-parse-error`: write `{pw:l}`. A SQLAlchemy clause
 is judged after the query it continues, such as `WHERE ...` after
 `SELECT ... FROM ...`; a bare list of expressions, `ORDER BY` items or `FROM`
 items is not. Errors in SQL that the database also rejects are still
-`sqlparser`'s. SQL that only the database's grammar takes reports no
+`sqlparser`'s. Where `sqlparser` stops at a word that the database reads as a
+name but that is close to one of its keywords, t-linter reports a
+`sql-misspelt-keyword` warning: SQLite reads
+`created_at DATETIME DEFUALT CURRENT_TIMESTAMP` as a column whose type name is
+`DATETIME DEFUALT CURRENT_TIMESTAMP`, with no default, and PostgreSQL takes
+`SELEC` in `GRANT SELEC ON ...` as a privilege name and rejects it when the
+statement runs. The word is one edit from the keyword (a letter added, removed,
+changed, or two letters swapped), or two in a word of six letters or more, and
+`sqlparser` reads past it with the keyword in its place, so a name such as
+`PRAGMA table_info(form)` are not reported. SQL that only the database's grammar takes reports no
 `sql-in-clause`, `sql-static-placeholder` or `sql-parameter-not-allowed`
 findings, which come from `sqlparser`'s parse. Other dialects use `sqlparser`
 alone.
