@@ -8,10 +8,11 @@ Each case under tests/sql_conformance/<library>/ starts with two lines:
 
 The Rust runner checks that t-linter reports exactly those rules at those severities,
 with the library folder's pyproject.toml. The Python runner runs the case, then hands
-what it built to the library, and checks that the library raises or runs as stated; an
-exception from the case's own code fails the case. An error means the code always
-fails, so a case expecting one must raise; a warning flags code that fails only for some
-values, and its case states which.
+what it built to the library, or calls the case's run() when the call that receives the
+template decides what the library makes of it, and checks that the library raises or
+runs as stated; an exception from the case's own code fails the case. An error means
+the code always fails, so a case expecting one must raise; a warning flags code that
+fails only for some values, and its case states which.
 """
 
 from __future__ import annotations
@@ -181,8 +182,9 @@ def run_python(library: Library, cases: list[Case]) -> bool:
             print(f"python FAIL {label}: the case raised {type(exc).__name__}: {exc}")
             passed = False
             continue
+        run = namespace.get("run") or (lambda: library.run(namespace))
         try:
-            library.run(namespace)
+            run()
             actual_exception = None
         except Exception as exc:
             actual_exception = type(exc).__name__

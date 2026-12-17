@@ -67,7 +67,7 @@ async fn main() {
             {
                 Ok(_) => 0,
                 Err(error) => {
-                    eprintln!("{error}");
+                    eprintln!("{error:#}");
                     1
                 }
             }
@@ -83,7 +83,7 @@ async fn main() {
             match t_linter_cli::check(paths, format, error_on_issues, fix, diff) {
                 Ok(code) => code,
                 Err(error) => {
-                    eprintln!("{error}");
+                    eprintln!("{error:#}");
                     2
                 }
             }
@@ -98,7 +98,7 @@ async fn main() {
             match t_linter_cli::format(paths, check, stdin_filename, line_length) {
                 Ok(code) => code,
                 Err(error) => {
-                    eprintln!("{error}");
+                    eprintln!("{error:#}");
                     2
                 }
             }
@@ -110,7 +110,7 @@ async fn main() {
             match t_linter_cli::sql_prepare(paths, check) {
                 Ok(code) => code,
                 Err(error) => {
-                    eprintln!("{error}");
+                    eprintln!("{error:#}");
                     2
                 }
             }
@@ -120,7 +120,7 @@ async fn main() {
             match t_linter_cli::stats(paths, format) {
                 Ok(code) => code,
                 Err(error) => {
-                    eprintln!("{error}");
+                    eprintln!("{error:#}");
                     2
                 }
             }
@@ -130,7 +130,7 @@ async fn main() {
             match t_linter_lsp::run_server().await {
                 Ok(_) => 0,
                 Err(error) => {
-                    eprintln!("{error}");
+                    eprintln!("{error:#}");
                     1
                 }
             }

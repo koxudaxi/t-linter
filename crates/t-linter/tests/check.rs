@@ -866,7 +866,7 @@ identifier: Annotated[Template, "sql"] = t"SELECT * FROM {sql.Identifier('users'
 dict_param: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE data = { {'a': 1} }"
 tuple_param: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id = {(1, 2)}"
 in_clause: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN ({ids})"
-multi_statement: Annotated[Template, "sql"] = t"SELECT 1; SELECT 2"
+multi_statement: Annotated[Template, "sql"] = t"SELECT {user_id}; SELECT 2"
 "#,
     );
 
@@ -1115,16 +1115,22 @@ conn.execute(t"SELECT * FROM {table} WHERE id = 1")
     let _ = fs::remove_dir_all(dir);
 }
 
+/// psycopg sends a query without bound parameters with the simple query protocol, which
+/// runs every statement; PostgreSQL rejects more than one with bound parameters.
 #[test]
-fn check_psycopg_multi_statement_uses_parsed_statement_count() {
+fn check_psycopg_multi_statement_is_an_error_only_with_bound_parameters() {
     let dir = test_dir("psycopg-sql-multi-statement");
     write_file(
         &dir.join("query.py"),
         r#"import psycopg
+from psycopg import sql
 
 conn = psycopg.connect("dbname=app")
+conn.execute(t"INSERT INTO a VALUES ({x}); INSERT INTO a VALUES ({y})")
 conn.execute(t"SELECT 1; SELECT 2")
-conn.execute(t"-- one statement\nSELECT 1;")
+conn.execute(t"CREATE TABLE {name:i} (id int); CREATE INDEX ON {name:i} (id) WHERE id > {n:l}")
+conn.execute(t"-- one statement\nSELECT {x};")
+sql.as_string(t"INSERT INTO a VALUES ({x}); INSERT INTO a VALUES ({y})")
 "#,
     );
 
@@ -1135,7 +1141,64 @@ conn.execute(t"-- one statement\nSELECT 1;")
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(json["summary"]["diagnostics"], 1, "{stdout}");
     assert_eq!(json["diagnostics"][0]["rule"], "sql-multi-statement");
-    assert_eq!(json["diagnostics"][0]["start_line"], 4);
+    assert_eq!(json["diagnostics"][0]["severity"], "error");
+    assert_eq!(json["diagnostics"][0]["start_line"], 5);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// `sql.as_string()` and `sql.as_bytes()` write values into the SQL as literals, while
+/// `execute()` sends them as bound parameters.
+#[test]
+fn check_psycopg_as_string_parses_values_as_literals() {
+    let dir = test_dir("psycopg-sql-as-string");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import sql
+from psycopg.sql import as_bytes as render
+
+conn = psycopg.connect("dbname=app")
+sql.as_string(t"CREATE TABLE users (name varchar({n}))")
+render(t"COMMENT ON TABLE users IS {note:t}")
+sql.as_string(t"CREATE TABLE users ({column} int)")
+conn.execute(t"CREATE TABLE users (name varchar({n}))")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["message"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                8,
+                "embedded-parse-error",
+                "Expected: column name or constraint definition, found: {column}, which is passed as a literal"
+            ),
+            (
+                9,
+                "embedded-parse-error",
+                "Expected: literal int, found: {n}, which is passed as a value"
+            ),
+        ],
+        "{stdout}"
+    );
 
     let _ = fs::remove_dir_all(dir);
 }

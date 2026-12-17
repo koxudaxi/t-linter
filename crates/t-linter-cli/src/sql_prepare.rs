@@ -272,7 +272,7 @@ pub fn prepare(paths: Vec<String>, check: bool) -> Result<i32> {
     for file in walk_report.python_files {
         if let Err(error) = prepare_file(&file.canonical_path, check, &mut summary) {
             summary.failed += 1;
-            eprintln!("{}: {error}", file.display_path.display());
+            eprintln!("{}: {error:#}", file.display_path.display());
         }
     }
 

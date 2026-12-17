@@ -208,7 +208,7 @@ pub fn check(
                             fix_summary.failed += 1;
                             let mut result = file_read_error(&file.display_path);
                             if let Some(diagnostic) = result.diagnostics.first_mut() {
-                                diagnostic.message = format!("Failed to apply fixes: {error}");
+                                diagnostic.message = format!("Failed to apply fixes: {error:#}");
                             }
                             file_results.push(result);
                             continue;
@@ -821,7 +821,7 @@ fn render_format_failure(path: &Path, error: &anyhow::Error) -> String {
         );
     }
 
-    format!("{}: {}", path.display(), error)
+    format!("{}: {error:#}", path.display())
 }
 
 fn print_format_summary(summary: &FormatSummary, check: bool) {
