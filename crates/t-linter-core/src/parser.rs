@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -252,6 +253,10 @@ impl Default for ModuleTypeData {
 pub struct TemplateStringParser {
     parser: Parser,
     search_root: Option<PathBuf>,
+    /// Module paths found under the search roots, which are fixed for one parse. Like
+    /// `sys.path`, they do not depend on the importing module: Python 3 never searches
+    /// the importing module's own directory for absolute imports.
+    module_path_memo: RefCell<HashMap<String, Option<PathBuf>>>,
     current_file_path: Option<PathBuf>,
     runtime_python_search_roots: Option<Vec<PathBuf>>,
     last_module_context: ModuleContext,
@@ -271,6 +276,7 @@ impl TemplateStringParser {
         Ok(Self {
             parser,
             search_root: None,
+            module_path_memo: RefCell::new(HashMap::new()),
             current_file_path: None,
             runtime_python_search_roots: None,
             last_module_context: ModuleContext::default(),
@@ -337,6 +343,7 @@ impl TemplateStringParser {
         search_root: Option<PathBuf>,
     ) -> Result<Vec<TemplateStringInfo>> {
         self.search_root = search_root;
+        self.module_path_memo.borrow_mut().clear();
         self.last_module_cache.clear();
         self.module_load_stack.clear();
         self.modules_with_incomplete_dependencies.clear();
@@ -1406,9 +1413,6 @@ impl TemplateStringParser {
             return Ok(None);
         };
 
-        let original_search_root = self.search_root.clone();
-        self.search_root = module_path.parent().map(Path::to_path_buf);
-
         let imported_type_data = (|| -> Result<ModuleTypeData> {
             self.build_module_type_data(
                 &tree,
@@ -1421,8 +1425,6 @@ impl TemplateStringParser {
             )
         })();
 
-        self.search_root = original_search_root;
-
         let imported_type_data = imported_type_data?;
 
         module_cache.insert(module_path, imported_type_data.clone());
@@ -1434,13 +1436,15 @@ impl TemplateStringParser {
     }
 
     fn resolve_python_module_path(&self, module_name: &str) -> Option<PathBuf> {
-        for search_root in self.python_search_roots() {
-            if let Some(path) = resolve_local_module_path(&search_root, module_name) {
-                return Some(path);
-            }
-        }
-
-        None
+        self.module_path_memo
+            .borrow_mut()
+            .entry(module_name.to_string())
+            .or_insert_with(|| {
+                self.python_search_roots()
+                    .into_iter()
+                    .find_map(|search_root| resolve_local_module_path(&search_root, module_name))
+            })
+            .clone()
     }
 
     fn collect_variable_language_hints(
@@ -2502,7 +2506,7 @@ impl TemplateStringParser {
 
         let mut module_type_data = ModuleTypeData::default();
         let mut helper = Self::new()?;
-        helper.search_root = module_path.parent().map(Path::to_path_buf);
+        helper.search_root = self.search_root.clone();
         helper.runtime_python_search_roots = self.runtime_python_search_roots.clone();
         helper.collect_imports(
             &tree,
@@ -2937,7 +2941,13 @@ impl TemplateStringParser {
             }
         }
         if let Some(reexport_target) = imported_module.imports.get(symbol_name) {
-            return self.resolve_special_import_target(reexport_target, module_cache, visited);
+            let visit_key = (imported_module.module_key.clone(), symbol_name.to_string());
+            if !visited.insert(visit_key.clone()) {
+                return Ok(None);
+            }
+            let kind = self.resolve_special_import_target(reexport_target, module_cache, visited);
+            visited.remove(&visit_key);
+            return kind;
         }
         Ok(None)
     }
@@ -3209,11 +3219,14 @@ impl TemplateStringParser {
             }
         }
         if let Some(reexport_target) = imported_module.imports.get(symbol_name) {
-            return self.resolve_template_marker_import_target(
-                reexport_target,
-                module_cache,
-                visited,
-            );
+            let visit_key = (imported_module.module_key.clone(), symbol_name.to_string());
+            if !visited.insert(visit_key.clone()) {
+                return Ok(None);
+            }
+            let language =
+                self.resolve_template_marker_import_target(reexport_target, module_cache, visited);
+            visited.remove(&visit_key);
+            return language;
         }
         Ok(None)
     }
@@ -8371,7 +8384,7 @@ def render_data(template: Annotated[Template, "yaml"]) -> object:
         .unwrap();
         fs::write(
             dir.join("package").join("typed_api.py"),
-            r#"from bindings import render_data
+            r#"from .bindings import render_data
 "#,
         )
         .unwrap();
@@ -10039,6 +10052,47 @@ render_data(config)
 
         assert_eq!(templates.len(), 1);
         assert_eq!(templates[0].variable_name, Some("config".to_string()));
+        assert_eq!(templates[0].language, None);
+    }
+
+    #[test]
+    fn test_imported_module_directory_is_not_searched_for_absolute_imports() {
+        let dir = parser_test_dir("module-directory-not-searched");
+        let site_packages = project_site_packages(&dir);
+        write_file(&site_packages.join("pkg").join("__init__.py"), "");
+        write_file(
+            &site_packages.join("pkg").join("helpers.py"),
+            r#"from typing import Annotated
+from string.templatelib import Template
+
+def render(template: Annotated[Template, "html"]) -> str:
+    return ""
+"#,
+        );
+        write_file(
+            &site_packages.join("pkg").join("api.py"),
+            "from helpers import render\n",
+        );
+        write_file(
+            &dir.join("helpers.py"),
+            "def render(template: str) -> str:\n    return template\n",
+        );
+
+        let source = r#"
+from pkg.api import render
+
+render(t"<div><")
+"#;
+        let mut parser = TemplateStringParser::new().unwrap();
+        let templates = parser
+            .find_template_strings_in_file(source, &dir.join("app.py"))
+            .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+
+        // Like Python 3, `from helpers import render` inside pkg/api.py finds the
+        // top-level helpers module, not pkg/helpers.py next to it.
+        assert_eq!(templates.len(), 1);
         assert_eq!(templates[0].language, None);
     }
 

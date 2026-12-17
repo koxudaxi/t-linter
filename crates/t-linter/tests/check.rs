@@ -1017,7 +1017,7 @@ def render_data(template: Annotated[Template, "yaml"]) -> object:
     );
     write_file(
         &dir.join("package/typed_api.py"),
-        r#"from bindings import render_data
+        r#"from .bindings import render_data
 "#,
     );
     write_file(
@@ -1381,6 +1381,50 @@ def render_html(template: HtmlTemplate | Renderable) -> str:
     write_file(
         &dir.join("broken.py"),
         r#"from html_tstring import render_html
+
+page = render_html(t"<div><")
+"#,
+    );
+
+    let output = run_check_with_pythonpath(
+        &dir,
+        &["check", "broken.py", "--format", "json"],
+        Some(&site_packages),
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 1);
+    assert_eq!(json["diagnostics"][0]["language"], "html");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_package_module_named_like_stdlib_does_not_shadow_absolute_imports() {
+    let dir = test_dir("package-module-shadows-stdlib-check");
+    let site_packages = dir.join("site-packages");
+    write_file(
+        &site_packages.join("shadowpkg").join("__init__.py"),
+        "from .api import render_html\n",
+    );
+    write_file(
+        &site_packages.join("shadowpkg").join("typing.py"),
+        "from typing import Dict\n",
+    );
+    write_file(
+        &site_packages.join("shadowpkg").join("api.py"),
+        r#"from typing import Annotated, Dict
+from string.templatelib import Template
+
+def render_html(template: Annotated[Template, "html"], extra: Dict | None = None) -> str:
+    return ""
+"#,
+    );
+    write_file(
+        &dir.join("broken.py"),
+        r#"from shadowpkg import render_html
 
 page = render_html(t"<div><")
 "#,
