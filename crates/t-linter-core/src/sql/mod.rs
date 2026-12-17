@@ -19,9 +19,11 @@ use crate::{TemplatePart, TemplateStringInfo};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlLibrary {
     /// psycopg sends values as server parameters from `execute()`, and writes them into the
-    /// SQL as literals in `sql.as_string()` and `sql.as_bytes()`, which run nothing.
+    /// SQL as literals in `sql.as_string()` and `sql.as_bytes()`, which run nothing, and in
+    /// a `ClientCursor`'s `execute()`, which runs it.
     Psycopg {
         server_params: bool,
+        runs: bool,
     },
     SqlAlchemy,
 }
@@ -32,9 +34,15 @@ impl SqlLibrary {
         match name.to_ascii_lowercase().as_str() {
             "psycopg" => Some(Self::Psycopg {
                 server_params: true,
+                runs: true,
             }),
             "psycopg.sql" => Some(Self::Psycopg {
                 server_params: false,
+                runs: false,
+            }),
+            "psycopg.clientcursor" => Some(Self::Psycopg {
+                server_params: false,
+                runs: true,
             }),
             "sqlalchemy" => Some(Self::SqlAlchemy),
             _ => None,
@@ -72,9 +80,10 @@ impl SqlLibrary {
         module_context: &ModuleContext,
     ) -> Vec<LintDiagnostic> {
         match self {
-            Self::Psycopg { server_params } => {
-                psycopg::lint_rules(path, template, parsed, module_context, server_params)
-            }
+            Self::Psycopg {
+                server_params,
+                runs,
+            } => psycopg::lint_rules(path, template, parsed, module_context, server_params, runs),
             Self::SqlAlchemy => sqlalchemy::lint_rules(
                 path,
                 dialect(config, Some(self)),
@@ -88,7 +97,7 @@ impl SqlLibrary {
     /// What the interpolation becomes in the SQL the library sends.
     pub fn slot_kind(self, interpolation: &InterpolationInfo) -> SlotKind {
         match self {
-            Self::Psycopg { server_params } => psycopg::slot_kind(interpolation, server_params),
+            Self::Psycopg { server_params, .. } => psycopg::slot_kind(interpolation, server_params),
             Self::SqlAlchemy => sqlalchemy::slot_kind(interpolation),
         }
     }
@@ -113,7 +122,7 @@ impl SqlLibrary {
     pub fn catalog_parameter_test(self) -> Option<fn(&InterpolationInfo) -> bool> {
         match self {
             // `sql.as_string()` sends nothing to the server.
-            Self::Psycopg { server_params } => {
+            Self::Psycopg { server_params, .. } => {
                 server_params.then_some(psycopg::is_server_parameter)
             }
             // The engine URL picks the database at runtime.

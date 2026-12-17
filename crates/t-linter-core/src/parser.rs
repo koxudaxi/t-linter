@@ -138,10 +138,23 @@ struct VariableAssignment {
     key: AssignmentKey,
 }
 
+/// A psycopg pool, connection or cursor, which sends values as server parameters unless
+/// its cursors bind them client-side, as a `ClientCursor` does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PsycopgReceiverKind {
-    Connection,
-    Cursor,
+    Pool { server_params: bool },
+    Connection { server_params: bool },
+    Cursor { server_params: bool },
+}
+
+impl PsycopgReceiverKind {
+    fn with_server_params(self, server_params: bool) -> Self {
+        match self {
+            Self::Pool { .. } => Self::Pool { server_params },
+            Self::Connection { .. } => Self::Connection { server_params },
+            Self::Cursor { .. } => Self::Cursor { server_params },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1662,10 +1675,21 @@ impl TemplateStringParser {
         scope_directives: &[ScopeDirective],
         name_bindings: &[NameBinding],
     ) -> Result<Vec<PsycopgBinding>> {
+        // A name an annotation declares holds an instance of the psycopg class it names,
+        // else what the expression assigned to it is.
         let query_str = r#"
         (assignment
             left: (identifier) @target
-            right: (_) @value)
+            type: (type)? @annotation
+            right: (_)? @value)
+
+        (typed_parameter
+            (identifier) @target
+            type: (type) @annotation)
+
+        (typed_default_parameter
+            name: (identifier) @target
+            type: (type) @annotation)
 
         (with_item) @with_item
         "#;
@@ -1679,42 +1703,58 @@ impl TemplateStringParser {
 
         while let Some(match_) = matches.next() {
             let mut target = None;
+            let mut annotation = None;
             let mut value = None;
             let mut with_item = None;
 
             for capture in match_.captures {
                 match query.capture_names()[capture.index as usize] {
                     "target" => target = Some(capture.node),
+                    "annotation" => annotation = Some(capture.node),
                     "value" => value = Some(capture.node),
                     "with_item" => with_item = Some(capture.node),
                     _ => {}
                 }
             }
 
-            if let (Some(target), Some(value)) = (target, value) {
-                candidates.push((target.start_byte(), target, value));
+            if let Some(target) = target {
+                candidates.push((target.start_byte(), target, annotation, value));
                 continue;
             }
 
             if let Some(with_item) = with_item
                 && let Some((target, value)) = with_item_binding_nodes(with_item)
             {
-                candidates.push((target.start_byte(), target, value));
+                candidates.push((target.start_byte(), target, None, Some(value)));
             }
         }
 
-        candidates.sort_by_key(|(binding_start, _, _)| *binding_start);
+        candidates.sort_by_key(|(binding_start, ..)| *binding_start);
         let mut bindings = Vec::new();
-        for (_, target, value) in candidates {
-            let Some(kind) = self.psycopg_receiver_kind_for_expression(
-                value,
-                source,
-                context,
-                &bindings,
-                scope_directives,
-                name_bindings,
-            )?
-            else {
+        for (_, target, annotation, value) in candidates {
+            let annotated = match annotation {
+                Some(annotation) => self.psycopg_receiver_kind_for_annotation(
+                    annotation,
+                    source,
+                    context,
+                    scope_directives,
+                    name_bindings,
+                )?,
+                None => None,
+            };
+            let kind = match (annotated, value) {
+                (Some(kind), _) => Some(kind),
+                (None, Some(value)) => self.psycopg_receiver_kind_for_expression(
+                    value,
+                    source,
+                    context,
+                    &bindings,
+                    scope_directives,
+                    name_bindings,
+                )?,
+                (None, None) => None,
+            };
+            let Some(kind) = kind else {
                 continue;
             };
             bindings.push(PsycopgBinding {
@@ -2489,11 +2529,18 @@ impl TemplateStringParser {
             return Ok(None);
         };
 
-        match receiver_kind {
-            PsycopgReceiverKind::Connection | PsycopgReceiverKind::Cursor => {
-                Ok(Some(PSYCOPG_SQL.template_hint()))
-            }
-        }
+        Ok(match receiver_kind {
+            PsycopgReceiverKind::Connection { server_params }
+            | PsycopgReceiverKind::Cursor { server_params } => Some(
+                if server_params {
+                    PSYCOPG_SQL
+                } else {
+                    PSYCOPG_CLIENT_CURSOR
+                }
+                .template_hint(),
+            ),
+            PsycopgReceiverKind::Pool { .. } => None,
+        })
     }
 
     fn psycopg_execute_receiver_kind(
@@ -2534,7 +2581,14 @@ impl TemplateStringParser {
         scope_directives: &[ScopeDirective],
         name_bindings: &[NameBinding],
     ) -> Result<Option<PsycopgReceiverKind>> {
-        let expression = unwrap_parenthesized_expression(expression);
+        let mut expression = unwrap_parenthesized_expression(expression);
+        // `await AsyncConnection.connect()` is the connection the coroutine makes.
+        while expression.kind() == "await" {
+            let Some(awaited) = expression.named_child(0) else {
+                return Ok(None);
+            };
+            expression = unwrap_parenthesized_expression(awaited);
+        }
         match expression.kind() {
             "identifier" => resolve_prior_psycopg_receiver_kind(
                 expression,
@@ -2567,39 +2621,128 @@ impl TemplateStringParser {
         let Some(function_node) = call_node.child_by_field_name("function") else {
             return Ok(None);
         };
-        let function_text = function_node.utf8_text(source.as_bytes())?;
+        let target_of = |node: Node| {
+            self.resolve_callee_import_target(
+                node.utf8_text(source.as_bytes())?,
+                Some(node),
+                source,
+                context,
+                &[],
+                scope_directives,
+                name_bindings,
+            )
+        };
 
-        if let Some(target) = self.resolve_callee_import_target(
-            function_text,
-            Some(function_node),
-            source,
-            context,
-            &[],
-            scope_directives,
-            name_bindings,
-        )? && target == "psycopg.connect"
-        {
-            return Ok(Some(PsycopgReceiverKind::Connection));
+        // `connect()` makes a connection, and a class an instance of itself, such as
+        // `ClientCursor(conn)` or `ConnectionPool(conninfo)`.
+        let made = target_of(function_node)?.and_then(|target| match target.as_str() {
+            "psycopg.connect" => Some(PsycopgReceiverKind::Connection {
+                server_params: true,
+            }),
+            target => match target.strip_suffix(".connect").map(psycopg_receiver_class) {
+                Some(connection @ Some(PsycopgReceiverKind::Connection { .. })) => connection,
+                Some(_) => None,
+                None => psycopg_receiver_class(target),
+            },
+        });
+        if let Some(kind) = made {
+            // The cursors of a connection or pool are the `cursor_factory` class it is
+            // given, by default `Cursor`; a pool passes it to `connect()` in `kwargs`.
+            let Some(arguments) = call_node.child_by_field_name("arguments") else {
+                return Ok(None);
+            };
+            let mut factory = None;
+            for argument in call_arguments(arguments, source)? {
+                factory = match (kind, argument.keyword) {
+                    (PsycopgReceiverKind::Connection { .. }, Some("cursor_factory")) => {
+                        Some(argument.value)
+                    }
+                    (PsycopgReceiverKind::Pool { .. }, Some("kwargs")) => {
+                        dictionary_value(argument.value, "cursor_factory", source)?
+                    }
+                    _ => continue,
+                };
+            }
+            let Some(factory) = factory else {
+                return Ok(Some(kind));
+            };
+            return Ok(
+                match target_of(factory)?
+                    .as_deref()
+                    .and_then(psycopg_receiver_class)
+                {
+                    Some(PsycopgReceiverKind::Cursor { server_params }) => {
+                        Some(kind.with_server_params(server_params))
+                    }
+                    _ => None,
+                },
+            );
         }
 
-        if !matches!(attribute_name(function_node, source)?, Some("cursor")) {
-            return Ok(None);
-        }
-        let Some(object) = function_node.child_by_field_name("object") else {
+        let method = attribute_name(function_node, source)?;
+        let Some(object) = function_node
+            .child_by_field_name("object")
+            .filter(|_| matches!(method, Some("cursor" | "connection")))
+        else {
             return Ok(None);
         };
 
-        match self.psycopg_receiver_kind_for_expression(
-            object,
-            source,
-            context,
-            psycopg_bindings,
-            scope_directives,
-            name_bindings,
-        )? {
-            Some(PsycopgReceiverKind::Connection) => Ok(Some(PsycopgReceiverKind::Cursor)),
-            _ => Ok(None),
-        }
+        Ok(
+            match (
+                method,
+                self.psycopg_receiver_kind_for_expression(
+                    object,
+                    source,
+                    context,
+                    psycopg_bindings,
+                    scope_directives,
+                    name_bindings,
+                )?,
+            ) {
+                (Some("cursor"), Some(PsycopgReceiverKind::Connection { server_params })) => {
+                    Some(PsycopgReceiverKind::Cursor { server_params })
+                }
+                (Some("connection"), Some(PsycopgReceiverKind::Pool { server_params })) => {
+                    Some(PsycopgReceiverKind::Connection { server_params })
+                }
+                _ => None,
+            },
+        )
+    }
+
+    /// What a name the annotation declares holds: an instance of the psycopg class it
+    /// names, alone, with type arguments, or with `None`, resolved where the annotation is.
+    fn psycopg_receiver_kind_for_annotation(
+        &self,
+        annotation: Node,
+        source: &str,
+        context: &ModuleContext,
+        scope_directives: &[ScopeDirective],
+        name_bindings: &[NameBinding],
+    ) -> Result<Option<PsycopgReceiverKind>> {
+        let text = annotation.utf8_text(source.as_bytes())?;
+        let Some(class) = annotated_class(parse_type_expr(text)) else {
+            return Ok(None);
+        };
+        let class = class.as_string();
+        // The name as the annotation writes it; one in a string resolves through the
+        // module's imports.
+        let class_node = text.find(&class).and_then(|offset| {
+            let start = annotation.start_byte() + offset;
+            annotation.descendant_for_byte_range(start, start + class.len())
+        });
+        Ok(self
+            .resolve_callee_import_target(
+                &class,
+                class_node,
+                source,
+                context,
+                &[],
+                scope_directives,
+                name_bindings,
+            )?
+            .as_deref()
+            .and_then(psycopg_receiver_class))
     }
 
     fn infer_template_hint_from_explicit_callee_target(
@@ -4549,6 +4692,75 @@ fn template_call_argument_for_node<'a>(
     Ok(None)
 }
 
+/// What an instance of the psycopg or psycopg_pool class `target` is.
+fn psycopg_receiver_class(target: &str) -> Option<PsycopgReceiverKind> {
+    match target {
+        "psycopg_pool.ConnectionPool"
+        | "psycopg_pool.AsyncConnectionPool"
+        | "psycopg_pool.NullConnectionPool"
+        | "psycopg_pool.AsyncNullConnectionPool" => Some(PsycopgReceiverKind::Pool {
+            server_params: true,
+        }),
+        "psycopg.Connection" | "psycopg.AsyncConnection" => Some(PsycopgReceiverKind::Connection {
+            server_params: true,
+        }),
+        "psycopg.Cursor"
+        | "psycopg.AsyncCursor"
+        | "psycopg.ServerCursor"
+        | "psycopg.AsyncServerCursor" => Some(PsycopgReceiverKind::Cursor {
+            server_params: true,
+        }),
+        "psycopg.ClientCursor" | "psycopg.AsyncClientCursor" => Some(PsycopgReceiverKind::Cursor {
+            server_params: false,
+        }),
+        _ => None,
+    }
+}
+
+/// The one class a value of `annotation` is an instance of, when the annotation allows no
+/// other value but `None`: `Connection` in `Connection[Any] | None`, `Optional[Connection]`
+/// or `"Connection"`.
+fn annotated_class(annotation: TypeExpr) -> Option<QualifiedName> {
+    let only = |members: Vec<TypeExpr>| {
+        let mut classes = members
+            .into_iter()
+            .filter(|member| *member != TypeExpr::NoneLiteral);
+        classes.next().filter(|_| classes.next().is_none())
+    };
+    match annotation {
+        TypeExpr::Name(name) => Some(name),
+        TypeExpr::StringLiteral(text) => annotated_class(parse_type_expr(&text)),
+        TypeExpr::Union(members) => annotated_class(only(members)?),
+        TypeExpr::Generic { base, args } => match canonical_special_name(&base.as_string()) {
+            Some("Optional" | "Union") => annotated_class(only(args)?),
+            Some("Annotated") => annotated_class(args.into_iter().next()?),
+            Some(_) => None,
+            None => Some(base),
+        },
+        _ => None,
+    }
+}
+
+/// The value a dictionary display gives the string key `key`, the last one when it gives
+/// it more than one.
+fn dictionary_value<'a>(dictionary: Node<'a>, key: &str, source: &str) -> Result<Option<Node<'a>>> {
+    let mut value = None;
+    if dictionary.kind() == "dictionary" {
+        let mut cursor = dictionary.walk();
+        for pair in dictionary.named_children(&mut cursor) {
+            if let (Some(pair_key), Some(pair_value)) = (
+                pair.child_by_field_name("key"),
+                pair.child_by_field_name("value"),
+            ) && parse_string_literal(pair_key.utf8_text(source.as_bytes())?).as_deref()
+                == Some(key)
+            {
+                value = Some(pair_value);
+            }
+        }
+    }
+    Ok(value)
+}
+
 fn psycopg_callee_name_could_accept_template(func_name: &str) -> bool {
     matches!(
         func_name.rsplit('.').next(),
@@ -6058,6 +6270,12 @@ const PSYCOPG_SQL_STRING: ProcessorHint = ProcessorHint {
     language: "sql",
     profile: None,
     library: Some("psycopg.sql"),
+};
+/// `execute()` of a `ClientCursor`, which writes values into the SQL as literals and runs it.
+const PSYCOPG_CLIENT_CURSOR: ProcessorHint = ProcessorHint {
+    language: "sql",
+    profile: None,
+    library: Some("psycopg.ClientCursor"),
 };
 const SQLALCHEMY_SQL: ProcessorHint = ProcessorHint {
     language: "sql",

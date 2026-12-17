@@ -791,6 +791,153 @@ def sibling(user_id):
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Connections and cursors are psycopg's by their annotation, by the call that makes
+/// them, also awaited, and as a pool's connections, under `with` and `async with`.
+#[test]
+fn check_psycopg_receivers_by_annotation_await_and_pool() {
+    let dir = test_dir("psycopg-receivers");
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Any, Optional
+
+import psycopg
+from psycopg import AsyncConnection, AsyncCursor, Connection, Cursor, ServerCursor
+from psycopg_pool import AsyncConnectionPool, ConnectionPool
+
+pool = ConnectionPool("dbname=app")
+apool: AsyncConnectionPool | None = None
+
+
+def annotated(conn: Connection[Any], cur: Cursor, named: ServerCursor, x):
+    conn.execute(t"SELECT {x!r}")
+    cur.execute(t"SELECT {x!r}")
+    named.execute(t"SELECT {x!r}")
+
+
+def optional(conn: Optional[psycopg.Connection] = None, x=None):
+    conn.cursor().execute(t"SELECT {x!r}")
+
+
+async def awaited(conn: "AsyncConnection", cur: AsyncCursor, x):
+    await conn.execute(t"SELECT {x!r}")
+    await cur.execute(t"SELECT {x!r}")
+    made = await psycopg.AsyncConnection.connect("dbname=app")
+    await made.execute(t"SELECT {x!r}")
+    async with await AsyncConnection.connect("dbname=app") as aconn:
+        async with aconn.cursor() as acur:
+            await acur.execute(t"SELECT {x!r}")
+
+
+async def pooled(x):
+    with pool.connection() as conn, conn.cursor() as cur:
+        cur.execute(t"SELECT {x!r}")
+    async with apool.connection() as aconn:
+        await aconn.execute(t"SELECT {x!r}")
+
+
+def unknown(conn: "sqlite3.Connection", other, x):
+    conn.execute(t"SELECT {x!r}")
+    other.execute(t"SELECT {x!r}")
+    with psycopg.connect(cursor_factory=make_factory()) as made:
+        made.execute(t"SELECT {x!r}")
+    annotated: Connection = psycopg.connect()
+    annotated = other
+    annotated.execute(t"SELECT {x!r}")
+
+
+def loosely_annotated(x):
+    conn: Any = psycopg.connect()
+    conn.execute(t"SELECT {x!r}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "sql-conversion-unsupported");
+            diagnostic["start_line"].as_u64().unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        lines,
+        [12, 13, 14, 18, 22, 23, 25, 28, 33, 35, 50],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A `ClientCursor` writes values into the SQL as literals and runs it, as a connection
+/// or pool whose `cursor_factory` is one does, so values may stand where PostgreSQL takes
+/// a constant and the query may hold more than one statement, while a placeholder its
+/// text writes still reaches PostgreSQL.
+#[test]
+fn check_psycopg_client_cursor_writes_values_as_literals() {
+    let dir = test_dir("psycopg-client-cursor");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import ClientCursor, Cursor
+from psycopg_pool import ConnectionPool
+
+pool = ConnectionPool("", kwargs={"autocommit": True, "cursor_factory": ClientCursor})
+
+
+def client(cur: ClientCursor, ms: int):
+    cur.execute(t"SET statement_timeout = {ms}")
+    cur.execute(t"SELECT 1; SELECT {ms}")
+    cur.execute(t"SELECT * FROM users WHERE id = $1")
+    ClientCursor(psycopg.connect()).execute(t"SET statement_timeout = {ms}")
+    with psycopg.connect(cursor_factory=psycopg.ClientCursor) as conn:
+        conn.execute(t"SET statement_timeout = {ms}")
+    with pool.connection() as conn:
+        conn.cursor().execute(t"SELECT 1; SELECT {ms}")
+
+
+def server(cur: Cursor, ms: int):
+    cur.execute(t"SET statement_timeout = {ms}")
+    cur.execute(t"SELECT 1; SELECT {ms}")
+    with psycopg.connect(cursor_factory=Cursor) as conn:
+        conn.execute(t"SET statement_timeout = {ms}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        diagnostics,
+        [
+            (11, "sql-static-placeholder"),
+            (20, "sql-parameter-not-allowed"),
+            (21, "sql-multi-statement"),
+            (23, "sql-parameter-not-allowed"),
+        ],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn check_fix_applies_suggested_edits_and_reports_remaining_diagnostics() {
     let dir = test_dir("check-fix");

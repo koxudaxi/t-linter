@@ -144,13 +144,36 @@ An interpolation inside a string literal, a quoted identifier or a comment, such
 as `LIKE '%{name}%'`, is not reported without a library either: whether that
 works depends on what the template's processor writes there.
 
+psycopg templates are the templates passed to `sql.as_string()` or
+`sql.as_bytes()` from `psycopg`, and the query passed to `execute()` or
+`executemany()` of a psycopg connection or cursor:
+
+- a name annotated with `Connection`, `AsyncConnection`, `Cursor`,
+  `AsyncCursor`, `ServerCursor`, `AsyncServerCursor`, `ClientCursor` or
+  `AsyncClientCursor` from `psycopg`, also with type arguments or `| None`, as
+  in `conn: Connection[DictRow]`;
+- `psycopg.connect(...)`, `Connection.connect(...)`,
+  `await AsyncConnection.connect(...)` and a cursor class called with a
+  connection, such as `ClientCursor(conn)`;
+- the `cursor()` of a connection, and the `connection()` of a pool annotated
+  with or made by `ConnectionPool`, `AsyncConnectionPool`,
+  `NullConnectionPool` or `AsyncNullConnectionPool` from `psycopg_pool`;
+- a name bound to one of these by an assignment or by `with` or `async with`,
+  as in `async with pool.connection() as conn`.
+
+A connection's cursors are the class its `cursor_factory` names, also in a
+pool's `kwargs`, as in `ConnectionPool(url, kwargs={"cursor_factory": ClientCursor})`;
+a connection whose `cursor_factory` is another class is not recognised.
+A `ClientCursor` or `AsyncClientCursor` writes values into the SQL as
+literals and runs it with the simple query protocol.
+
 psycopg templates always parse as PostgreSQL, whatever `dialect` says, and each
 interpolation parses as what psycopg makes of it:
 
 | Interpolation | psycopg sends | Parses where SQL takes |
 |---------------|---------------|------------------------|
 | `{value}`, `{value:s}`, `{value:b}`, `{value:t}` | a bound parameter | a value |
-| `{value:l}`, or any of the above in a template passed to `sql.as_string()` or `sql.as_bytes()` | a literal written into the SQL | a number or a string, such as `varchar({length:l})` |
+| `{value:l}`, or any of the above in a template passed to `sql.as_string()` or `sql.as_bytes()` or executed by a `ClientCursor` | a literal written into the SQL | a number or a string, such as `varchar({length:l})` |
 | `{name:i}` | a quoted identifier | a name |
 | `{fragment:q}` | SQL text | anything: a template with a `:q` interpolation reports no parse error |
 
@@ -186,11 +209,11 @@ When enabled, psycopg templates report:
 | `sql-dict-needs-json-wrapper` | error | a dict literal, which psycopg does not adapt. The fix wraps it in `Json(...)` with the name the module imports from `psycopg.types.json`, or through a module it imports on that path, such as `psycopg.types.json.Json(...)` after `import psycopg`; it is not offered when the module imports neither. |
 | `sql-tuple-parameter` | warning | a tuple literal, which psycopg sends as a composite value: a list is an array. No fix: a composite, point or range target takes the tuple. |
 | `sql-in-clause` | warning | `IN ({ids})`, which runs when `ids` is a scalar and fails when it is a list; for a list use `= ANY({ids})`. Reported where the SQL parses with `{ids}` as the only item of an `IN` or `NOT IN` list, so not for `position('a' IN ({s}))`. No fix: the right one depends on the value. `IN {ids}` is an `embedded-parse-error`, because PostgreSQL rejects a parameter there. |
-| `sql-multi-statement` | error | more than one statement in a query with bound parameters, which PostgreSQL rejects. A query without them runs every statement, because psycopg sends it with the simple query protocol; `sql.as_string()` and `sql.as_bytes()` run nothing. |
-| `sql-parameter-not-allowed` | error | a parameter (`{value}`, `:s`, `:b`, `:t`) where PostgreSQL takes only a constant: in a statement other than `SELECT`, `VALUES`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` and the statements that run one or take expressions (`EXPLAIN`, `DECLARE`, `CREATE TABLE AS`, `EXECUTE`, `CALL`), such as `SET statement_timeout = {ms}` or `CREATE ROLE app PASSWORD {pw}`, or as the value of a typed literal, such as `INTERVAL {days} DAY` or `DATE {d}`, which is a quoted string. psycopg2 wrote the value into the SQL there. Not reported for `:l`, `sql.as_string()` and `sql.as_bytes()`, which write it into the SQL. No fix: write the value with `:l` in a statement, and cast or multiply a parameter in a typed literal, as in `{days} * INTERVAL '1 day'`. |
+| `sql-multi-statement` | error | more than one statement in a query with bound parameters, which PostgreSQL rejects. A query without them, such as every query a `ClientCursor` runs, runs every statement, because psycopg sends it with the simple query protocol; `sql.as_string()` and `sql.as_bytes()` run nothing. |
+| `sql-parameter-not-allowed` | error | a parameter (`{value}`, `:s`, `:b`, `:t`) where PostgreSQL takes only a constant: in a statement other than `SELECT`, `VALUES`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` and the statements that run one or take expressions (`EXPLAIN`, `DECLARE`, `CREATE TABLE AS`, `EXECUTE`, `CALL`), such as `SET statement_timeout = {ms}` or `CREATE ROLE app PASSWORD {pw}`, or as the value of a typed literal, such as `INTERVAL {days} DAY` or `DATE {d}`, which is a quoted string. psycopg2 wrote the value into the SQL there. Not reported for `:l`, `sql.as_string()`, `sql.as_bytes()` and a `ClientCursor`, which write it into the SQL. No fix: write the value with `:l` in a statement, and cast or multiply a parameter in a typed literal, as in `{days} * INTERVAL '1 day'`. |
 | `sql-static-placeholder` | error | a bound parameter that the template's text writes, such as `WHERE id = :id` or `WHERE id = $1`: psycopg sends the text as written and makes parameters only from interpolations, so PostgreSQL rejects it, or reads the value of an interpolation that psycopg numbers `$1` too. Casts (`::jsonb`), the `?` operators, strings, comments, `PREPARE` and function bodies are not parameters. Not reported for `sql.as_string()` and `sql.as_bytes()`, whose SQL another call may bind. No fix: interpolate the value. |
-| `sql-interpolation-in-quotes` | error or warning | an interpolation inside a string literal, a quoted identifier or a comment, where PostgreSQL reads what psycopg writes as part of that token. A parameter (`{value}`, `:s`, `:b`, `:t`) is not substituted there, so `LIKE '%{name}%'` never uses the value and PostgreSQL rejects a parameter whose type it cannot tell, such as a str: an error, and a warning in a comment, where the value is meant to be unused. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()`, in a string literal is a warning: the quotes of a str end the literal, a number runs. `:i` in a quoted identifier is an error: its double quotes end the identifier. Not reported: `'{name:i}'::regclass`, `:l` and `:q` in a dollar-quoted function body, and `:l`, `:i` and `:q` in comments. No fix: joining the parts with `\|\|` breaks typed literals such as `INTERVAL '{n} days'`. |
-| `sql-interpolation-in-name` | error or warning | an interpolation glued to the letters of a name, such as `FROM logs_{day}` or `FROM {table:i}_archive`, where PostgreSQL reads what psycopg writes as part of that name. A parameter is never used there: an error. `:i` writes double quotes, which end the name, so the rest is another name, such as an alias: a warning. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()`, is a warning: the quotes of a str end the name, a number joins it. Not reported: `:q`, names joined with a dot, such as `app.{table:i}`, and an interpolation next to another one, such as `{table:i}{suffix:q}`. No fix: interpolate the whole name with `:i`. |
+| `sql-interpolation-in-quotes` | error or warning | an interpolation inside a string literal, a quoted identifier or a comment, where PostgreSQL reads what psycopg writes as part of that token. A parameter (`{value}`, `:s`, `:b`, `:t`) is not substituted there, so `LIKE '%{name}%'` never uses the value and PostgreSQL rejects a parameter whose type it cannot tell, such as a str: an error, and a warning in a comment, where the value is meant to be unused. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()` or executed by a `ClientCursor`, in a string literal is a warning: the quotes of a str end the literal, a number runs. `:i` in a quoted identifier is an error: its double quotes end the identifier. Not reported: `'{name:i}'::regclass`, `:l` and `:q` in a dollar-quoted function body, and `:l`, `:i` and `:q` in comments. No fix: joining the parts with `\|\|` breaks typed literals such as `INTERVAL '{n} days'`. |
+| `sql-interpolation-in-name` | error or warning | an interpolation glued to the letters of a name, such as `FROM logs_{day}` or `FROM {table:i}_archive`, where PostgreSQL reads what psycopg writes as part of that name. A parameter is never used there: an error. `:i` writes double quotes, which end the name, so the rest is another name, such as an alias: a warning. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()` or executed by a `ClientCursor`, is a warning: the quotes of a str end the name, a number joins it. Not reported: `:q`, names joined with a dot, such as `app.{table:i}`, and an interpolation next to another one, such as `{table:i}{suffix:q}`. No fix: interpolate the whole name with `:i`. |
 
 For catalog-backed parameter narrowing, configure a PostgreSQL connection and
 prepare the offline cache:
