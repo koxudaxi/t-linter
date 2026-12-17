@@ -8,10 +8,10 @@ use tstring_syntax::InterpolationTypeRequirement;
 use super::catalog::{CachedSqlCatalog, SqlCatalogQuery};
 use super::rules::{
     self, Finding, RULE_COMPOSABLE_SPEC_MISMATCH, RULE_CONVERSION_UNSUPPORTED,
-    RULE_DICT_NEEDS_JSON_WRAPPER, RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE,
-    RULE_INTERPOLATION_IN_QUOTES, RULE_MULTI_STATEMENT, RULE_STATIC_PLACEHOLDER,
-    RULE_TUPLE_PARAMETER, interpolation_diagnostic, interpolation_raw_subrange, location_range,
-    remove_conversion_edit, span_diagnostic, template_diagnostic,
+    RULE_DICT_NEEDS_JSON_WRAPPER, RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_MULTI_STATEMENT,
+    RULE_STATIC_PLACEHOLDER, RULE_TUPLE_PARAMETER, interpolation_diagnostic,
+    interpolation_raw_subrange, location_range, remove_conversion_edit, span_diagnostic,
+    template_diagnostic,
 };
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
 use crate::parser::ModuleContext;
@@ -68,8 +68,8 @@ pub(super) fn lint_rules(
             Finding::InClause(interpolation, operand) => (operand == InOperand::ListItem
                 && is_plain_parameter(interpolation))
             .then(|| in_clause(path, interpolation)),
-            Finding::InQuotes(interpolation, token) => {
-                interpolation_in_quotes(path, interpolation, token, server_params)
+            Finding::InToken(interpolation, token) => {
+                interpolation_in_token(path, interpolation, token, server_params)
             }
             // psycopg sends SQL without bound parameters, such as `sql.as_string()` makes, with
             // the simple query protocol, which runs every statement in it.
@@ -397,11 +397,12 @@ fn in_clause(path: &Path, interpolation: &crate::parser::InterpolationInfo) -> L
 }
 
 /// PostgreSQL reads what psycopg writes for the interpolation as part of the token around
-/// it. A parameter there is text, so the value is never used, and PostgreSQL rejects a
-/// parameter whose type it cannot tell, such as a str: in a comment, where the value is
-/// meant to be unused, only that fails. A literal or a name that psycopg quotes ends a token
-/// that the same quote closes: `:l` quotes a str but not a number, `:i` every name.
-fn interpolation_in_quotes(
+/// it. A parameter there is text, or part of a name, so the value is never used, and
+/// PostgreSQL rejects a parameter whose type it cannot tell, such as a str: in a comment,
+/// where the value is meant to be unused, only that fails. A literal or a name that psycopg
+/// quotes ends a token that the same quote closes, or a name it is glued to: `:l` quotes a
+/// str but not a number, `:i` every name.
+fn interpolation_in_token(
     path: &Path,
     interpolation: &crate::parser::InterpolationInfo,
     token: EnclosingToken,
@@ -409,6 +410,18 @@ fn interpolation_in_quotes(
 ) -> Option<LintDiagnostic> {
     let inside = rules::token_name(token);
     let (severity, message) = match (slot_kind(interpolation, server_params), token) {
+        (SlotKind::Value, EnclosingToken::Name) => (
+            LintSeverity::Error,
+            "psycopg sends the value as a parameter, which PostgreSQL reads as part of the name it is glued to, so the value is never used; interpolate the whole name with ':i'".to_string(),
+        ),
+        (SlotKind::Literal, EnclosingToken::Name) => (
+            LintSeverity::Warning,
+            "psycopg writes a str as a literal in single quotes, which end the name it is glued to; interpolate the whole name with ':i'".to_string(),
+        ),
+        (SlotKind::Identifier, EnclosingToken::Name) => (
+            LintSeverity::Error,
+            "':i' writes the name in double quotes, which end the name it is glued to; interpolate the whole name with ':i'".to_string(),
+        ),
         (SlotKind::Value, EnclosingToken::Comment) => (
             LintSeverity::Warning,
             "psycopg still sends the value as a parameter, which PostgreSQL rejects when it cannot tell its type, such as for a str; remove it from the comment".to_string(),
@@ -438,7 +451,7 @@ fn interpolation_in_quotes(
     };
     Some(interpolation_diagnostic(
         path,
-        RULE_INTERPOLATION_IN_QUOTES,
+        rules::in_token_rule(token),
         severity,
         message,
         interpolation,

@@ -8,9 +8,9 @@ use tstring_sql::{EnclosingToken, InOperand, ParsedSql, SlotKind, SqlDialect};
 
 use super::rules::{
     self, Finding, RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER,
-    RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_INTERPOLATION_IN_QUOTES, RULE_MULTI_STATEMENT,
-    RULE_NESTED_TEMPLATE, RULE_STATIC_PLACEHOLDER, interpolation_diagnostic, location_range,
-    remove_conversion_edit, span_diagnostic, template_diagnostic,
+    RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_MULTI_STATEMENT, RULE_NESTED_TEMPLATE,
+    RULE_STATIC_PLACEHOLDER, interpolation_diagnostic, location_range, remove_conversion_edit,
+    span_diagnostic, template_diagnostic,
 };
 use crate::TemplateStringInfo;
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
@@ -48,9 +48,9 @@ pub(super) fn lint_rules(
                     .then(|| in_clause(path, interpolation, operand))
             }
             // A SQL element renders its SQL there as written.
-            Finding::InQuotes(interpolation, token) => {
+            Finding::InToken(interpolation, token) => {
                 (!is_sql_element(interpolation, module_context))
-                    .then(|| interpolation_in_quotes(path, interpolation, token))
+                    .then(|| interpolation_in_token(path, interpolation, token))
             }
             Finding::MultiStatement => Some(multi_statement(path, dialect, template)),
             Finding::StaticPlaceholder(placeholder) => Some(span_diagnostic(
@@ -279,12 +279,16 @@ fn in_clause(path: &Path, interpolation: &InterpolationInfo, operand: InOperand)
 /// the value is never used. In a comment, where it is meant to be unused, the parameter the
 /// SQL does not take fails on drivers such as sqlite3 and runs on drivers that write values
 /// into the SQL.
-fn interpolation_in_quotes(
+fn interpolation_in_token(
     path: &Path,
     interpolation: &InterpolationInfo,
     token: EnclosingToken,
 ) -> LintDiagnostic {
     let (severity, message) = match token {
+        EnclosingToken::Name => (
+            LintSeverity::Error,
+            "SQLAlchemy binds the value as a parameter, which the database reads as part of the name it is glued to; interpolate a SQL element such as table() or literal_column() for the whole name".to_string(),
+        ),
         EnclosingToken::Comment => (
             LintSeverity::Warning,
             "SQLAlchemy still binds the value as a parameter, which drivers such as sqlite3 reject when the SQL does not use it; remove it from the comment".to_string(),
@@ -307,7 +311,7 @@ fn interpolation_in_quotes(
     };
     interpolation_diagnostic(
         path,
-        RULE_INTERPOLATION_IN_QUOTES,
+        rules::in_token_rule(token),
         severity,
         message,
         interpolation,

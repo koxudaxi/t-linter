@@ -299,7 +299,7 @@ pub struct ParsedSql {
     /// The interpolations that are on their own the right side of an `IN` or `NOT IN`
     /// predicate, by `interpolation_index`.
     pub in_operands: BTreeMap<usize, InOperand>,
-    /// The interpolations inside a token that starts before them, by
+    /// The interpolations inside a token that starts before them, or glued to a name, by
     /// `interpolation_index`: the SQL reads what they become as part of that token.
     pub enclosing_tokens: BTreeMap<usize, EnclosingToken>,
     /// The bound parameters that the template's static text writes, such as `:id`, `$1`
@@ -337,12 +337,18 @@ pub enum EnclosingToken {
     QuotedIdentifier,
     /// A comment, such as `-- {x}`.
     Comment,
+    /// A name or keyword without quotes that the interpolation is glued to, such as
+    /// `logs_{day}`.
+    Name,
 }
 
 impl EnclosingToken {
     fn of(token: &Token) -> Option<Self> {
         match token {
-            Token::Word(word) => word.quote_style.map(|_| Self::QuotedIdentifier),
+            Token::Word(word) => Some(match word.quote_style {
+                Some(_) => Self::QuotedIdentifier,
+                None => Self::Name,
+            }),
             Token::DollarQuotedString(_) => Some(Self::DollarQuotedString),
             Token::Whitespace(
                 Whitespace::SingleLineComment { .. } | Whitespace::MultiLineComment(_),
@@ -1095,7 +1101,8 @@ impl<'a> RenderedSql<'a> {
         Some((position.token_index, position.offset))
     }
 
-    /// The interpolations inside a token of `tokens` that starts before them.
+    /// The interpolations inside a token of `tokens` that starts before them, or, for a
+    /// name, that takes in static text next to them.
     fn enclosing_tokens(&self, tokens: &[TokenWithSpan]) -> BTreeMap<usize, EnclosingToken> {
         tokens
             .iter()
@@ -1103,10 +1110,28 @@ impl<'a> RenderedSql<'a> {
             .flat_map(|(enclosing, span)| {
                 let (start, end) = self.span_range(span);
                 self.slots()
-                    .filter(move |(piece, _)| start < piece.start && piece.start < end)
+                    .filter(move |(piece, _)| match enclosing {
+                        EnclosingToken::Name => {
+                            (start < piece.start
+                                && piece.start < end
+                                && self.is_static_at(piece.start - 1))
+                                || (start < piece.end
+                                    && piece.end < end
+                                    && self.is_static_at(piece.end))
+                        }
+                        _ => start < piece.start && piece.start < end,
+                    })
                     .map(move |(_, slot)| (slot.interpolation.interpolation_index, enclosing))
             })
             .collect()
+    }
+
+    /// Whether the character at `offset` is the template's static text.
+    fn is_static_at(&self, offset: usize) -> bool {
+        self.pieces
+            .iter()
+            .find(|piece| piece.start <= offset && offset < piece.end)
+            .is_some_and(|piece| piece.slot.is_none())
     }
 
     fn error(&self, failure: ParseFailure) -> BackendError {
@@ -2527,15 +2552,20 @@ mod tests {
                 SqlDialect::MySql,
                 token(EnclosingToken::Comment),
             ),
-            // On their own, or glued to a name, interpolations are tokens of their own or
-            // part of a name.
-            (
-                &[T("SELECT '%' || "), S("{x}"), T(" || '%'")],
-                SqlDialect::PostgreSql,
-                none.clone(),
-            ),
+            // Glued to letters, an interpolation is part of a name.
             (
                 &[T("SELECT a_"), S("{x}"), T(" FROM t")],
+                SqlDialect::PostgreSql,
+                token(EnclosingToken::Name),
+            ),
+            (
+                &[T("SELECT * FROM "), S("{x}"), T("_archive")],
+                SqlDialect::Sqlite,
+                token(EnclosingToken::Name),
+            ),
+            // On their own, interpolations are tokens of their own.
+            (
+                &[T("SELECT '%' || "), S("{x}"), T(" || '%'")],
                 SqlDialect::PostgreSql,
                 none.clone(),
             ),
@@ -2544,9 +2574,34 @@ mod tests {
                 SqlDialect::PostgreSql,
                 none.clone(),
             ),
+            (
+                &[T("SELECT * FROM "), S("{schema}"), T("."), S("{table}")],
+                SqlDialect::PostgreSql,
+                none.clone(),
+            ),
+            (
+                &[T("SELECT "), S("{f}"), T("(1)")],
+                SqlDialect::PostgreSql,
+                none.clone(),
+            ),
+            // Next to another interpolation, which may hold its own spacing.
+            (
+                &[T("TRUNCATE TABLE "), S("{table}"), S("{cascade}")],
+                SqlDialect::PostgreSql,
+                none.clone(),
+            ),
         ] {
             assert_eq!(enclosing(parts, dialect, &[]), expected, "{dialect}");
         }
+        // PostgreSQL reads `logs_$1` as one name.
+        assert_eq!(
+            enclosing(
+                &[T("SELECT * FROM logs_"), S("{day}")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Value]
+            ),
+            token(EnclosingToken::Name)
+        );
         // A literal stand-in that is a string is a token of its own.
         assert_eq!(
             enclosing(

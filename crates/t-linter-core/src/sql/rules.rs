@@ -16,6 +16,7 @@ pub(super) const RULE_FORMAT_SPEC_UNKNOWN: &str = "sql-format-spec-unknown";
 pub(super) const RULE_COMPOSABLE_SPEC_MISMATCH: &str = "sql-composable-spec-mismatch";
 pub(super) const RULE_DICT_NEEDS_JSON_WRAPPER: &str = "sql-dict-needs-json-wrapper";
 pub(super) const RULE_IN_CLAUSE: &str = "sql-in-clause";
+pub(super) const RULE_INTERPOLATION_IN_NAME: &str = "sql-interpolation-in-name";
 pub(super) const RULE_INTERPOLATION_IN_QUOTES: &str = "sql-interpolation-in-quotes";
 pub(super) const RULE_MULTI_STATEMENT: &str = "sql-multi-statement";
 pub(super) const RULE_NESTED_TEMPLATE: &str = "sql-nested-template";
@@ -34,8 +35,9 @@ pub(super) enum Finding<'a> {
     TupleLiteral(&'a InterpolationInfo),
     /// `IN ({x})` or `IN {x}`, where the parse shows an `IN` predicate.
     InClause(&'a InterpolationInfo, InOperand),
-    /// `'%{x}%'`: inside a string literal, a quoted identifier or a comment.
-    InQuotes(&'a InterpolationInfo, EnclosingToken),
+    /// `'%{x}%'` or `logs_{x}`: inside a string literal, a quoted identifier or a comment,
+    /// or glued to a name.
+    InToken(&'a InterpolationInfo, EnclosingToken),
     /// More than one statement in a template that parses.
     MultiStatement,
     /// `:id` in the template's static text, which no interpolation binds.
@@ -88,7 +90,7 @@ pub(super) fn findings<'a>(
                 .enclosing_tokens
                 .get(&interpolation.interpolation_index)
         }) {
-            findings.push(Finding::InQuotes(interpolation, *token));
+            findings.push(Finding::InToken(interpolation, *token));
         }
     }
 
@@ -113,6 +115,15 @@ pub(super) fn token_name(token: EnclosingToken) -> &'static str {
         EnclosingToken::DollarQuotedString => "a dollar-quoted string",
         EnclosingToken::QuotedIdentifier => "a quoted identifier",
         EnclosingToken::Comment => "a comment",
+        EnclosingToken::Name => "a name",
+    }
+}
+
+/// The rule for an interpolation inside the token: a name has no quotes.
+pub(super) fn in_token_rule(token: EnclosingToken) -> &'static str {
+    match token {
+        EnclosingToken::Name => RULE_INTERPOLATION_IN_NAME,
+        _ => RULE_INTERPOLATION_IN_QUOTES,
     }
 }
 
