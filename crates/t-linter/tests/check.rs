@@ -1978,6 +1978,9 @@ tstring(t"INSERT INTO users (id, name) VALUES ({uid}, {n}) {upsert}")
 on_duplicate = tstring(t"ON DUPLICATE KEY UPDATE name = VALUES(name)")
 returning = tstring(t"RETURNING id")
 window = tstring(t"OVER (PARTITION BY u.active ORDER BY u.id)")
+nothing = tstring(t"")
+tstring(t"{nothing} SELECT * FROM users")
+tstring(t"{recent} SELECT * FROM recent")
 
 
 def build(where, limit):
@@ -1990,7 +1993,7 @@ def build(where, limit):
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(json["summary"]["templates_scanned"], 32);
+    assert_eq!(json["summary"]["templates_scanned"], 35);
     assert_eq!(json["summary"]["diagnostics"], 0, "{dialect}: {stdout}");
 
     let _ = fs::remove_dir_all(dir);

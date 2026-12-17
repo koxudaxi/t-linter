@@ -5,7 +5,7 @@
 //! parses it with `sqlparser` in a [`SqlDialect`], and reports errors with [`SourceSpan`]s
 //! in [`TemplateInput`] terms, or what the parse shows ([`ParsedSql`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::ops::ControlFlow;
 use std::str::FromStr;
@@ -616,7 +616,9 @@ pub fn check_template_with_slots(
             (_, Ok(parsed)) => return Ok(parsed),
             (sql, Err(failure)) => (sql, failure),
         };
-        while let Some(index) = best.0.slot_to_try(&best.1, &tried) {
+        // The interpolations the rendering that got farthest has failed at.
+        let mut rejected = best.0.slots_at(&best.1).collect::<HashSet<_>>();
+        while let Some(index) = best.0.slot_to_try(&best.1, &tried, &rejected) {
             let choice = tried.entry(index).or_insert(0);
             *choice += 1;
             let mut next_choices = choices.clone();
@@ -624,6 +626,7 @@ pub fn check_template_with_slots(
             match parse(&next_choices, *grammar) {
                 (_, Ok(parsed)) => return Ok(parsed),
                 (sql, Err(failure)) if sql.progress(&failure) > best.0.progress(&best.1) => {
+                    rejected.extend(sql.slots_at(&failure));
                     best = (sql, failure);
                     choices = next_choices;
                 }
@@ -1024,10 +1027,17 @@ impl<'a> RenderedSql<'a> {
 
     /// The `interpolation_index` of the slot to try next, whose kind has a stand-in after
     /// the last one `tried`: one the failure points at, or the first when it points at
-    /// none, as when the parser gave up on an earlier reading. There a slot is not tried as
-    /// nothing, which would let a misspelt keyword after it, as in `= {x} ODER BY`, parse
-    /// in its place and move the error past the keyword.
-    fn slot_to_try(&self, failure: &ParseFailure, tried: &HashMap<usize, usize>) -> Option<usize> {
+    /// none, as when the parser gave up on an earlier reading or an earlier try moved the
+    /// error past the slot. There a slot is tried as nothing only when it is one of the
+    /// `rejected` slots, which a failure has pointed at: nothing in place of another slot
+    /// would let a misspelt keyword after it, as in `= {x} ODER BY`, parse in its place and
+    /// move the error past the keyword.
+    fn slot_to_try(
+        &self,
+        failure: &ParseFailure,
+        tried: &HashMap<usize, usize>,
+        rejected: &HashSet<usize>,
+    ) -> Option<usize> {
         let next = |slot: &&Slot<'a>| {
             let index = slot.interpolation.interpolation_index;
             let choice = tried.get(&index).copied().unwrap_or(0) + 1;
@@ -1040,12 +1050,23 @@ impl<'a> RenderedSql<'a> {
             .peekable();
         match at_failure.peek() {
             Some(_) => at_failure.find(|slot| next(slot).is_some()),
-            None => self
-                .slots()
-                .map(|(_, slot)| slot)
-                .find(|slot| next(slot).is_some_and(|stand_in| stand_in != StandIn::Nothing)),
+            None => self.slots().map(|(_, slot)| slot).find(|slot| {
+                next(slot).is_some_and(|stand_in| {
+                    stand_in != StandIn::Nothing
+                        || rejected.contains(&slot.interpolation.interpolation_index)
+                })
+            }),
         }
         .map(|slot| slot.interpolation.interpolation_index)
+    }
+
+    /// The `interpolation_index` of each slot the failure points at.
+    fn slots_at(&self, failure: &ParseFailure) -> impl Iterator<Item = usize> {
+        failure
+            .range
+            .into_iter()
+            .flat_map(|(start, end)| self.slots_in(start, end))
+            .map(|slot| slot.interpolation.interpolation_index)
     }
 
     /// Where in the template the parse failed; anywhere in an interpolation's stand-in is
@@ -1716,6 +1737,9 @@ mod tests {
             &[S("{head}"), T(" FROM t WHERE id = 1")],
             &[S("{base}"), T(" JOIN u ON u.id = t.id WHERE t.id = 1")],
             &[S("{head}"), T(" SET name = 1 WHERE id = 1")],
+            // A head that may be empty or a `WITH` clause.
+            &[S("{prefix}"), T(" SELECT * FROM t")],
+            &[S("{prefix}"), T(" SELECT * FROM t "), S("{where}")],
         ] {
             assert_eq!(
                 clause(parts, SqlDialect::Generic, &slots),
@@ -1745,6 +1769,13 @@ mod tests {
             &slots,
         );
         assert_eq!(message, "Expected: end of statement, found: ODER");
+        // An element read as a query head leaves a misspelt keyword after it.
+        let (message, _) = clause_error(
+            &[S("{prefix}"), T(" SELEC * FROM t")],
+            SqlDialect::Generic,
+            &slots,
+        );
+        assert_eq!(message, "Expected: end of statement, found: *");
     }
 
     #[test]
