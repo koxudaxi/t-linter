@@ -1803,14 +1803,40 @@ tstring(t"a = = {user_id}")
 }
 
 #[test]
-fn check_sqlalchemy_plain_interpolation_cannot_supply_sql() {
-    let dir = test_dir("sqlalchemy-plain-slot");
+fn check_sqlalchemy_clauses_and_statements_composed_from_them_are_not_reported() {
+    let dir = test_dir("sqlalchemy-composition");
     write_file(
         &dir.join("query.py"),
-        r#"from sqlalchemy import tstring
+        r#"from sqlalchemy import column, func, text, tstring
 
-tstring(t"SELECT 1 {union_all} SELECT 2")
-tstring(t"SELECT * FROM users WHERE id = {user_id} {name}")
+uid = 1
+n = 5
+descending = True
+only_active = True
+
+extra = tstring(t"AND active = {1}")
+joins = tstring(t"JOIN users u2 ON u2.id = u.id")
+where = tstring(t"WHERE u.id = {uid}")
+limit = tstring(t"LIMIT {n}")
+order = tstring(t"ORDER BY u.name DESC NULLS LAST, u.id")
+sort_col = column("name")
+direction = text("DESC") if descending else text("ASC")
+base = tstring(t"SELECT id FROM users")
+head = tstring(t"SELECT id, name")
+
+tstring(t"SELECT * FROM users WHERE id = {uid} {extra}")
+tstring(t"SELECT u.id FROM users u {joins} {where} {limit}")
+tstring(t"SELECT u.id FROM users u {where} {order}")
+tstring(t"SELECT id FROM users ORDER BY {sort_col} {direction}")
+tstring(t"SELECT id FROM users WHERE id = {uid} {tstring(t'AND active = 1') if only_active else tstring(t'')}")
+tstring(t"{base} WHERE id = {uid}")
+tstring(t"{head} FROM users WHERE id = {uid}")
+tstring(t"SELECT {func.count()} OVER (ORDER BY id) FROM users")
+tstring(t"SELECT * FROM users WHERE name IS {None}")
+
+
+def build(where, limit):
+    return tstring(t"SELECT id FROM users {where} {limit}")
 "#,
     );
 
@@ -1819,13 +1845,144 @@ tstring(t"SELECT * FROM users WHERE id = {user_id} {name}")
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(json["summary"]["diagnostics"], 2, "{stdout}");
-    assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
-    // Every token `{name}` may be fails there; the error is the one it has as a name.
-    assert_eq!(
-        json["diagnostics"][1]["message"],
-        "Expected: end of statement, found: {name}"
+    assert_eq!(json["summary"]["templates_scanned"], 19);
+    assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_typos_beside_elements_and_in_clauses_are_reported() {
+    let dir = test_dir("sqlalchemy-typos");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import column, func, literal, tstring
+
+uid = 1
+value = 2
+
+
+def query(user_id, where):
+    tstring(t"SELEC * FROM users WHERE id = {user_id}")
+    tstring(t"SELECT * FROM users WHER id = {user_id}")
+    tstring(t"SELECT * FROM users WHERE id = {user_id} ODER BY id")
+    tstring(t"SELECT * FORM users {where}")
+    tstring(t"SELEC * FROM users {where}")
+
+
+tstring(t"WHER u.id = {uid}")
+tstring(t"JION users u2 ON u2.id = u.id")
+tstring(t"WHERE u.id = = {uid}")
+tstring(t"SELEC * FROM {literal(value)}")
+tstring(t"SELECT {column('q')} FORM users")
+tstring(t"SELECT {func.count()} FROM users WHER id = 1")
+"#,
     );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "embedded-parse-error");
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["start_column"].as_u64().unwrap(),
+                diagnostic["message"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (8, 15, "Expected: an SQL statement, found: SELEC"),
+            (9, 40, "Expected: end of statement, found: id"),
+            (10, 56, "Expected: end of statement, found: ODER"),
+            (11, 24, "Expected: end of statement, found: FORM"),
+            (12, 15, "Expected: an SQL statement, found: SELEC"),
+            (15, 11, "Expected: an SQL statement, found: WHER"),
+            (16, 11, "Expected: an SQL statement, found: JION"),
+            (17, 24, "Expected: an expression, found: ="),
+            (18, 11, "Expected: an SQL statement, found: SELEC"),
+            (19, 37, "Expected: end of statement, found: users"),
+            (20, 49, "Expected: end of statement, found: id"),
+        ],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_fix_wraps_a_nested_sqlalchemy_clause_that_then_parses() {
+    let dir = test_dir("sqlalchemy-clause-fix");
+    let path = dir.join("query.py");
+    write_file(
+        &path,
+        r#"from sqlalchemy import tstring
+
+uid = 1
+tstring(t"SELECT id FROM users WHERE id = {uid} {t'AND active = 1'}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(json["summary"]["diagnostics"], 1, "{stdout}");
+    assert_eq!(json["diagnostics"][0]["rule"], "sql-nested-template");
+
+    let output = run_check(&dir, &["check", "query.py", "--fix", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["templates_scanned"], 2);
+    assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("{uid} {tstring(t'AND active = 1')}")
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_plain_interpolation_cannot_supply_sql() {
+    let dir = test_dir("sqlalchemy-plain-slot");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import tstring
+
+tstring(t"SELECT 1 {union_all} SELECT 2")
+tstring(t"SELECT * FROM users WHERE id = {user_id} {'a'}")
+tstring(t"SELECT * FROM users WHERE id = {user_id} {'a(b)'}")
+tstring(t"SELECT * FROM users WHERE id = {user_id} {- -1}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 4, "{stdout}");
+    assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
+    // Every token a Python literal may be fails there; the error is the one it has as a
+    // name.
+    for (diagnostic, literal) in [(1, "{'a'}"), (2, "{'a(b)'}"), (3, "{- -1}")] {
+        assert_eq!(
+            json["diagnostics"][diagnostic]["message"],
+            format!("Expected: end of statement, found: {literal}"),
+            "{stdout}"
+        );
+    }
 
     let _ = fs::remove_dir_all(dir);
 }

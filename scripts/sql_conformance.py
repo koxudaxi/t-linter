@@ -7,7 +7,8 @@ Each case under tests/sql_conformance/<library>/ starts with two lines:
     # runtime: raises | runs
 
 The Rust runner checks that t-linter reports exactly those rules at those severities,
-with the library folder's pyproject.toml. The Python runner runs the case, then hands
+among its SQL rules and SQL parse errors (embedded-parse-error), with the library
+folder's pyproject.toml. The Python runner runs the case, then hands
 what it built to the library, or calls the case's run() when the call that receives the
 template decides what the library makes of it, and checks that the library raises or
 runs as stated; an exception from the case's own code fails the case. An error means
@@ -150,6 +151,7 @@ def run_rust(
                 diagnostic
                 for diagnostic in report.get("diagnostics", [])
                 if diagnostic.get("rule", "").startswith("sql-")
+                or diagnostic.get("rule") == "embedded-parse-error"
             ]
             actual = {
                 (diagnostic["rule"], diagnostic["severity"]) for diagnostic in diagnostics

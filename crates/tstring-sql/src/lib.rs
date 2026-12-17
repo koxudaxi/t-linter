@@ -16,6 +16,7 @@ use sqlparser::dialect::{
     GenericDialect, HiveDialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect,
     RedshiftSqlDialect, SQLiteDialect, SnowflakeDialect, SparkSqlDialect, TeradataDialect,
 };
+use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Location, Span, Token, TokenWithSpan, Tokenizer, Whitespace};
 use tstring_syntax::{
@@ -180,26 +181,47 @@ pub enum SlotKind {
     Identifier,
     /// SQL text of any shape, such as a whole clause.
     Fragment,
-    /// Not known: a parameter, a literal, a name, or a parenthesized subquery or list,
-    /// such as an element a query builder renders.
+    /// A function call, such as `count(*)`, which `OVER`, `FILTER` or `WITHIN GROUP` may
+    /// follow.
+    Call,
+    /// Anything [`SlotKind::Unknown`] may be, or, in statements, SQL text that starts a
+    /// query, continues the statement where it is, or is empty, such as a variable that
+    /// may hold a query builder's raw SQL.
+    Element,
+    /// Not known: a parameter, a literal, a name, `NULL`, or a parenthesized subquery or
+    /// list, such as an element a query builder renders.
     #[default]
     Unknown,
 }
 
 impl SlotKind {
     /// The tokens the interpolation may become, tried in order: a template is reported
-    /// only when the SQL rejects every one of them where the interpolation is.
+    /// only when the SQL rejects every one of them where the interpolation is. Nothing
+    /// comes last: a slot is tried as nothing only where the SQL rejects it.
     fn stand_ins(self) -> &'static [StandIn] {
         match self {
             Self::Value => &[StandIn::Parameter],
             Self::Literal => &[StandIn::Number, StandIn::String],
             Self::Identifier | Self::Fragment => &[StandIn::Name],
+            Self::Call => &[StandIn::Call],
+            Self::Element => &[
+                StandIn::Name,
+                StandIn::Parameter,
+                StandIn::Number,
+                StandIn::String,
+                StandIn::Select,
+                StandIn::Query,
+                StandIn::Subquery,
+                StandIn::Null,
+                StandIn::Nothing,
+            ],
             Self::Unknown => &[
                 StandIn::Name,
                 StandIn::Parameter,
                 StandIn::Number,
                 StandIn::String,
                 StandIn::Subquery,
+                StandIn::Null,
             ],
         }
     }
@@ -212,16 +234,26 @@ pub enum SqlShape {
     #[default]
     Statement,
     /// A statement, or a clause embedded in one: expressions, such as a condition or a
-    /// column list without aliases, `ORDER BY` items, or `FROM` items with their joins.
+    /// column list without aliases, `ORDER BY` items, `FROM` items with their joins, or a
+    /// clause that continues a query, such as `WHERE ...` or `AND ...`, when its first
+    /// token is the keyword that starts it.
     StatementOrClause,
 }
 
 impl SqlShape {
-    /// The grammars the SQL may follow, tried in order.
+    /// The grammars the SQL may follow, tried in order: a clause that its first token
+    /// starts before statements, so its error is the one reported.
     fn grammars(self) -> &'static [Grammar] {
         match self {
             Self::Statement => &[Grammar::Statements],
             Self::StatementOrClause => &[
+                Grammar::After(Host::From),
+                Grammar::After(Host::Where),
+                Grammar::After(Host::OrderBy),
+                Grammar::After(Host::Join),
+                Grammar::After(Host::Update),
+                Grammar::After(Host::Insert),
+                Grammar::After(Host::SelectList),
                 Grammar::Statements,
                 Grammar::Expressions,
                 Grammar::OrderByItems,
@@ -303,6 +335,105 @@ enum Grammar {
     Expressions,
     OrderByItems,
     FromItems,
+    /// Statements after the host query's tokens, such as `WHERE ...` after
+    /// `SELECT 1 FROM t`; only for SQL whose first token continues the host.
+    After(Host),
+}
+
+impl Grammar {
+    fn fits_start(self, first_token: Option<&Token>) -> bool {
+        match self {
+            Self::After(host) => first_token.is_some_and(|token| host.continues_with(token)),
+            _ => true,
+        }
+    }
+
+    /// The kind a slot has in the grammar: an [`SlotKind::Element`] is one operand inside
+    /// an expression, an `ORDER BY` item or a `FROM` item, where nothing in its place would
+    /// let `SELEC * FROM {x}` parse as the expression `SELEC * FROM`.
+    fn slot_kind(self, kind: SlotKind) -> SlotKind {
+        match (self, kind) {
+            (Self::Expressions | Self::OrderByItems | Self::FromItems, SlotKind::Element) => {
+                SlotKind::Unknown
+            }
+            _ => kind,
+        }
+    }
+}
+
+/// A query that a clause continues. A misspelt keyword, such as `WHER`, starts no clause,
+/// so the SQL is reported as a statement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Host {
+    From,
+    Where,
+    OrderBy,
+    Join,
+    Update,
+    Insert,
+    SelectList,
+}
+
+impl Host {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::From => "SELECT 1 FROM t_linter_host",
+            Self::Where => "SELECT 1 FROM t_linter_host WHERE TRUE",
+            Self::OrderBy => "SELECT 1 FROM t_linter_host ORDER BY 1",
+            Self::Join => "SELECT 1 FROM t_linter_host JOIN t_linter_host_2",
+            Self::Update => "UPDATE t_linter_host",
+            Self::Insert => "INSERT INTO t_linter_host",
+            Self::SelectList => "SELECT 1",
+        }
+    }
+
+    /// Whether a clause starting with `token` continues the host.
+    fn continues_with(self, token: &Token) -> bool {
+        let keyword = match token {
+            Token::Comma => return matches!(self, Self::OrderBy | Self::SelectList),
+            Token::Word(word) => word.keyword,
+            _ => return false,
+        };
+        match self {
+            Self::From => matches!(
+                keyword,
+                Keyword::WHERE
+                    | Keyword::JOIN
+                    | Keyword::INNER
+                    | Keyword::LEFT
+                    | Keyword::RIGHT
+                    | Keyword::FULL
+                    | Keyword::CROSS
+                    | Keyword::NATURAL
+                    | Keyword::GROUP
+                    | Keyword::HAVING
+                    | Keyword::ORDER
+                    | Keyword::LIMIT
+                    | Keyword::OFFSET
+                    | Keyword::FETCH
+                    | Keyword::UNION
+                    | Keyword::INTERSECT
+                    | Keyword::EXCEPT
+                    | Keyword::WINDOW
+            ),
+            Self::Where => matches!(keyword, Keyword::AND | Keyword::OR),
+            Self::OrderBy => matches!(keyword, Keyword::ASC | Keyword::DESC | Keyword::NULLS),
+            Self::Join => matches!(keyword, Keyword::ON | Keyword::USING),
+            Self::Update => keyword == Keyword::SET,
+            Self::Insert => matches!(keyword, Keyword::VALUES | Keyword::DEFAULT),
+            Self::SelectList => false,
+        }
+    }
+
+    /// The host's tokens, which have no location, so errors point into the template.
+    fn tokens(self, dialect: &dyn Dialect) -> Vec<TokenWithSpan> {
+        Tokenizer::new(dialect, self.sql())
+            .tokenize()
+            .expect("host queries tokenize")
+            .into_iter()
+            .map(TokenWithSpan::wrap)
+            .collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -313,6 +444,16 @@ enum StandIn {
     String,
     /// Fits where SQL takes a parenthesized subquery or list, such as after `IN`.
     Subquery,
+    /// `NULL`, which also fits after `IS`.
+    Null,
+    /// A call of a stand-in name.
+    Call,
+    /// `SELECT 1`, which `FROM` or a clause may follow.
+    Select,
+    /// `SELECT 1 FROM t`, which a clause may follow.
+    Query,
+    /// Nothing, for SQL text that is empty or that the statement goes on with.
+    Nothing,
 }
 
 /// Checks `template` as generic SQL whose interpolations may be values, names or
@@ -335,16 +476,17 @@ pub fn check_template_with_profile(
 /// [`SlotKind::Unknown`].
 ///
 /// Each slot becomes a token of its kind: a value the dialect's bound parameter, a literal
-/// a number or a string, an identifier or a fragment a name, and an unknown slot any of
-/// these or a parenthesized subquery. Where the SQL is rejected, a slot whose kind allows
-/// several tokens tries its next one, each once: a slot the error points at, or any slot
-/// when it points at none, as when the parser abandons a reading that a slot broke and
-/// reports where another reading fails. A try is kept when the SQL parses farther, so the
-/// template is reported only when the tries find no fitting tokens, with the error of the
-/// first rendering that got farthest.
+/// a number or a string, an identifier or a fragment a name, a call a call of a name, an
+/// unknown slot any of these, a parenthesized subquery or `NULL`, and an element slot
+/// any token an unknown slot may be or, in statements, a query head or nothing. Where the
+/// SQL is rejected, a slot whose kind allows several tokens tries its next one, each once:
+/// a slot the error points at, or any slot when it points at none, as when the parser
+/// abandons a reading that a slot broke and reports where another reading fails. A try is
+/// kept when the SQL parses farther, so the template is reported only when the tries find
+/// no fitting tokens, with the error of the first rendering that got farthest.
 ///
 /// The SQL is valid when it follows one of the `shape`'s grammars; when it follows none,
-/// the error is the one it has as a statement.
+/// the error is the one it has as the clause its first token starts, else as a statement.
 ///
 /// Returns what the parse shows, or `None` when the SQL cannot be checked: it does not
 /// parse but the template has a [`SlotKind::Fragment`] slot, which may supply any SQL, or
@@ -357,13 +499,27 @@ pub fn check_template_with_slots(
 ) -> BackendResult<Option<ParsedSql>> {
     let parser_dialect = dialect.parser_dialect();
     let name_prefix = stand_in_name_prefix(template);
+    // No slot's first stand-in is a keyword, so stand-ins do not start a clause.
+    let first_token = RenderedSql::new(
+        template,
+        dialect,
+        Grammar::Statements,
+        slots,
+        &name_prefix,
+        &HashMap::new(),
+    )
+    .first_token(parser_dialect.as_ref());
     let parse = |choices: &HashMap<usize, usize>, grammar| {
-        let sql = RenderedSql::new(template, dialect, slots, &name_prefix, choices);
+        let sql = RenderedSql::new(template, dialect, grammar, slots, &name_prefix, choices);
         let parsed = sql.parse(parser_dialect.as_ref(), grammar);
         (sql, parsed)
     };
     let mut statement_failure = None;
-    for grammar in shape.grammars() {
+    for grammar in shape
+        .grammars()
+        .iter()
+        .filter(|grammar| grammar.fits_start(first_token.as_ref()))
+    {
         // The stand-in each interpolation holds in the rendering that got farthest, and the
         // last one it has tried, by `interpolation_index`.
         let mut choices = HashMap::new();
@@ -388,7 +544,7 @@ pub fn check_template_with_slots(
         }
         statement_failure.get_or_insert(best);
     }
-    let (sql, failure) = statement_failure.expect("every shape tries statements first");
+    let (sql, failure) = statement_failure.expect("every shape tries statements");
     if sql.has_fragment() {
         return Ok(None);
     }
@@ -466,6 +622,7 @@ impl<'a> RenderedSql<'a> {
     fn new(
         template: &'a TemplateInput,
         dialect: SqlDialect,
+        grammar: Grammar,
         slots: &[SlotKind],
         name_prefix: &str,
         choices: &HashMap<usize, usize>,
@@ -484,7 +641,7 @@ impl<'a> RenderedSql<'a> {
                 }
                 TemplateSegment::Interpolation(interpolation) => {
                     let index = interpolation.interpolation_index;
-                    let kind = slots.get(index).copied().unwrap_or_default();
+                    let kind = grammar.slot_kind(slots.get(index).copied().unwrap_or_default());
                     let choice = choices.get(&index).copied().unwrap_or(0);
                     let (stand_in, name) = match kind.stand_ins()[choice] {
                         StandIn::Name => {
@@ -498,6 +655,16 @@ impl<'a> RenderedSql<'a> {
                         StandIn::Number => ("1".to_string(), None),
                         StandIn::String => ("''".to_string(), None),
                         StandIn::Subquery => ("(SELECT 1)".to_string(), None),
+                        StandIn::Null => ("NULL".to_string(), None),
+                        // The whole call is the name, so a message names the interpolation
+                        // for it, and an IN operand tells it from `{f}()`.
+                        StandIn::Call => {
+                            let call = format!("{name_prefix}_{index}_()");
+                            (call.clone(), Some(call))
+                        }
+                        StandIn::Select => ("SELECT 1".to_string(), None),
+                        StandIn::Query => ("SELECT 1 FROM t_linter_query".to_string(), None),
+                        StandIn::Nothing => (String::new(), None),
                     };
                     text.push_str(&stand_in);
                     char_len += stand_in.chars().count();
@@ -550,10 +717,15 @@ impl<'a> RenderedSql<'a> {
             .map(|token| token.span)
             .collect::<Vec<_>>();
         let enclosing_tokens = self.enclosing_tokens(&tokens);
-        let mut parser = Parser::new(dialect).with_tokens_with_locations(tokens);
+        let host = match grammar {
+            Grammar::After(host) => host.tokens(dialect),
+            _ => Vec::new(),
+        };
+        let mut parser = Parser::new(dialect)
+            .with_tokens_with_locations(host.into_iter().chain(tokens).collect());
         // A clause counts as one statement.
         let parsed = match grammar {
-            Grammar::Statements => parser
+            Grammar::Statements | Grammar::After(_) => parser
                 .parse_statements()
                 .map(|statements| self.parsed(statements.len(), &statements, &significant_spans)),
             Grammar::Expressions => parser
@@ -619,7 +791,9 @@ impl<'a> RenderedSql<'a> {
             return None;
         };
         let span = match target {
-            InTarget::List(items) if items.len() == 1 && is_stand_in(&items[0]) => items[0].span(),
+            InTarget::List(items) if items.len() == 1 && is_stand_in(&items[0], self) => {
+                items[0].span()
+            }
             InTarget::Subquery(query) => query.span(),
             InTarget::Table { name, args: None } => name.span(),
             _ => return None,
@@ -643,6 +817,15 @@ impl<'a> RenderedSql<'a> {
         Some((slot.interpolation.interpolation_index, operand))
     }
 
+    /// The SQL's first token other than whitespace and comments.
+    fn first_token(&self, dialect: &dyn Dialect) -> Option<Token> {
+        Tokenizer::new(dialect, &self.text)
+            .tokenize()
+            .ok()?
+            .into_iter()
+            .find(|token| !matches!(token, Token::Whitespace(_)))
+    }
+
     fn has_fragment(&self) -> bool {
         self.slots()
             .any(|(_, slot)| slot.kind == SlotKind::Fragment)
@@ -650,11 +833,14 @@ impl<'a> RenderedSql<'a> {
 
     /// The `interpolation_index` of the slot to try next, whose kind has a stand-in after
     /// the last one `tried`: one the failure points at, or the first when it points at
-    /// none, as when the parser gave up on an earlier reading.
+    /// none, as when the parser gave up on an earlier reading. There a slot is not tried as
+    /// nothing, which would let a misspelt keyword after it, as in `= {x} ODER BY`, parse
+    /// in its place and move the error past the keyword.
     fn slot_to_try(&self, failure: &ParseFailure, tried: &HashMap<usize, usize>) -> Option<usize> {
-        let untried = |slot: &&Slot<'a>| {
+        let next = |slot: &&Slot<'a>| {
             let index = slot.interpolation.interpolation_index;
-            tried.get(&index).copied().unwrap_or(0) + 1 < slot.kind.stand_ins().len()
+            let choice = tried.get(&index).copied().unwrap_or(0) + 1;
+            slot.kind.stand_ins().get(choice).copied()
         };
         let mut at_failure = failure
             .range
@@ -662,8 +848,11 @@ impl<'a> RenderedSql<'a> {
             .flat_map(|(start, end)| self.slots_in(start, end))
             .peekable();
         match at_failure.peek() {
-            Some(_) => at_failure.find(untried),
-            None => self.slots().map(|(_, slot)| slot).find(untried),
+            Some(_) => at_failure.find(|slot| next(slot).is_some()),
+            None => self
+                .slots()
+                .map(|(_, slot)| slot)
+                .find(|slot| next(slot).is_some_and(|stand_in| stand_in != StandIn::Nothing)),
         }
         .map(|slot| slot.interpolation.interpolation_index)
     }
@@ -723,7 +912,7 @@ impl<'a> RenderedSql<'a> {
                 SlotKind::Value => message.push_str(", which is passed as a value"),
                 SlotKind::Literal => message.push_str(", which is passed as a literal"),
                 SlotKind::Identifier => message.push_str(", which is passed as an identifier"),
-                SlotKind::Fragment | SlotKind::Unknown => {}
+                SlotKind::Fragment | SlotKind::Call | SlotKind::Element | SlotKind::Unknown => {}
             }
         }
     }
@@ -866,12 +1055,16 @@ impl<'a> RenderedSql<'a> {
     }
 }
 
-/// Whether `expr` is one stand-in, in grouping parentheses or not. `sqlparser` gives an
-/// operator or a cast the span of its operand, so the span alone does not show it.
-fn is_stand_in(expr: &Expr) -> bool {
+/// Whether `expr` is one stand-in of `sql`, in grouping parentheses or not. `sqlparser`
+/// gives an operator or a cast the span of its operand, and a call the span of its name, so
+/// the span alone does not show it: a call is one when it is a call stand-in, not `{f}()`.
+fn is_stand_in(expr: &Expr, sql: &RenderedSql<'_>) -> bool {
     match expr {
-        Expr::Nested(inner) => is_stand_in(inner),
+        Expr::Nested(inner) => is_stand_in(inner, sql),
         Expr::Identifier(_) | Expr::Value(_) | Expr::Subquery(_) => true,
+        Expr::Function(call) => sql
+            .slots()
+            .any(|(_, slot)| slot.name.as_deref() == Some(call.to_string().as_str())),
         _ => false,
     }
 }
@@ -941,6 +1134,7 @@ mod tests {
         RenderedSql::new(
             template,
             dialect,
+            Grammar::Statements,
             slots,
             STAND_IN_NAME_PREFIX,
             &HashMap::new(),
@@ -956,6 +1150,34 @@ mod tests {
     ) -> BackendResult<Option<usize>> {
         check_template_with_slots(&template(parts), dialect, slots, SqlShape::Statement)
             .map(|parsed| parsed.map(|parsed| parsed.statement_count))
+    }
+
+    /// The statement count of SQL that may be a statement or a clause.
+    fn clause(
+        parts: &[Part<'_>],
+        dialect: SqlDialect,
+        slots: &[SlotKind],
+    ) -> BackendResult<Option<usize>> {
+        check_template_with_slots(
+            &template(parts),
+            dialect,
+            slots,
+            SqlShape::StatementOrClause,
+        )
+        .map(|parsed| parsed.map(|parsed| parsed.statement_count))
+    }
+
+    fn clause_error(
+        parts: &[Part<'_>],
+        dialect: SqlDialect,
+        slots: &[SlotKind],
+    ) -> (String, SourceSpan) {
+        let error = clause(parts, dialect, slots).expect_err("sql error");
+        let diagnostic = &error.diagnostics[0];
+        (
+            diagnostic.message.clone(),
+            diagnostic.span.clone().expect("error span"),
+        )
     }
 
     fn error(parts: &[Part<'_>], dialect: SqlDialect, slots: &[SlotKind]) -> (String, SourceSpan) {
@@ -1075,6 +1297,178 @@ mod tests {
             "Expected: an SQL statement, found: SELEC"
         );
         assert!(clause(&[T("a = = 1")]).is_err());
+    }
+
+    #[test]
+    fn clauses_that_continue_a_query_parse_after_it() {
+        let cases: &[&[Part<'_>]] = &[
+            &[T("WHERE u.id = "), S("{uid}")],
+            &[T("AND active = 1")],
+            &[T("OR u.name = "), S("{name}")],
+            &[T("JOIN users u2 ON u2.id = u.id")],
+            &[T("LEFT JOIN users u2 ON u2.id = u.id")],
+            &[T("ORDER BY u.name DESC NULLS LAST, u.id")],
+            &[T("GROUP BY u.active HAVING count(*) > "), S("{n}")],
+            &[T("LIMIT 5 OFFSET 0")],
+            &[T("UNION ALL SELECT id FROM users")],
+            &[T("DESC")],
+            &[T("ON u2.id = u.id")],
+            &[T("SET name = "), S("{name}")],
+            &[T("VALUES ("), S("{a}"), T(", "), S("{b}"), T(")")],
+            &[T(", u.name")],
+            &[T("-- only active users\nWHERE u.active = 1")],
+        ];
+        for dialect in [
+            SqlDialect::Generic,
+            SqlDialect::Sqlite,
+            SqlDialect::PostgreSql,
+        ] {
+            for parts in cases {
+                assert_eq!(
+                    clause(parts, dialect, &[]),
+                    Ok(Some(1)),
+                    "{dialect}: {}",
+                    rendered(&template(parts), dialect, &[])
+                );
+            }
+            assert_eq!(
+                clause(&[T("WHERE x = 1; SELECT 2")], dialect, &[]),
+                Ok(Some(2))
+            );
+        }
+        // A statement is no clause.
+        assert!(check(&[T("WHERE x = 1")], SqlDialect::Generic, &[]).is_err());
+
+        // A misspelt keyword starts no clause, so the SQL is reported as a statement.
+        for (sql, found) in [
+            ("SELEC * FROM t", "SELEC"),
+            ("DELET FROM t", "DELET"),
+            ("WHER x = 1", "WHER"),
+            ("AN active = 1", "AN"),
+            ("ODER BY id", "ODER"),
+            ("JION users u2 ON u2.id = u.id", "JION"),
+        ] {
+            let (message, _) = clause_error(&[T(sql)], SqlDialect::Generic, &[]);
+            assert_eq!(
+                message,
+                format!("Expected: an SQL statement, found: {found}")
+            );
+        }
+
+        // The error in a clause is the clause's, in the template.
+        let (message, span) = clause_error(
+            &[T("WHERE u.id = = "), S("{uid}")],
+            SqlDialect::Generic,
+            &[],
+        );
+        assert_eq!(message, "Expected: an expression, found: =");
+        assert_eq!(span, SourceSpan::between(position(0, 13), position(0, 14)));
+        let (message, span) = clause_error(&[T("AND active =")], SqlDialect::Generic, &[]);
+        assert_eq!(message, "Expected: an expression, found: EOF");
+        assert_eq!(span, SourceSpan::between(position(0, 11), position(0, 12)));
+    }
+
+    #[test]
+    fn element_slots_may_be_sql_text_that_composes_a_statement() {
+        let slots = [SlotKind::Element; 3];
+        for parts in [
+            &[
+                T("SELECT * FROM t u "),
+                S("{joins}"),
+                T(" "),
+                S("{where}"),
+                T(" "),
+                S("{limit}"),
+            ][..],
+            &[
+                T("SELECT * FROM t ORDER BY "),
+                S("{column}"),
+                T(" "),
+                S("{direction}"),
+            ],
+            &[
+                T("SELECT * FROM t WHERE id = 1 "),
+                S("{extra}"),
+                T(" ORDER BY id"),
+            ],
+            &[S("{base}"), T(" WHERE id = 1")],
+            &[S("{head}"), T(" FROM t WHERE id = 1")],
+            &[S("{base}"), T(" JOIN u ON u.id = t.id WHERE t.id = 1")],
+        ] {
+            assert_eq!(
+                clause(parts, SqlDialect::Generic, &slots),
+                Ok(Some(1)),
+                "{}",
+                rendered(&template(parts), SqlDialect::Generic, &slots)
+            );
+        }
+
+        // In an expression, an element is one operand: `SELEC * FROM` is no statement.
+        let (message, _) = clause_error(
+            &[T("SELEC * FROM "), S("{users}")],
+            SqlDialect::Generic,
+            &slots,
+        );
+        assert_eq!(message, "Expected: an SQL statement, found: SELEC");
+        let (message, _) = clause_error(
+            &[T("SELECT * FROM t WHERE id = = "), S("{x}")],
+            SqlDialect::Generic,
+            &slots,
+        );
+        assert_eq!(message, "Expected: an expression, found: =");
+        // A misspelt keyword after an element is not read in its place.
+        let (message, _) = clause_error(
+            &[T("SELECT * FROM t WHERE id = "), S("{x}"), T(" ODER BY id")],
+            SqlDialect::Generic,
+            &slots,
+        );
+        assert_eq!(message, "Expected: end of statement, found: ODER");
+    }
+
+    #[test]
+    fn unknown_slots_may_be_null_and_call_slots_calls() {
+        let is = [T("SELECT * FROM t WHERE a IS "), S("{x}")];
+        assert_eq!(check(&is, SqlDialect::PostgreSql, &[]), Ok(Some(1)));
+
+        let over = [T("SELECT "), S("{f}"), T(" OVER (ORDER BY id) FROM t")];
+        assert_eq!(
+            check(&over, SqlDialect::Generic, &[SlotKind::Call]),
+            Ok(Some(1))
+        );
+        assert!(check(&over, SqlDialect::Generic, &[]).is_err());
+        // Errors name the interpolation for the whole call.
+        let (message, span) = error(
+            &[T("SELECT 1 "), S("{func.count()}")],
+            SqlDialect::Generic,
+            &[SlotKind::Call],
+        );
+        assert_eq!(message, "Expected: end of statement, found: {func.count()}");
+        assert_eq!(span, SourceSpan::between(position(1, 0), position(2, 0)));
+
+        // A call stand-in is an IN operand; a call the template writes after a name is not.
+        let in_operands = |parts: &[Part<'_>], slots: &[SlotKind]| {
+            check_template_with_slots(
+                &template(parts),
+                SqlDialect::Generic,
+                slots,
+                SqlShape::Statement,
+            )
+            .map(|parsed| parsed.map(|parsed| parsed.in_operands.into_iter().collect::<Vec<_>>()))
+        };
+        assert_eq!(
+            in_operands(
+                &[T("SELECT * FROM t WHERE id IN ("), S("{f}"), T(")")],
+                &[SlotKind::Call]
+            ),
+            Ok(Some(vec![(0, InOperand::ListItem)]))
+        );
+        assert_eq!(
+            in_operands(
+                &[T("SELECT * FROM t WHERE id IN ("), S("{f}"), T("())")],
+                &[SlotKind::Identifier]
+            ),
+            Ok(Some(Vec::new()))
+        );
     }
 
     #[test]

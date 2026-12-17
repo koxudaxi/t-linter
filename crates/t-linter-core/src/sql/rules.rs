@@ -65,7 +65,7 @@ pub(super) fn findings<'a>(
         }
 
         // A set is not a dict: JSON cannot encode it, so the dict fixes would fail.
-        match display_kind(&interpolation.expression) {
+        match expression_kind(&interpolation.expression) {
             Some("dictionary" | "dictionary_comprehension") => {
                 findings.push(Finding::DictLiteral(interpolation));
             }
@@ -177,24 +177,34 @@ fn is_nested_template_literal(expression: &str) -> bool {
     false
 }
 
-/// The kind Python's grammar gives the expression when it is a display or comprehension in
-/// braces or parentheses, such as `dictionary`, `set` or `tuple`.
-fn display_kind(expression: &str) -> Option<&'static str> {
-    let expression = expression.trim();
-    if !expression.starts_with(['{', '(']) {
-        return None;
-    }
+/// The kind Python's grammar gives the expression inside any grouping parentheses, such as
+/// `dictionary`, `tuple`, `integer` or `identifier`; a signed number, such as `-(1)`, is
+/// its number.
+pub(super) fn expression_kind(expression: &str) -> Option<&'static str> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_python::LANGUAGE.into())
         .ok()?;
-    let tree = parser.parse(expression, None)?;
+    let tree = parser.parse(expression.trim(), None)?;
     let statement = tree.root_node().named_child(0)?;
     let mut node = statement.named_child(0)?;
-    // Grouping parentheses do not change the value, as in `((1, 2))`.
-    while node.kind() == "parenthesized_expression" && node.named_child_count() == 1 {
-        node = node.named_child(0)?;
+    // Grouping parentheses do not change the value, as in `((1, 2))`, nor a sign a number's
+    // kind.
+    let mut signed = None;
+    loop {
+        node = match node.kind() {
+            "parenthesized_expression" if node.named_child_count() == 1 => node.named_child(0)?,
+            "unary_operator" => {
+                signed.get_or_insert(node);
+                node.child_by_field_name("argument")?
+            }
+            _ => break,
+        };
     }
+    let node = match (signed, node.kind()) {
+        (Some(unary), kind) if !matches!(kind, "integer" | "float") => unary,
+        _ => node,
+    };
     (statement.kind() == "expression_statement" && statement.named_child_count() == 1)
         .then_some(node.kind())
 }
@@ -341,10 +351,14 @@ mod tests {
             ("((1, 2))", Some("tuple")),
             ("(value)", Some("identifier")),
             ("(f(a, b))", Some("call")),
-            ("[1, 2]", None),
-            ("value", None),
+            ("[1, 2]", Some("list")),
+            ("value", Some("identifier")),
+            ("-1", Some("integer")),
+            ("- -1.5", Some("float")),
+            ("(-1)", Some("integer")),
+            ("-(x)", Some("unary_operator")),
         ] {
-            assert_eq!(display_kind(expression), kind, "{expression}");
+            assert_eq!(expression_kind(expression), kind, "{expression}");
         }
     }
 }
