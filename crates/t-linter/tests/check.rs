@@ -912,7 +912,7 @@ multi_statement: Annotated[Template, "sql"] = t"SELECT 1; SELECT 2"
 }
 
 #[test]
-fn check_psycopg_identifier_and_fragment_slots_parse_as_sql() {
+fn check_psycopg_identifier_literal_and_fragment_slots_parse_as_sql() {
     let dir = test_dir("psycopg-sql-slots");
     write_file(
         &dir.join("query.py"),
@@ -921,6 +921,8 @@ fn check_psycopg_identifier_and_fragment_slots_parse_as_sql() {
 conn = psycopg.connect("dbname=app")
 conn.execute(t"SELECT * FROM {table:i} WHERE id = 1")
 conn.execute(t"SELECT * FROM users WHERE active {extra:q} ORDER BY id")
+conn.execute(t"CREATE TABLE items (name varchar({length:l}))")
+conn.execute(t"COMMENT ON TABLE items IS {note:l}")
 "#,
     );
 
@@ -929,7 +931,7 @@ conn.execute(t"SELECT * FROM users WHERE active {extra:q} ORDER BY id")
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(json["summary"]["templates_scanned"], 2);
+    assert_eq!(json["summary"]["templates_scanned"], 4);
     assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
 
     let _ = fs::remove_dir_all(dir);

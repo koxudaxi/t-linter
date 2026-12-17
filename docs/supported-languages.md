@@ -128,16 +128,18 @@ Supported dialects: `generic` (default), `postgresql` (or `postgres`), `mysql`,
 and `teradata`. Names are case-insensitive. An unknown name is a configuration
 error.
 
-Without a library, t-linter does not know whether an interpolation is a value or
-a name, so it accepts either wherever SQL takes one: `SELECT * FROM {table}` and
-`WHERE id = {user_id}` both parse.
+Without a library, t-linter does not know whether an interpolation is a
+parameter, a literal or a name, so it accepts any of them wherever SQL takes one:
+`SELECT * FROM {table}`, `WHERE id = {user_id}` and `varchar({length})` all
+parse.
 
 psycopg templates always parse as PostgreSQL, whatever `dialect` says, and each
 interpolation parses as what psycopg makes of it:
 
 | Interpolation | psycopg sends | Parses where SQL takes |
 |---------------|---------------|------------------------|
-| `{value}`, `{value:s}`, `{value:b}`, `{value:t}`, `{value:l}` | a bound parameter (`:l`: a quoted literal) | a value |
+| `{value}`, `{value:s}`, `{value:b}`, `{value:t}` | a bound parameter | a value |
+| `{value:l}` | a literal written into the SQL | a number or a string, such as `varchar({length:l})` |
 | `{name:i}` | a quoted identifier | a name |
 | `{fragment:q}` | SQL text | anything: a template with a `:q` interpolation reports no parse error |
 

@@ -193,11 +193,12 @@ fn param_key_matches(key: &str, type_name: &str) -> bool {
     key.split('|').any(|part| part.trim() == type_name)
 }
 
-/// psycopg sends `{x}`, `:s`, `:b` and `:t` as bound parameters and quotes `:l` as a
-/// literal, so all five are values; `:i` is a quoted name and `:q` SQL text.
+/// psycopg sends `{x}`, `:s`, `:b` and `:t` as bound parameters and writes `:l` into the
+/// SQL as a literal; `:i` is a quoted name and `:q` SQL text.
 pub(super) fn slot_kind(interpolation: &crate::parser::InterpolationInfo) -> SlotKind {
     match interpolation.format_spec.trim() {
-        "" | "s" | "b" | "t" | "l" => SlotKind::Value,
+        "" | "s" | "b" | "t" => SlotKind::Value,
+        "l" => SlotKind::Literal,
         "i" => SlotKind::Identifier,
         "q" => SlotKind::Fragment,
         _ => SlotKind::Unknown,
@@ -560,7 +561,7 @@ conn.execute(t"SELECT {a}, {b:s}, {c:b}, {d:t}, {e:l}, {f:i}, {g:q}, {h:x}")
                 SlotKind::Value,
                 SlotKind::Value,
                 SlotKind::Value,
-                SlotKind::Value,
+                SlotKind::Literal,
                 SlotKind::Identifier,
                 SlotKind::Fragment,
                 SlotKind::Unknown,

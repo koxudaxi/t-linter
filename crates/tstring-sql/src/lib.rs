@@ -5,6 +5,7 @@
 //! parses it with `sqlparser` in a [`SqlDialect`], and reports errors with [`SourceSpan`]s
 //! in [`TemplateInput`] terms.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -169,15 +170,43 @@ impl fmt::Display for SqlDialect {
 /// What an interpolation becomes in the SQL the database receives.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum SlotKind {
-    /// A value: a bound parameter or a quoted literal.
+    /// A bound parameter.
     Value,
+    /// A literal written into the SQL, such as a number or a quoted string.
+    Literal,
     /// A name, such as a table or a column.
     Identifier,
     /// SQL text of any shape, such as a whole clause.
     Fragment,
-    /// Not known: a value or a name.
+    /// Not known: a parameter, a literal or a name.
     #[default]
     Unknown,
+}
+
+impl SlotKind {
+    /// The tokens the interpolation may become, tried in order: a template is reported
+    /// only when the SQL rejects every one of them where the interpolation is.
+    fn stand_ins(self) -> &'static [StandIn] {
+        match self {
+            Self::Value => &[StandIn::Parameter],
+            Self::Literal => &[StandIn::Number, StandIn::String],
+            Self::Identifier | Self::Fragment => &[StandIn::Name],
+            Self::Unknown => &[
+                StandIn::Name,
+                StandIn::Parameter,
+                StandIn::Number,
+                StandIn::String,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StandIn {
+    Name,
+    Parameter,
+    Number,
+    String,
 }
 
 /// Checks `template` as generic SQL whose interpolations may be values or names.
@@ -198,9 +227,10 @@ pub fn check_template_with_profile(
 /// its `interpolation_index` in `slots`; interpolations past the end of `slots` are
 /// [`SlotKind::Unknown`].
 ///
-/// A value slot becomes the dialect's bound parameter and every other slot a name. An
-/// unknown slot that the SQL rejects as a name is tried as a value before the template
-/// is reported.
+/// Each slot becomes a token of its kind: a value the dialect's bound parameter, a literal
+/// a number or a string, an identifier or a fragment a name. A slot whose kind allows
+/// several tokens tries the next one where the SQL rejects the current one, so the
+/// template is reported only when no token of the kind fits.
 ///
 /// Returns the number of statements, or `None` when the SQL cannot be checked: it does
 /// not parse but the template has a [`SlotKind::Fragment`] slot, which may supply any SQL,
@@ -212,15 +242,16 @@ pub fn check_template_with_slots(
 ) -> BackendResult<Option<usize>> {
     let parser_dialect = dialect.parser_dialect();
     let name_prefix = stand_in_name_prefix(template);
-    let mut unknown_values = Vec::new();
+    // The stand-in each interpolation currently tries, by `interpolation_index`.
+    let mut choices = HashMap::new();
     loop {
-        let sql = RenderedSql::new(template, dialect, slots, &name_prefix, &unknown_values);
+        let sql = RenderedSql::new(template, dialect, slots, &name_prefix, &choices);
         let failure = match sql.parse(parser_dialect.as_ref()) {
             Ok(statement_count) => return Ok(statement_count),
             Err(failure) => failure,
         };
-        if let Some(interpolation_index) = sql.unknown_name_at(&failure) {
-            unknown_values.push(interpolation_index);
+        if let Some(slot) = sql.slot_with_next_stand_in_at(&failure) {
+            choices.insert(slot.interpolation.interpolation_index, slot.choice + 1);
             continue;
         }
         if sql.has_fragment() {
@@ -231,16 +262,30 @@ pub fn check_template_with_slots(
 }
 
 /// A prefix that no static text contains, so no stand-in name equals a name the template
-/// writes.
+/// writes: the base prefix followed by more underscores than any static text writes
+/// after it.
 fn stand_in_name_prefix(template: &TemplateInput) -> String {
-    let mut prefix = STAND_IN_NAME_PREFIX.to_string();
-    while template.segments.iter().any(|segment| match segment {
-        TemplateSegment::StaticText(text) => text.to_ascii_lowercase().contains(&prefix),
-        TemplateSegment::Interpolation(_) => false,
-    }) {
-        prefix.push('_');
-    }
-    prefix
+    let longest_run = template
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            TemplateSegment::StaticText(text) => Some(text.to_ascii_lowercase()),
+            TemplateSegment::Interpolation(_) => None,
+        })
+        .flat_map(|text| {
+            text.match_indices(STAND_IN_NAME_PREFIX)
+                .map(|(at, _)| {
+                    text[at + STAND_IN_NAME_PREFIX.len()..]
+                        .bytes()
+                        .take_while(|byte| *byte == b'_')
+                        .count()
+                        + 1
+                })
+                .collect::<Vec<_>>()
+        })
+        .max()
+        .unwrap_or(0);
+    format!("{STAND_IN_NAME_PREFIX}{}", "_".repeat(longest_run))
 }
 
 /// The SQL a template becomes, and where each segment of the template lies in it.
@@ -263,7 +308,9 @@ struct Piece<'a> {
 struct Slot<'a> {
     interpolation: &'a TemplateInterpolation,
     kind: SlotKind,
-    /// The stand-in name, or `None` when the slot is a bound parameter.
+    /// The position in `kind.stand_ins()` of the stand-in the SQL holds.
+    choice: usize,
+    /// The stand-in name, or `None` when the stand-in is not a name.
     name: Option<String>,
 }
 
@@ -289,7 +336,7 @@ impl<'a> RenderedSql<'a> {
         dialect: SqlDialect,
         slots: &[SlotKind],
         name_prefix: &str,
-        unknown_values: &[usize],
+        choices: &HashMap<usize, usize>,
     ) -> Self {
         let mut text = String::new();
         let mut char_len = 0;
@@ -306,20 +353,25 @@ impl<'a> RenderedSql<'a> {
                 TemplateSegment::Interpolation(interpolation) => {
                     let index = interpolation.interpolation_index;
                     let kind = slots.get(index).copied().unwrap_or_default();
-                    let is_value = kind == SlotKind::Value
-                        || (kind == SlotKind::Unknown && unknown_values.contains(&index));
-                    let (stand_in, name) = if is_value {
-                        value_ordinal += 1;
-                        (dialect.value_placeholder(value_ordinal), None)
-                    } else {
-                        let name = format!("{name_prefix}_{index}_");
-                        (name.clone(), Some(name))
+                    let choice = choices.get(&index).copied().unwrap_or(0);
+                    let (stand_in, name) = match kind.stand_ins()[choice] {
+                        StandIn::Name => {
+                            let name = format!("{name_prefix}_{index}_");
+                            (name.clone(), Some(name))
+                        }
+                        StandIn::Parameter => {
+                            value_ordinal += 1;
+                            (dialect.value_placeholder(value_ordinal), None)
+                        }
+                        StandIn::Number => ("1".to_string(), None),
+                        StandIn::String => ("''".to_string(), None),
                     };
                     text.push_str(&stand_in);
                     char_len += stand_in.chars().count();
                     Some(Slot {
                         interpolation,
                         kind,
+                        choice,
                         name,
                     })
                 }
@@ -392,12 +444,11 @@ impl<'a> RenderedSql<'a> {
             .any(|(_, slot)| slot.kind == SlotKind::Fragment)
     }
 
-    /// The unknown slot whose stand-in name the failure points at.
-    fn unknown_name_at(&self, failure: &ParseFailure) -> Option<usize> {
+    /// The slot the failure points at, when its kind has a stand-in left to try.
+    fn slot_with_next_stand_in_at(&self, failure: &ParseFailure) -> Option<&Slot<'a>> {
         let (start, end) = failure.range?;
         self.slots_in(start, end)
-            .find(|slot| slot.kind == SlotKind::Unknown && slot.name.is_some())
-            .map(|slot| slot.interpolation.interpolation_index)
+            .find(|slot| slot.choice + 1 < slot.kind.stand_ins().len())
     }
 
     fn error(&self, failure: ParseFailure) -> BackendError {
@@ -431,6 +482,7 @@ impl<'a> RenderedSql<'a> {
         {
             match slot.kind {
                 SlotKind::Value => message.push_str(", which is passed as a value"),
+                SlotKind::Literal => message.push_str(", which is passed as a literal"),
                 SlotKind::Identifier => message.push_str(", which is passed as an identifier"),
                 SlotKind::Fragment | SlotKind::Unknown => {}
             }
@@ -637,7 +689,14 @@ mod tests {
     }
 
     fn rendered(template: &TemplateInput, dialect: SqlDialect, slots: &[SlotKind]) -> String {
-        RenderedSql::new(template, dialect, slots, STAND_IN_NAME_PREFIX, &[]).text
+        RenderedSql::new(
+            template,
+            dialect,
+            slots,
+            STAND_IN_NAME_PREFIX,
+            &HashMap::new(),
+        )
+        .text
     }
 
     fn check(
@@ -734,9 +793,43 @@ mod tests {
     }
 
     #[test]
+    fn literal_slots_fit_where_sql_takes_a_number_or_a_string() {
+        let varchar = [T("CREATE TABLE t (name VARCHAR("), S("{length:l}"), T("))")];
+        assert_eq!(
+            check(&varchar, SqlDialect::PostgreSql, &[SlotKind::Literal]),
+            Ok(Some(1))
+        );
+        assert!(check(&varchar, SqlDialect::PostgreSql, &[SlotKind::Value]).is_err());
+        assert_eq!(
+            check(&varchar, SqlDialect::PostgreSql, &[SlotKind::Unknown]),
+            Ok(Some(1))
+        );
+
+        let comment = [T("COMMENT ON TABLE t IS "), S("{text:l}")];
+        assert_eq!(
+            check(&comment, SqlDialect::PostgreSql, &[SlotKind::Literal]),
+            Ok(Some(1))
+        );
+
+        let (message, _) = error(
+            &[T("SELECT * FROM t WHERE a = 1 "), S("{extra:l}")],
+            SqlDialect::PostgreSql,
+            &[SlotKind::Literal],
+        );
+        assert!(
+            message.ends_with("{extra:l}, which is passed as a literal"),
+            "{message}"
+        );
+    }
+
+    #[test]
     fn stand_in_names_avoid_names_the_template_writes() {
         let input = template(&[T("SELECT T_Linter_Slot_0_ FROM "), S("{table}")]);
         assert_eq!(stand_in_name_prefix(&input), "t_linter_slot__");
+        let input = template(&[T("SELECT t_linter_slot_____ FROM "), S("{table}")]);
+        assert_eq!(stand_in_name_prefix(&input), "t_linter_slot______");
+        let input = template(&[T("SELECT * FROM "), S("{table}")]);
+        assert_eq!(stand_in_name_prefix(&input), STAND_IN_NAME_PREFIX);
 
         let (message, _) = error(
             &[T("SELECT t_linter_slot_0_ FROM t "), S("{alias}"), T(" x")],
