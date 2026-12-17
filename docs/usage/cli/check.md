@@ -126,6 +126,10 @@ diagnostic list, so ignored or suppressed diagnostics are not rewritten. The
 initial fixable rules are selected `sql-*` diagnostics and selected
 `template-schema-*` diagnostics.
 
+With `--diff`, the diff is the only output on stdout. A file that cannot be read
+or checked, for example because of an invalid configuration, is reported on
+stderr with the reason, and the command exits with code 2.
+
 ## JSON Schema Bindings
 
 For JSON templates, t-linter can compare static object keys and values against

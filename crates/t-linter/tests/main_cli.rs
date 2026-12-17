@@ -160,6 +160,7 @@ fn commands_report_why_a_config_is_invalid() {
         &["check", "sub"][..],
         &["check", "."],
         &["check", "--fix", "."],
+        &["check", "--diff", "."],
         &["format", "--check", "."],
         &["sql", "prepare", "."],
     ] {
@@ -180,6 +181,46 @@ fn commands_report_why_a_config_is_invalid() {
             "{args:?}: {text}"
         );
     }
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// `check --diff` prints the diff on stdout and the inputs that failed on stderr, so the
+/// diff stays a patch.
+#[test]
+fn check_diff_reports_failed_inputs_on_stderr() {
+    let dir = test_dir("check-diff-failures");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\nlibrary = \"psycopg\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+query: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id = {user_id!r}"
+"#,
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_t-linter"))
+        .args(["check", "--diff", "query.py", "missing.py"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.starts_with("--- a/query.py\n"), "{stdout}");
+    assert!(stdout.contains(
+        "+query: Annotated[Template, \"sql\"] = t\"SELECT * FROM users WHERE id = {user_id}\""
+    ));
+    assert!(!stdout.contains("missing.py"), "{stdout}");
+    assert_eq!(
+        stderr,
+        "missing.py:1:1: error[file-read-error] Failed to read file\n"
+    );
 
     let _ = fs::remove_dir_all(dir);
 }
