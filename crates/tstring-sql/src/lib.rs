@@ -576,16 +576,16 @@ enum StandIn {
 /// its `interpolation_index` in `slots`; interpolations past the end of `slots` are
 /// [`SlotKind::Unknown`].
 ///
-/// Each slot becomes a token of its kind: a value the dialect's bound parameter, a literal
-/// a number or a string, an identifier or a fragment a name, a call a call of a name, an
-/// unknown slot any of these, a parenthesized subquery or `NULL`, and an element slot
-/// any token an unknown slot may be or, in statements, a query or `UPDATE` head or
-/// nothing. Where the SQL is rejected, a slot whose kind allows several tokens tries its
-/// next one, each once: a slot the error points at, or a slot beside it when it points at
-/// none, as when the parser abandons a reading that a slot broke and reports where another
-/// reading fails. A try is kept when the SQL parses farther, so the template is reported only when
-/// the tries find no fitting tokens, with the error of the first rendering that got
-/// farthest.
+/// Each slot becomes a token of its kind: a value the dialect's bound parameter, or part of
+/// the name it is glued to, a literal a number or a string, an identifier or a fragment a
+/// name, a call a call of a name, an unknown slot any of these, a parenthesized subquery or
+/// `NULL`, and an element slot any token an unknown slot may be or, in statements, a query
+/// or `UPDATE` head or nothing. Where the SQL is rejected, a slot whose kind allows several
+/// tokens tries its next one, each once: a slot the error points at, or a slot beside it
+/// when it points at none or at slots that have tried every token, as when the parser
+/// abandons a reading that a slot broke and reports where another reading fails. A try is
+/// kept when the SQL parses farther, so the template is reported only when the tries find
+/// no fitting tokens, with the error of the first rendering that got farthest.
 ///
 /// The SQL is valid when it follows one of the `shape`'s grammars; when it follows none,
 /// the error is the farthest one it has as a clause its first token starts, else the one
@@ -665,6 +665,24 @@ pub fn check_template_with_slots(
         return Ok(None);
     }
     Err(sql.error(failure))
+}
+
+/// Whether the static text beside the segment at `token_index` ends or starts with a
+/// letter, digit or underscore, which a name the segment becomes joins.
+fn joins_name(template: &TemplateInput, token_index: usize) -> bool {
+    let static_text = |index: Option<usize>| match index.and_then(|i| template.segments.get(i)) {
+        Some(TemplateSegment::StaticText(text)) => text.as_str(),
+        _ => "",
+    };
+    let is_name_char = |ch: char| ch.is_alphanumeric() || ch == '_';
+    static_text(token_index.checked_sub(1))
+        .chars()
+        .next_back()
+        .is_some_and(is_name_char)
+        || static_text(Some(token_index + 1))
+            .chars()
+            .next()
+            .is_some_and(is_name_char)
 }
 
 /// A prefix that no static text contains, so no stand-in name equals a name the template
@@ -762,6 +780,13 @@ impl<'a> RenderedSql<'a> {
                     let choice = choices.get(&index).copied().unwrap_or(0);
                     let (stand_in, name) = match kind.stand_ins()[choice] {
                         StandIn::Name => {
+                            let name = format!("{name_prefix}_{index}_");
+                            (name.clone(), Some(name))
+                        }
+                        // A parameter glued to a name, as in `logs_{day}`, is read as part
+                        // of it, as PostgreSQL reads `logs_$1`, in every dialect.
+                        StandIn::Parameter if joins_name(template, token_index) => {
+                            value_ordinal += 1;
                             let name = format!("{name_prefix}_{index}_");
                             (name.clone(), Some(name))
                         }
@@ -1049,9 +1074,10 @@ impl<'a> RenderedSql<'a> {
     }
 
     /// The `interpolation_index` of the slot to try next, whose kind has a stand-in after
-    /// the last one `tried`: one the failure points at, or, when it points at static text,
-    /// as when the parser gave up on an earlier reading or an earlier try moved the error
-    /// past the slot, one of the slots beside it. There a slot is tried as nothing only when
+    /// the last one `tried`: one the failure points at, or, when it points at static text or
+    /// at slots that have no stand-in left, as when the parser gave up on an earlier reading
+    /// or an earlier try moved the error past the slot, one of the slots beside it, such as
+    /// a statement head before a parameter. There a slot is tried as nothing only when
     /// it is one of the `rejected` slots, which a failure has pointed at: nothing in place
     /// of another slot would let a misspelt keyword after it, as in `= {x} ODER BY`, parse
     /// in its place and move the error past the keyword.
@@ -1066,26 +1092,25 @@ impl<'a> RenderedSql<'a> {
             let choice = tried.get(&index).copied().unwrap_or(0) + 1;
             slot.kind.stand_ins().get(choice).copied()
         };
-        let mut at_failure = failure
+        failure
             .range
             .into_iter()
             .flat_map(|(start, end)| self.slots_in(start, end))
-            .peekable();
-        match at_failure.peek() {
-            Some(_) => at_failure.find(|slot| next(slot).is_some()),
-            None => self.slots_beside(failure).find(|slot| {
-                next(slot).is_some_and(|stand_in| {
-                    stand_in != StandIn::Nothing
-                        || rejected.contains(&slot.interpolation.interpolation_index)
+            .find(|slot| next(slot).is_some())
+            .or_else(|| {
+                self.slots_beside(failure).find(|slot| {
+                    next(slot).is_some_and(|stand_in| {
+                        stand_in != StandIn::Nothing
+                            || rejected.contains(&slot.interpolation.interpolation_index)
+                    })
                 })
-            }),
-        }
-        .map(|slot| slot.interpolation.interpolation_index)
+            })
+            .map(|slot| slot.interpolation.interpolation_index)
     }
 
-    /// The slots beside a failure in static text: the last one before it, whose stand-in
-    /// the parser read that text after, and the first one after it, which the parser looks
-    /// ahead to. Slots farther away would cost a parse of the whole template for each of
+    /// The slots beside a failure: the last one before it, whose stand-in the parser read
+    /// the failing text after, and the first one after it, which the parser looks ahead
+    /// to. Slots farther away would cost a parse of the whole template for each of
     /// their stand-ins, so the tries for a misspelt keyword would grow with the square of
     /// the slot count.
     fn slots_beside(&self, failure: &ParseFailure) -> impl Iterator<Item = &Slot<'a>> {

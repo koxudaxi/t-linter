@@ -2004,8 +2004,8 @@ fn check_sqlalchemy_rules_report_expected_diagnostics() {
         &dir.join("query.py"),
         r#"from sqlalchemy import tstring
 
-name = "users"
-ids = [1, 2]
+name = str.lower("users")
+ids = sorted([2, 1])
 
 tstring(t"SELECT * FROM users WHERE name = {name!r}")
 tstring(t"SELECT * FROM {name:i}")
@@ -2121,8 +2121,8 @@ fn check_sqlalchemy_in_clause_follows_the_parse_in_every_dialect() {
         &dir.join("query.py"),
         r#"from sqlalchemy import tstring
 
-ids = [1, 2]
-name = "users"
+ids = sorted([2, 1])
+name = str.lower("users")
 
 tstring(t"SELECT * FROM users WHERE id IN {ids}")
 tstring(t"SELECT * FROM users WHERE id IN ({ids})")
@@ -2600,15 +2600,128 @@ tstring(t"SELECT * FROM users WHERE id = {user_id} {- -1}")
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(json["summary"]["diagnostics"], 4, "{stdout}");
     assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
-    // Every token a Python literal may be fails there; the error is the one it has as a
-    // name.
+    // SQLAlchemy binds a Python literal as a parameter, which fails there.
     for (diagnostic, literal) in [(1, "{'a'}"), (2, "{'a(b)'}"), (3, "{- -1}")] {
         assert_eq!(
             json["diagnostics"][diagnostic]["message"],
-            format!("Expected: end of statement, found: {literal}"),
+            format!("Expected: end of statement, found: {literal}, which is passed as a value"),
             "{stdout}"
         );
     }
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A name the module binds only to Python values is a parameter, and one that may be
+/// `None` may also be `NULL`; a name bound to SQL text, or to values the module does not
+/// show, may be any element.
+#[test]
+fn check_sqlalchemy_names_bound_to_values_are_parameters() {
+    let dir = test_dir("sqlalchemy-bound-values");
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Literal
+from sqlalchemy import and_, column, func, literal_column, select, table, text, tstring
+
+n = 5
+m = 1
+k = 2
+ids = [1, 2]
+
+
+def typos(user_id: int, name: str | None, direction: Literal["ASC", "DESC"], table: str):
+    limit = 100 if user_id else 10
+    tstring(t"SELECT id FROM users LIMT {n}")
+    tstring(t"SELECT id FROM users WHERE id {user_id}")
+    tstring(t"INSERT INTO users (id, name) VALUES ({user_id} {name})")
+    tstring(t"SELECT id FROM users ORDER BY id {direction}")
+    tstring(t"SELECT id FROM {table}")
+    tstring(t"SELECT id FROM users LIMT {limit}")
+    tstring(t"SELECT id FROM users WHERE id IN {ids}")
+    for tbl in ("users", "orders"):
+        tstring(t"SELECT count(*) FROM {tbl}")
+    cond = and_(column("id") == 1)
+    tstring(t"SELECT id FROM users WHER {cond}")
+
+
+def quiet(user_id: int, name: str | None, where, flag: bool):
+    extra = text("AND active = 1")
+    tail = tstring(t"") if flag else 0
+    sub = select(column("id")).select_from(table("users"))
+    rn = func.row_number()
+    col = literal_column("name")
+    cond = 1
+    tstring(t"SELECT id FROM users WHERE id = {user_id} AND name IS {name} {extra}")
+    tstring(t"SELECT id FROM users WHERE id = {user_id} {tail}")
+    tstring(t"SELECT id FROM users {where} LIMIT {n}")
+    tstring(t"SELECT id FROM users WHERE id IN {sub}")
+    tstring(t"SELECT {rn} OVER (ORDER BY id), '{col}' FROM users")
+    tstring(t"SELECT id FROM users WHERE id = 1 {m}")
+    [tstring(t"SELECT id FROM users WHERE id = {cond} {cond}") for cond in [extra]]
+
+
+def rebound():
+    global m
+    m = text("AND active = 1")
+
+
+def captured(cfg):
+    match cfg:
+        case {"limit": k}:
+            tstring(t"SELECT id FROM users WHERE id = 1 {k}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "embedded-parse-error");
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["message"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                12,
+                "Expected: end of statement, found: {n}, which is passed as a value"
+            ),
+            (
+                13,
+                "Expected: end of statement, found: {user_id}, which is passed as a value"
+            ),
+            (14, "Expected: ), found: {name}"),
+            (
+                15,
+                "Expected: end of statement, found: {direction}, which is passed as a value"
+            ),
+            (
+                16,
+                "Expected: identifier, found: {table}, which is passed as a value"
+            ),
+            (
+                17,
+                "Expected: end of statement, found: {limit}, which is passed as a value"
+            ),
+            (18, "Expected: (, found: {ids}, which is passed as a value"),
+            (
+                20,
+                "Expected: identifier, found: {tbl}, which is passed as a value"
+            ),
+            (22, "Expected: end of statement, found: {cond}"),
+        ],
+        "{stdout}"
+    );
 
     let _ = fs::remove_dir_all(dir);
 }

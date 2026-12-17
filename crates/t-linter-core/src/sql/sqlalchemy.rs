@@ -14,7 +14,7 @@ use super::rules::{
 };
 use crate::TemplateStringInfo;
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
-use crate::parser::{InterpolationInfo, LanguageDetection, ModuleContext};
+use crate::parser::{BoundValue, InterpolationInfo, LanguageDetection, ModuleContext};
 
 const SQLALCHEMY_SOURCE_OF_TRUTH: &str = "SQLAlchemy 2.1 (https://docs.sqlalchemy.org/en/21/changelog/migration_21.html#template-string-t-string-support-for-python-3-14)";
 
@@ -73,18 +73,58 @@ pub(super) fn lint_rules(
         .collect()
 }
 
+/// A name holds what the module binds it to: a builtin scalar, or what each expression
+/// assigned to it renders as, where SQL text may be any clause. Bindings that disagree, or
+/// one the module does not show, leave it any element.
+pub(super) fn slot_kind(interpolation: &InterpolationInfo) -> SlotKind {
+    let Some(values) = &interpolation.bound_values else {
+        return expression_kind(
+            &interpolation.expression,
+            interpolation.import_target.as_deref(),
+        );
+    };
+    values
+        .iter()
+        .map(|value| match value {
+            BoundValue::Expression {
+                expression,
+                import_target,
+            } => match expression_kind(expression, import_target.as_deref()) {
+                SlotKind::Fragment => SlotKind::Element,
+                kind => kind,
+            },
+            BoundValue::Scalar { optional } => value_kind(*optional),
+        })
+        .reduce(|kind, other| match (kind, other) {
+            _ if kind == other => kind,
+            (SlotKind::Value | SlotKind::Unknown, SlotKind::Value | SlotKind::Unknown) => {
+                SlotKind::Unknown
+            }
+            _ => SlotKind::Element,
+        })
+        .unwrap_or(SlotKind::Element)
+}
+
+/// What a Python value becomes: a bound parameter, or `NULL` for `None`.
+fn value_kind(may_be_none: bool) -> SlotKind {
+    if may_be_none {
+        SlotKind::Unknown
+    } else {
+        SlotKind::Value
+    }
+}
+
 /// An element made from SQL text renders as that text and a `func` call as a call; any
 /// other SQLAlchemy element renders as one value, name, `FROM` item, or parenthesized
 /// subquery or list, and a Python literal binds as a value. A name, an attribute or another
 /// call may hold any element, such as the `text()` or `tstring()` clauses a statement is
 /// composed from.
-pub(super) fn slot_kind(interpolation: &InterpolationInfo) -> SlotKind {
-    let target = match rules::resolve_expression_target(interpolation) {
+fn expression_kind(expression: &str, import_target: Option<&str>) -> SlotKind {
+    let target = match rules::resolve_expression_target(expression, import_target) {
         Some(target) if rules::is_within(&target, "sqlalchemy") => target,
         // A nested template, such as `{t'AND ...'}`, is SQL text.
         Some(target) if target == "string.templatelib.Template" => return SlotKind::Element,
-        _ if is_python_literal(&interpolation.expression) => return SlotKind::Unknown,
-        _ => return SlotKind::Element,
+        _ => return python_literal(expression).map_or(SlotKind::Element, value_kind),
     };
     let (module, name) = target.rsplit_once('.').unwrap_or_default();
     if matches!(
@@ -110,28 +150,29 @@ pub(super) fn slot_kind(interpolation: &InterpolationInfo) -> SlotKind {
     }
 }
 
-/// Whether the expression is a Python literal, which SQLAlchemy binds as a value: a signed
-/// number, a string, a display or comprehension, `True`, `False` or `None`.
-fn is_python_literal(expression: &str) -> bool {
+/// Whether the expression is a Python literal, which SQLAlchemy binds as a value, and that
+/// literal `None`: a signed number, a string, a display or comprehension, `True`, `False` or
+/// `None`.
+fn python_literal(expression: &str) -> Option<bool> {
+    let kind = rules::expression_kind(expression)?;
     matches!(
-        rules::expression_kind(expression),
-        Some(
-            "integer"
-                | "float"
-                | "string"
-                | "concatenated_string"
-                | "list"
-                | "list_comprehension"
-                | "dictionary"
-                | "dictionary_comprehension"
-                | "set"
-                | "set_comprehension"
-                | "tuple"
-                | "true"
-                | "false"
-                | "none"
-        )
+        kind,
+        "integer"
+            | "float"
+            | "string"
+            | "concatenated_string"
+            | "list"
+            | "list_comprehension"
+            | "dictionary"
+            | "dictionary_comprehension"
+            | "set"
+            | "set_comprehension"
+            | "tuple"
+            | "true"
+            | "false"
+            | "none"
     )
+    .then_some(kind == "none")
 }
 
 /// Whether SQLAlchemy runs the dialect's SQL only through sqlite3 or drivers built on it,
@@ -143,11 +184,20 @@ fn runs_on_sqlite3_only(dialect: SqlDialect) -> bool {
     dialect == SqlDialect::Sqlite
 }
 
-/// Whether the interpolation calls into SQLAlchemy, so is a SQL element rather than a value
-/// that SQLAlchemy binds.
+/// Whether the interpolation calls into SQLAlchemy, or is a name the module binds only to
+/// such calls, so is a SQL element rather than a value that SQLAlchemy binds.
 fn is_sql_element(interpolation: &InterpolationInfo) -> bool {
-    rules::resolve_expression_target(interpolation)
-        .is_some_and(|target| rules::is_within(&target, "sqlalchemy"))
+    let calls_sqlalchemy = |expression: &str, import_target: &Option<String>| {
+        rules::resolve_expression_target(expression, import_target.as_deref())
+            .is_some_and(|target| rules::is_within(&target, "sqlalchemy"))
+    };
+    match &interpolation.bound_values {
+        Some(values) => values.iter().all(|value| {
+            matches!(value, BoundValue::Expression { expression, import_target }
+                if calls_sqlalchemy(expression, import_target))
+        }),
+        None => calls_sqlalchemy(&interpolation.expression, &interpolation.import_target),
+    }
 }
 
 fn conversion_ignored(
@@ -360,7 +410,7 @@ fn multi_statement(
 
 #[cfg(test)]
 mod tests {
-    use super::is_python_literal;
+    use super::python_literal;
 
     #[test]
     fn python_literals_follow_the_grammar() {
@@ -387,7 +437,11 @@ mod tests {
             ("'a(b)'", true),
             ("[f(x)]", true),
         ] {
-            assert_eq!(is_python_literal(expression), literal, "{expression}");
+            assert_eq!(
+                python_literal(expression).is_some(),
+                literal,
+                "{expression}"
+            );
         }
     }
 }

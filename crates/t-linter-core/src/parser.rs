@@ -1751,6 +1751,13 @@ impl TemplateStringParser {
         let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
 
         let mut processed_nodes = HashSet::new();
+        let mut bindings_by_scope = HashMap::<_, Vec<_>>::new();
+        for binding in name_bindings {
+            bindings_by_scope
+                .entry((binding.scope, binding.name.as_str()))
+                .or_default()
+                .push(binding);
+        }
 
         while let Some(match_) = matches.next() {
             let mut string_node = None;
@@ -1801,22 +1808,10 @@ impl TemplateStringParser {
                     scope_directives,
                     name_bindings,
                 )?;
-                // Each interpolation's name resolves where the template is, as a callee there.
-                for part in &mut info.parts {
-                    let TemplatePart::Interpolation(interpolation) = part else {
-                        continue;
-                    };
-                    let location = &interpolation.location;
-                    let Some(reference) = node
-                        .descendant_for_point_range(
-                            Point::new(location.start_line - 1, location.start_column - 1),
-                            Point::new(location.end_line - 1, location.end_column - 1),
-                        )
-                        .and_then(interpolation_reference)
-                    else {
-                        continue;
-                    };
-                    interpolation.import_target = self.resolve_callee_import_target(
+                // Each interpolation's name resolves where the template is, as a callee there,
+                // as does each expression a name in a SQL template may hold where it is.
+                let import_target = |expression: Node| match interpolation_reference(expression) {
+                    Some(reference) => self.resolve_callee_import_target(
                         reference.utf8_text(source.as_bytes())?,
                         Some(reference),
                         source,
@@ -1824,7 +1819,35 @@ impl TemplateStringParser {
                         assignments,
                         scope_directives,
                         name_bindings,
-                    )?;
+                    ),
+                    None => Ok(None),
+                };
+                let names = NameValues {
+                    root: tree.root_node(),
+                    source,
+                    bindings: &bindings_by_scope,
+                    scope_directives,
+                    import_target: &import_target,
+                };
+                // Only SQL libraries read what a name holds.
+                let reads_values = info.language.as_deref() == Some("sql");
+                for part in &mut info.parts {
+                    let TemplatePart::Interpolation(interpolation) = part else {
+                        continue;
+                    };
+                    let location = &interpolation.location;
+                    let Some(expression) = node.descendant_for_point_range(
+                        Point::new(location.start_line - 1, location.start_column - 1),
+                        Point::new(location.end_line - 1, location.end_column - 1),
+                    ) else {
+                        continue;
+                    };
+                    interpolation.import_target = import_target(expression)?;
+                    if reads_values && expression.kind() == "identifier" {
+                        interpolation.bound_values = names
+                            .of_name(expression, &mut HashSet::new())?
+                            .filter(|values| !values.is_empty());
+                    }
                 }
                 templates.push(info);
             }
@@ -2314,6 +2337,7 @@ impl TemplateStringParser {
                     location,
                     interpolation_index,
                     import_target: None,
+                    bound_values: None,
                 },
                 format_expressions,
             }
@@ -4819,6 +4843,21 @@ fn collect_name_bindings(tree: &Tree, source: &str) -> Result<Vec<NameBinding>> 
     (assignment
         left: (_) @binding_target)
 
+    (augmented_assignment
+        left: (_) @binding_target)
+
+    (case_pattern
+        (dotted_name . (identifier) @binding_target .))
+
+    (keyword_pattern
+        (dotted_name . (identifier) @binding_target .))
+
+    (case_pattern
+        (as_pattern (identifier) @binding_target .))
+
+    (splat_pattern
+        (identifier) @binding_target)
+
     (for_statement
         left: (_) @binding_target)
 
@@ -5163,6 +5202,164 @@ fn resolve_name_binding_for_identifier(
     }
 
     Ok(None)
+}
+
+/// Reads the values bindings give names, without following calls or attributes.
+struct NameValues<'a, 'tree> {
+    root: Node<'tree>,
+    source: &'a str,
+    bindings: &'a HashMap<(ScopeKey, &'a str), Vec<&'a NameBinding>>,
+    scope_directives: &'a [ScopeDirective],
+    /// What an expression calls where it is, as an interpolation's `import_target`.
+    import_target: &'a dyn Fn(Node) -> Result<Option<String>>,
+}
+
+/// The values an expression may evaluate to, `None` when one is not known.
+type Bound = Option<Vec<BoundValue>>;
+
+impl NameValues<'_, '_> {
+    /// The values `expression` may evaluate to: those of a name, of either branch of a
+    /// conditional expression, else the expression.
+    fn of_expression(&self, expression: Node, visiting: &mut HashSet<usize>) -> Result<Bound> {
+        match expression.kind() {
+            "identifier" => self.of_name(expression, visiting),
+            "parenthesized_expression" => self.of_all([expression.named_child(0)], visiting),
+            "conditional_expression" => {
+                let branches = [expression.named_child(0), expression.named_child(2)];
+                self.of_all(branches, visiting)
+            }
+            _ => Ok(Some(vec![BoundValue::Expression {
+                expression: expression.utf8_text(self.source.as_bytes())?.to_string(),
+                import_target: (self.import_target)(expression)?,
+            }])),
+        }
+    }
+
+    fn of_all<'t>(
+        &self,
+        expressions: impl IntoIterator<Item = Option<Node<'t>>>,
+        visiting: &mut HashSet<usize>,
+    ) -> Result<Bound> {
+        let mut values = Vec::new();
+        for expression in expressions {
+            let Some(bound) = expression.map_or(Ok(None), |e| self.of_expression(e, visiting))?
+            else {
+                return Ok(None);
+            };
+            values.extend(bound);
+        }
+        Ok(Some(values))
+    }
+
+    /// The values of every binding of the name in the scope that resolves it, wherever the
+    /// binding is in that scope. `global`, `nonlocal`, a comprehension or an `except`
+    /// clause may rebind the name elsewhere, and no scope binds a builtin.
+    fn of_name(&self, identifier: Node, visiting: &mut HashSet<usize>) -> Result<Bound> {
+        let name = identifier.utf8_text(self.source.as_bytes())?;
+        if self
+            .scope_directives
+            .iter()
+            .any(|directive| directive.name == name)
+            || comprehension_target_shadows_identifier(identifier, self.source)?
+            || except_alias_shadows_identifier(identifier, self.source)?
+        {
+            return Ok(None);
+        }
+        let Some(bindings) = filtered_scope_chain(identifier, name, self.scope_directives)
+            .into_iter()
+            .find_map(|scope| self.bindings.get(&(scope, name)))
+        else {
+            return Ok(None);
+        };
+        let mut values = Vec::new();
+        for binding in bindings {
+            let start = binding.binding_start;
+            if binding.kind != NameBindingKind::Value || !visiting.insert(start) {
+                return Ok(None);
+            }
+            let target = self
+                .root
+                .descendant_for_byte_range(start, start + name.len());
+            let Some((target, parent)) = target.and_then(|target| Some((target, target.parent()?)))
+            else {
+                return Ok(None);
+            };
+            let bound = self.of_binding(target, parent, visiting)?;
+            visiting.remove(&start);
+            let Some(bound) = bound else {
+                return Ok(None);
+            };
+            values.extend(bound);
+        }
+        Ok(Some(values))
+    }
+
+    /// The values a binding gives `target`: a builtin scalar its annotation declares, the
+    /// expression assigned to it, or each item of the display a `for` loop walks.
+    fn of_binding(
+        &self,
+        target: Node,
+        parent: Node,
+        visiting: &mut HashSet<usize>,
+    ) -> Result<Bound> {
+        if let Some(annotation) = parent.child_by_field_name("type")
+            && matches!(
+                parent.kind(),
+                "assignment" | "typed_parameter" | "typed_default_parameter"
+            )
+            && let Some(optional) = scalar_annotation(&parse_type_expr(
+                annotation.utf8_text(self.source.as_bytes())?,
+            ))
+        {
+            return Ok(Some(vec![BoundValue::Scalar { optional }]));
+        }
+        let is_target = |field| parent.child_by_field_name(field) == Some(target);
+        match parent.kind() {
+            "assignment" if is_target("left") => {
+                self.of_all([parent.child_by_field_name("right")], visiting)
+            }
+            "named_expression" => self.of_all([parent.child_by_field_name("value")], visiting),
+            "for_statement" if is_target("left") => match parent.child_by_field_name("right") {
+                Some(items) if matches!(items.kind(), "list" | "tuple" | "set") => {
+                    let mut cursor = items.walk();
+                    let items = items
+                        .named_children(&mut cursor)
+                        .map(Some)
+                        .collect::<Vec<_>>();
+                    self.of_all(items, visiting)
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+}
+
+/// Whether every value `annotation` allows is a builtin scalar or `None`: `Some(true)` when
+/// `None` is one of them.
+fn scalar_annotation(annotation: &TypeExpr) -> Option<bool> {
+    let all = |types: &[TypeExpr]| {
+        types.iter().try_fold(false, |optional, member| {
+            Some(optional | scalar_annotation(member)?)
+        })
+    };
+    match annotation {
+        TypeExpr::NoneLiteral => Some(true),
+        TypeExpr::Name(name) => matches!(
+            canonical_special_name(&name.as_string())?,
+            "bool" | "int" | "float" | "str"
+        )
+        .then_some(false),
+        TypeExpr::Union(members) => all(members),
+        TypeExpr::Generic { base, args } => match canonical_special_name(&base.as_string())? {
+            "Optional" => all(args).map(|_| true),
+            "Union" => all(args),
+            "Annotated" => scalar_annotation(args.first()?),
+            "Literal" => Some(args.contains(&TypeExpr::NoneLiteral)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn resolve_import_target_for_identifier(
@@ -5963,6 +6160,25 @@ pub struct InterpolationInfo {
     /// `{func.count(x)}` after `from sqlalchemy import func`. The name is the callee of the
     /// call the expression starts with, else the expression when it is a name.
     pub import_target: Option<String>,
+    /// In a SQL template, what the name the interpolation is may hold: a value for each
+    /// binding of the name in the scope that resolves it, wherever the binding is there.
+    /// `None` when the expression is not a name, or a binding's value is not known, such as
+    /// an unannotated parameter's or an import's.
+    pub bound_values: Option<Vec<BoundValue>>,
+}
+
+/// A value a binding gives a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundValue {
+    /// The expression assigned to the name, such as `10` in `n = 10`, with what it calls,
+    /// as [`InterpolationInfo::import_target`] is for an interpolation.
+    Expression {
+        expression: String,
+        import_target: Option<String>,
+    },
+    /// A builtin scalar the annotation declares, such as `user_id: int`; `optional` when
+    /// it also allows `None`.
+    Scalar { optional: bool },
 }
 
 impl TemplateStringInfo {
@@ -6691,6 +6907,33 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn scalar_annotations_allow_only_builtin_scalars_and_none() {
+        for (annotation, scalar) in [
+            ("int", Some(false)),
+            ("builtins.str", Some(false)),
+            ("str | None", Some(true)),
+            ("Optional[int]", Some(true)),
+            ("typing.Optional[int]", Some(true)),
+            ("Union[int, str]", Some(false)),
+            ("Annotated[int, 'id']", Some(false)),
+            ("Literal['ASC', 'DESC']", Some(false)),
+            ("Literal[None, 1]", Some(true)),
+            ("None", Some(true)),
+            ("list[int]", None),
+            ("int | list[int]", None),
+            ("UserId", None),
+            ("Any", None),
+            ("object", None),
+        ] {
+            assert_eq!(
+                scalar_annotation(&parse_type_expr(annotation)),
+                scalar,
+                "{annotation}"
+            );
+        }
+    }
+
     fn parser_test_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -6995,6 +7238,7 @@ html = t"""
                 },
                 interpolation_index: 0,
                 import_target: None,
+                bound_values: None,
             }),
             TemplatePart::Static(StaticTextSegment {
                 text: "<span>".to_string(),
@@ -7066,6 +7310,7 @@ html = t"""
                 },
                 interpolation_index: 0,
                 import_target: None,
+                bound_values: None,
             }),
             TemplatePart::Static(StaticTextSegment {
                 text: "<span>".to_string(),
@@ -7136,6 +7381,7 @@ html = t"""
                     },
                     interpolation_index: 0,
                     import_target: None,
+                    bound_values: None,
                 }),
                 TemplatePart::Static(StaticTextSegment {
                     text: String::new(),
@@ -7155,6 +7401,7 @@ html = t"""
                     },
                     interpolation_index: 1,
                     import_target: None,
+                    bound_values: None,
                 }),
             ],
             flags: TemplateStringFlags::default(),
@@ -7209,6 +7456,7 @@ html = t"""
                     },
                     interpolation_index: 0,
                     import_target: None,
+                    bound_values: None,
                 }),
             ],
             flags: TemplateStringFlags::default(),

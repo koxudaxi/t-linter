@@ -69,7 +69,10 @@ pub(super) fn findings<'a>(
             findings.push(Finding::FormatSpec(interpolation, spec));
         }
 
-        if let Some(target) = resolve_expression_target(interpolation) {
+        if let Some(target) = resolve_expression_target(
+            &interpolation.expression,
+            interpolation.import_target.as_deref(),
+        ) {
             findings.push(Finding::ExpressionTarget(interpolation, target));
         }
 
@@ -138,20 +141,19 @@ pub(super) fn in_token_rule(token: EnclosingToken) -> &'static str {
     }
 }
 
-/// What the interpolation calls: the import target its callee refers to where the template
-/// is, else the callee as written; `string.templatelib.Template` for a nested t-string.
-pub(super) fn resolve_expression_target(interpolation: &InterpolationInfo) -> Option<String> {
-    let expression = interpolation.expression.trim();
+/// What an expression calls: `import_target`, the import target its callee refers to where
+/// the expression is, else the callee as written; `string.templatelib.Template` for a nested
+/// t-string.
+pub(super) fn resolve_expression_target(
+    expression: &str,
+    import_target: Option<&str>,
+) -> Option<String> {
+    let expression = expression.trim();
     if is_nested_template_literal(expression) {
         return Some("string.templatelib.Template".to_string());
     }
     let callee = expression.split_once('(')?.0.trim();
-    Some(
-        interpolation
-            .import_target
-            .clone()
-            .unwrap_or_else(|| callee.to_string()),
-    )
+    Some(import_target.unwrap_or(callee).to_string())
 }
 
 /// How the module can write `path`, a library name that importing the library makes
