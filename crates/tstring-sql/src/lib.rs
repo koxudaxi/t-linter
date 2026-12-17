@@ -10,7 +10,7 @@ use std::fmt;
 use std::ops::ControlFlow;
 use std::str::FromStr;
 
-use sqlparser::ast::{Expr, InTarget, Spanned, Visit, visit_expressions};
+use sqlparser::ast::{Expr, Ident, InTarget, Spanned, Statement, Visit, Visitor};
 use sqlparser::dialect::{
     AnsiDialect, BigQueryDialect, ClickHouseDialect, DatabricksDialect, Dialect, DuckDbDialect,
     GenericDialect, HiveDialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect,
@@ -137,6 +137,24 @@ impl SqlDialect {
             Self::PostgreSql | Self::Redshift => format!("${ordinal}"),
             _ => "?".to_string(),
         }
+    }
+
+    /// Whether a single-quoted string may be an object name, which `sqlparser` takes in
+    /// every dialect, as in `DROP TABLE 'users'`.
+    ///
+    /// PostgreSQL takes a string only where its grammar takes one token, such as an enum
+    /// label or `LANGUAGE 'plpgsql'`, never as a name that may be qualified. SQLite takes a
+    /// string wherever it takes a name, DuckDB reads `FROM 'data.csv'` as a file, and MySQL
+    /// takes a string as a collation, character set or user name, which `sqlparser` reads as
+    /// an object name; the generic dialect is any of them.
+    fn takes_string_object_names(self) -> bool {
+        self != Self::PostgreSql
+    }
+
+    /// Whether the dialect takes PostgreSQL's `DO`, which `sqlparser` 0.64 lacks and later
+    /// releases parse in the PostgreSQL dialect only.
+    fn takes_do(self) -> bool {
+        self == Self::PostgreSql
     }
 }
 
@@ -580,6 +598,7 @@ fn stand_in_name_prefix(template: &TemplateInput) -> String {
 
 /// The SQL a template becomes, and where each segment of the template lies in it.
 struct RenderedSql<'a> {
+    dialect: SqlDialect,
     text: String,
     /// Character offset of each line start; `sqlparser` locations count characters.
     line_starts: Vec<usize>,
@@ -691,6 +710,7 @@ impl<'a> RenderedSql<'a> {
             )
             .collect();
         Self {
+            dialect,
             text,
             line_starts,
             char_len,
@@ -721,32 +741,75 @@ impl<'a> RenderedSql<'a> {
             Grammar::After(host) => host.tokens(dialect),
             _ => Vec::new(),
         };
-        let mut parser = Parser::new(dialect)
-            .with_tokens_with_locations(host.into_iter().chain(tokens).collect());
+        let tokens = host.into_iter().chain(tokens).collect::<Vec<_>>();
         // A clause counts as one statement.
         let parsed = match grammar {
-            Grammar::Statements | Grammar::After(_) => parser
-                .parse_statements()
-                .map(|statements| self.parsed(statements.len(), &statements, &significant_spans)),
-            Grammar::Expressions => parser
-                .parse_comma_separated(Parser::parse_expr)
-                .map(|clause| self.parsed(1, &clause, &significant_spans)),
-            Grammar::OrderByItems => parser
-                .parse_comma_separated(Parser::parse_order_by_expr)
-                .map(|clause| self.parsed(1, &clause, &significant_spans)),
-            Grammar::FromItems => parser
-                .parse_comma_separated(Parser::parse_table_and_joins)
-                .map(|clause| self.parsed(1, &clause, &significant_spans)),
-        }
-        .and_then(|parsed| parser.expect_token(&Token::EOF).map(|_| parsed));
-        let error = match parsed {
-            Ok(parsed) => {
-                return Ok(Some(ParsedSql {
-                    enclosing_tokens,
-                    ..parsed
-                }));
+            Grammar::Statements | Grammar::After(_) => self.parse_tokens(
+                dialect,
+                tokens,
+                &significant_spans,
+                |parser| parse_statements(parser, self.dialect),
+                Vec::len,
+            ),
+            Grammar::Expressions => self.parse_tokens(
+                dialect,
+                tokens,
+                &significant_spans,
+                |parser| parser.parse_comma_separated(Parser::parse_expr),
+                |_| 1,
+            ),
+            Grammar::OrderByItems => self.parse_tokens(
+                dialect,
+                tokens,
+                &significant_spans,
+                |parser| parser.parse_comma_separated(Parser::parse_order_by_expr),
+                |_| 1,
+            ),
+            Grammar::FromItems => self.parse_tokens(
+                dialect,
+                tokens,
+                &significant_spans,
+                |parser| parser.parse_comma_separated(Parser::parse_table_and_joins),
+                |_| 1,
+            ),
+        };
+        parsed.map(|parsed| {
+            parsed.map(|parsed| ParsedSql {
+                enclosing_tokens,
+                ..parsed
+            })
+        })
+    }
+
+    /// Parses `tokens` to their end with `parse`, which returns the statements or the
+    /// clause items that `count` counts as statements.
+    fn parse_tokens<'d, T: Visit>(
+        &self,
+        dialect: &'d dyn Dialect,
+        tokens: Vec<TokenWithSpan>,
+        significant_spans: &[Span],
+        parse: impl Fn(&mut Parser<'d>) -> Result<T, ParserError>,
+        count: impl FnOnce(&T) -> usize,
+    ) -> Result<Option<ParsedSql>, ParseFailure> {
+        let parse_all = |tokens: Vec<TokenWithSpan>| {
+            let mut parser = Parser::new(dialect).with_tokens_with_locations(tokens);
+            let ast =
+                parse(&mut parser).and_then(|ast| parser.expect_token(&Token::EOF).map(|_| ast));
+            (parser, ast)
+        };
+        let (parser, error) = match parse_all(tokens) {
+            (parser, Ok(ast)) => {
+                let (parsed, string_identifiers) =
+                    self.parsed(count(&ast), &ast, significant_spans);
+                let tokens = parser.into_tokens();
+                return match self.string_object_name(&string_identifiers, &tokens, |tokens| {
+                    parse_all(tokens).1.is_ok()
+                }) {
+                    Some(failure) => Err(failure),
+                    None => Ok(Some(parsed)),
+                };
             }
-            Err(error) => error,
+            (parser, Err(error)) => (parser, error),
         };
         let (message, location) = match error {
             ParserError::TokenizerError(message) | ParserError::ParserError(message) => {
@@ -755,7 +818,7 @@ impl<'a> RenderedSql<'a> {
             ParserError::RecursionLimitExceeded => return Ok(None),
         };
         let range = match location {
-            Some(location) => Some(self.location_range(location, &significant_spans)),
+            Some(location) => Some(self.location_range(location, significant_spans)),
             None => {
                 // The token the parser stopped at, or the end of the SQL when it ran out.
                 let span = parser.peek_token_ref().span;
@@ -769,18 +832,62 @@ impl<'a> RenderedSql<'a> {
         Err(ParseFailure { message, range })
     }
 
-    /// What `ast`, the parse of the SQL, shows.
-    fn parsed(&self, statement_count: usize, ast: &impl Visit, token_spans: &[Span]) -> ParsedSql {
-        let mut in_operands = BTreeMap::new();
-        let _ = visit_expressions(ast, |expr| {
-            in_operands.extend(self.in_operand(expr, token_spans));
-            ControlFlow::<()>::Continue(())
-        });
-        ParsedSql {
-            statement_count,
-            in_operands,
-            ..ParsedSql::default()
+    /// The failure of SQL that `sqlparser` reads with a single-quoted string as an object
+    /// name, such as `DROP TABLE 'users'`, in a dialect that takes no string there: a
+    /// string of `string_identifiers`, the identifiers the parse read from strings, where
+    /// the parser also takes the string as the first part of a qualified name,
+    /// `'users'.part`, as it does in object names and not in the one-token names a grammar
+    /// may write as strings, such as enum labels. `parses` tells whether tokens parse as
+    /// the SQL did.
+    fn string_object_name(
+        &self,
+        string_identifiers: &[Span],
+        tokens: &[TokenWithSpan],
+        parses: impl Fn(Vec<TokenWithSpan>) -> bool,
+    ) -> Option<ParseFailure> {
+        if self.dialect.takes_string_object_names() {
+            return None;
         }
+        let (_, token) = tokens.iter().enumerate().find(|(at, token)| {
+            matches!(token.token, Token::SingleQuotedString(_))
+                && string_identifiers.contains(&token.span)
+                && parses(
+                    [
+                        &tokens[..=*at],
+                        &[Token::Period, Token::make_word("t_linter_part", None)]
+                            .map(TokenWithSpan::wrap),
+                        &tokens[at + 1..],
+                    ]
+                    .concat(),
+                )
+        })?;
+        Some(ParseFailure {
+            message: format!("Expected: identifier, found: {}", token.token),
+            range: Some(self.span_range(token.span)),
+        })
+    }
+
+    /// What `ast`, the parse of the SQL, shows, and the spans of the identifiers in it that
+    /// `sqlparser` read from single-quoted strings.
+    fn parsed(
+        &self,
+        statement_count: usize,
+        ast: &impl Visit,
+        token_spans: &[Span],
+    ) -> (ParsedSql, Vec<Span>) {
+        let mut walk = AstWalk {
+            sql: self,
+            token_spans,
+            in_operands: BTreeMap::new(),
+            string_identifiers: Vec::new(),
+        };
+        let _ = ast.visit(&mut walk);
+        let parsed = ParsedSql {
+            statement_count,
+            in_operands: walk.in_operands,
+            ..ParsedSql::default()
+        };
+        (parsed, walk.string_identifiers)
     }
 
     /// The interpolation that is on its own the right side of `expr`, an `IN` predicate:
@@ -1055,6 +1162,31 @@ impl<'a> RenderedSql<'a> {
     }
 }
 
+/// One walk over the parse of `sql`, for what [`RenderedSql::parsed`] returns.
+struct AstWalk<'s, 'a> {
+    sql: &'s RenderedSql<'a>,
+    token_spans: &'s [Span],
+    in_operands: BTreeMap<usize, InOperand>,
+    string_identifiers: Vec<Span>,
+}
+
+impl Visitor for AstWalk<'_, '_> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+        self.in_operands
+            .extend(self.sql.in_operand(expr, self.token_spans));
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_ident(&mut self, ident: &Ident) -> ControlFlow<Self::Break> {
+        if ident.quote_style == Some('\'') {
+            self.string_identifiers.push(ident.span);
+        }
+        ControlFlow::Continue(())
+    }
+}
+
 /// Whether `expr` is one stand-in of `sql`, in grouping parentheses or not. `sqlparser`
 /// gives an operator or a cast the span of its operand, and a call the span of its name, so
 /// the span alone does not show it: a call is one when it is a call stand-in, not `{f}()`.
@@ -1074,6 +1206,61 @@ fn next_token(token_index: usize) -> SourcePosition {
         token_index: token_index + 1,
         offset: 0,
     }
+}
+
+/// The statements of the SQL, as [`Parser::parse_statements`] parses them, with `None` for
+/// each `DO` in a dialect that takes it.
+fn parse_statements(
+    parser: &mut Parser<'_>,
+    dialect: SqlDialect,
+) -> Result<Vec<Option<Statement>>, ParserError> {
+    let mut statements = Vec::new();
+    let mut delimited = true;
+    loop {
+        while parser.consume_token(&Token::SemiColon) {
+            delimited = true;
+        }
+        match &parser.peek_token_ref().token {
+            Token::EOF => break,
+            Token::Word(word) if !delimited && word.keyword == Keyword::END => break,
+            _ if !delimited => {
+                return parser.expected_ref("end of statement", parser.peek_token_ref());
+            }
+            _ => {}
+        }
+        statements.push(if dialect.takes_do() && parser.parse_keyword(Keyword::DO) {
+            parse_do_options(parser)?;
+            None
+        } else {
+            Some(parser.parse_statement()?)
+        });
+        delimited = false;
+    }
+    Ok(statements)
+}
+
+/// The options of PostgreSQL's `DO` after the keyword: the code, a string, and `LANGUAGE`
+/// with a name or a string, in any order, at least one.
+fn parse_do_options(parser: &mut Parser<'_>) -> Result<(), ParserError> {
+    for options in 0.. {
+        let language = parser.parse_keyword(Keyword::LANGUAGE);
+        match parser.peek_token_ref().token {
+            Token::SingleQuotedString(_)
+            | Token::DollarQuotedString(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_) => {
+                parser.next_token();
+            }
+            _ if language => {
+                parser.parse_identifier()?;
+            }
+            _ if options == 0 => {
+                return parser.expected_ref("string literal", parser.peek_token_ref());
+            }
+            _ => break,
+        }
+    }
+    Ok(())
 }
 
 /// Splits `sqlparser`'s ` at Line: L, Column: C` suffix off a message.
@@ -1498,6 +1685,158 @@ mod tests {
         assert!(
             message.ends_with("{extra:l}, which is passed as a literal"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn postgresql_object_names_are_never_strings() {
+        for sql in [
+            "SELECT * FROM public.'users'",
+            "SELECT * FROM t JOIN 'u' ON true",
+            "INSERT INTO users ('id') VALUES (1)",
+            "UPDATE users SET 'id' = 1",
+            "ALTER TABLE users RENAME TO 'u2'",
+            "CREATE INDEX 'i' ON users (id)",
+            "GRANT SELECT ON users TO 'bob'",
+            "CREATE TYPE 'mood' AS ENUM ('sad')",
+            "SELECT users.'id' FROM users",
+        ] {
+            let (message, _) = error(&[T(sql)], SqlDialect::PostgreSql, &[]);
+            assert!(
+                message.starts_with("Expected: identifier, found: '"),
+                "{sql}: {message}"
+            );
+        }
+        let (message, span) = error(&[T("DROP TABLE 'users'")], SqlDialect::PostgreSql, &[]);
+        assert_eq!(message, "Expected: identifier, found: 'users'");
+        assert_eq!(span, SourceSpan::between(position(0, 11), position(0, 18)));
+        let (message, span) = error(
+            &[T("DROP TABLE "), S("{table:l}")],
+            SqlDialect::PostgreSql,
+            &[SlotKind::Literal],
+        );
+        assert_eq!(
+            message,
+            "Expected: identifier, found: {table:l}, which is passed as a literal"
+        );
+        assert_eq!(span, SourceSpan::between(position(1, 0), position(2, 0)));
+        let (message, _) = clause_error(&[T("JOIN 'u' ON true")], SqlDialect::PostgreSql, &[]);
+        assert_eq!(message, "Expected: identifier, found: 'u'");
+
+        // PostgreSQL takes a string as one token where `sqlparser` reads an identifier.
+        for sql in [
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
+            "ALTER TYPE mood ADD VALUE 'happy' BEFORE 'ok'",
+            "ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE 'sql' RETURN 1",
+            "COPY t TO STDOUT (FORMAT 'csv')",
+            "SET ROLE 'admin'",
+            "SET SESSION AUTHORIZATION 'bob'",
+            "SET NAMES 'UTF8'",
+            "CREATE EXTENSION hstore VERSION '1.4'",
+            "SELECT EXTRACT('year' FROM now())",
+            "CREATE SERVER s TYPE 'x' VERSION '1' FOREIGN DATA WRAPPER w OPTIONS (host 'h')",
+            "CREATE FOREIGN TABLE ft (a int OPTIONS (column_name 'x')) SERVER s",
+            "CREATE USER MAPPING FOR u SERVER s OPTIONS (user 'x')",
+            "LOAD 'plugin'",
+        ] {
+            assert_eq!(
+                check(&[T(sql)], SqlDialect::PostgreSql, &[]),
+                Ok(Some(1)),
+                "{sql}"
+            );
+        }
+        assert_eq!(
+            check(
+                &[T("ALTER TYPE mood ADD VALUE "), S("{label:l}")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Literal]
+            ),
+            Ok(Some(1))
+        );
+
+        // Other dialects take a string as a name somewhere `sqlparser` reads an object name.
+        for (sql, dialect) in [
+            ("DROP TABLE 'users'", SqlDialect::Sqlite),
+            ("DROP TABLE 'users'", SqlDialect::Generic),
+            ("SELECT * FROM 'data.csv'", SqlDialect::DuckDb),
+            ("SELECT 'a' COLLATE 'utf8mb4_bin'", SqlDialect::MySql),
+        ] {
+            assert_eq!(check(&[T(sql)], dialect, &[]), Ok(Some(1)), "{dialect}");
+        }
+    }
+
+    #[test]
+    fn postgresql_do_blocks_are_statements() {
+        for (sql, count) in [
+            ("DO $$ BEGIN RAISE NOTICE 'hi'; END $$", 1),
+            ("DO $body$ BEGIN PERFORM $$x$$; END $body$;", 1),
+            ("DO LANGUAGE plpgsql $$ BEGIN NULL; END $$", 1),
+            ("DO $$ BEGIN NULL; END $$ LANGUAGE plpgsql", 1),
+            ("DO LANGUAGE 'plpgsql' 'BEGIN RAISE NOTICE ''hi''; END'", 1),
+            ("DO E'BEGIN NULL; END'", 1),
+            ("DO $$ BEGIN NULL; END $$; SELECT 1", 2),
+            (
+                "SELECT 1;\nDO $$ BEGIN NULL; END $$;\nDO $$ BEGIN NULL; END $$",
+                3,
+            ),
+        ] {
+            assert_eq!(
+                check(&[T(sql)], SqlDialect::PostgreSql, &[]),
+                Ok(Some(count)),
+                "{sql}"
+            );
+        }
+        for (sql, message) in [
+            ("DO", "Expected: string literal, found: EOF"),
+            ("DO 1", "Expected: string literal, found: 1"),
+            (
+                "DO $$ BEGIN NULL; END $$ SELECT 1",
+                "Expected: end of statement, found: SELECT",
+            ),
+            (
+                "DO $$ BEGIN NULL; END $$ LANGUAGE",
+                "Expected: identifier, found: EOF",
+            ),
+        ] {
+            assert_eq!(
+                error(&[T(sql)], SqlDialect::PostgreSql, &[]).0,
+                message,
+                "{sql}"
+            );
+        }
+        // Later `sqlparser` releases take `DO` in the PostgreSQL dialect only.
+        let (message, _) = error(&[T("DO $$ BEGIN NULL; END $$")], SqlDialect::Generic, &[]);
+        assert_eq!(message, "Expected: an SQL statement, found: DO");
+
+        // The code is a string: an interpolation in it is part of the string.
+        let code = [T("DO "), S("{code}")];
+        assert_eq!(
+            check(&code, SqlDialect::PostgreSql, &[SlotKind::Literal]),
+            Ok(Some(1))
+        );
+        let (message, _) = error(&code, SqlDialect::PostgreSql, &[SlotKind::Value]);
+        assert_eq!(
+            message,
+            "Expected: string literal, found: {code}, which is passed as a value"
+        );
+        let parsed = check_template_with_slots(
+            &template(&[
+                T("DO $$ BEGIN PERFORM "),
+                S("{x}"),
+                T("; END $$; SELECT "),
+                S("{y}"),
+            ]),
+            SqlDialect::PostgreSql,
+            &[SlotKind::Value, SlotKind::Value],
+            SqlShape::Statement,
+        );
+        assert_eq!(
+            parsed.map(|parsed| parsed.map(|parsed| (
+                parsed.statement_count,
+                parsed.enclosing_tokens.into_iter().collect::<Vec<_>>()
+            ))),
+            Ok(Some((2, vec![(0, EnclosingToken::DollarQuotedString)])))
         );
     }
 

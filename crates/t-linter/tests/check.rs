@@ -1286,6 +1286,127 @@ sql.as_string(t"CREATE FUNCTION f() RETURNS text AS $$ SELECT {name} $$ LANGUAGE
     let _ = fs::remove_dir_all(dir);
 }
 
+/// psycopg writes a str literal as a string in single quotes, which PostgreSQL takes as
+/// an enum label or `LANGUAGE` name but never as an object name.
+#[test]
+fn check_psycopg_literal_in_an_object_name_position_reports_the_interpolation() {
+    let dir = test_dir("psycopg-sql-literal-as-name");
+    let lines = [
+        r#"sql.as_string(t"DROP TABLE {table}")"#,
+        r#"conn.execute(t"SELECT * FROM {table:l} WHERE id = 1")"#,
+        r#"conn.execute(t"INSERT INTO 'users' (id) VALUES ({uid})")"#,
+        r#"conn.execute(t"DROP TABLE {table:i}")"#,
+        r#"sql.as_string(t"ALTER TYPE mood ADD VALUE {label}")"#,
+        r#"conn.execute(t"CREATE TYPE mood AS ENUM ({sad:l}, 'ok')")"#,
+    ];
+    write_file(
+        &dir.join("query.py"),
+        &format!(
+            "import psycopg\nfrom psycopg import sql\n\nconn = psycopg.connect(\"dbname=app\")\n{}\n",
+            lines.join("\n")
+        ),
+    );
+    let column =
+        |line: usize, text: &str| u64::try_from(lines[line].find(text).unwrap() + 1).unwrap();
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["start_column"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["message"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                5,
+                column(0, "{table}"),
+                "embedded-parse-error",
+                "Expected: identifier, found: {table}, which is passed as a literal"
+            ),
+            (
+                6,
+                column(1, "{table:l}"),
+                "embedded-parse-error",
+                "Expected: identifier, found: {table:l}, which is passed as a literal"
+            ),
+            (
+                7,
+                column(2, "'users'"),
+                "embedded-parse-error",
+                "Expected: identifier, found: 'users'"
+            ),
+        ],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_psycopg_do_blocks_parse_as_statements() {
+    let dir = test_dir("psycopg-sql-do");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import sql
+
+conn = psycopg.connect("dbname=app")
+conn.execute(t"DO $$ BEGIN RAISE NOTICE 'hi'; END $$")
+conn.execute(t"DO LANGUAGE plpgsql $$ BEGIN PERFORM {n}; END $$")
+sql.as_string(t"DO $$ BEGIN PERFORM {n}; END $$ LANGUAGE plpgsql")
+sql.as_string(t"DO {code}")
+conn.execute(t"DO $$ BEGIN NULL; END $$; SELECT {n}")
+conn.execute(t"DO $$ BEGIN NULL; END $$ SELECT 1")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (6, "sql-interpolation-in-quotes", "error"),
+            (9, "sql-multi-statement", "error"),
+            (10, "embedded-parse-error", "error"),
+        ],
+        "{stdout}"
+    );
+    assert_eq!(
+        json["diagnostics"][2]["message"],
+        "Expected: end of statement, found: SELECT"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn check_sql_dialect_config_selects_the_parser_dialect() {
     let cases = [
