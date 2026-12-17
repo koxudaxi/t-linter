@@ -24,7 +24,7 @@ jobs:
             runner: ubuntu-latest
           - os: linux
             target: aarch64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ubuntu-24.04-arm
           - os: macos
             target: aarch64-apple-darwin
             runner: macos-15
@@ -59,6 +59,7 @@ jobs:
         if: ${{ matrix.os == 'linux' }}
         uses: PyO3/maturin-action@v1
         with:
+          before-script-linux: dnf install -y clang-devel
           target: ${{ matrix.target }}
           args: --release --out dist --compatibility pypi -i python3.14
           sccache: "true"

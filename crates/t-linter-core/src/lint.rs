@@ -29,6 +29,8 @@ const RULE_TEMPLATE_SCHEMA_TYPE_SHAPE: &str = "template-schema-type-shape";
 const RULE_TEMPLATE_METADATA_CONFLICT: &str = "template-metadata-conflict";
 const RULE_TEMPLATE_METADATA_REDUNDANT_LANGUAGE: &str = "template-metadata-redundant-language";
 const RULE_BINDING_UNRESOLVED: &str = "binding-unresolved";
+#[cfg(feature = "sql")]
+const RULE_SQL_MISSPELT_KEYWORD: &str = "sql-misspelt-keyword";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -619,7 +621,14 @@ fn lint_sql_template(
     let library = crate::sql::library_for(sql_config, template);
     let (mut diagnostics, parsed) = match crate::sql::check_template(sql_config, template, library)
     {
-        Ok(parsed) => (Vec::new(), parsed),
+        Ok(parsed) => (
+            parsed
+                .iter()
+                .filter_map(|parsed| parsed.misspelt_keyword.as_ref())
+                .map(|misspelt| misspelt_keyword_diagnostic(path, template, misspelt))
+                .collect(),
+            parsed,
+        ),
         Err(error) => (
             backend_error_diagnostics(path, template, "sql", error),
             None,
@@ -636,6 +645,37 @@ fn lint_sql_template(
     }
     sort_and_dedup_diagnostics(&mut diagnostics);
     diagnostics
+}
+
+/// A warning for a word the database reads as a name, close to a keyword: the SQL runs,
+/// though not as the keyword would.
+#[cfg(feature = "sql")]
+fn misspelt_keyword_diagnostic(
+    path: &Path,
+    template: &TemplateStringInfo,
+    misspelt: &tstring_sql::MisspeltKeyword,
+) -> LintDiagnostic {
+    let location = template.backend_span_to_location(&misspelt.span);
+    LintDiagnostic {
+        rule: RULE_SQL_MISSPELT_KEYWORD.to_string(),
+        severity: LintSeverity::Warning,
+        language: Some("sql".to_string()),
+        message: format!(
+            "`{}` is close to the keyword `{}`, but {} reads it as a name here: the \
+             statement means something else or fails when it runs",
+            misspelt.word, misspelt.keyword, misspelt.database
+        ),
+        file: path.to_path_buf(),
+        start_line: location.start_line,
+        start_column: location.start_column,
+        end_line: location.end_line,
+        end_column: location.end_column,
+        expected_type: None,
+        found_type: None,
+        schema_pointer: None,
+        source_of_truth: None,
+        suggested_edits: Vec::new(),
+    }
 }
 
 fn lint_backend_template(

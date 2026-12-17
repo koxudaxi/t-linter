@@ -10,6 +10,7 @@ use std::fmt;
 use std::ops::ControlFlow;
 use std::str::FromStr;
 
+use sqlite3_parser::FallibleIterator as _;
 use sqlparser::ast::{
     Expr, Ident, InTarget, Spanned, Statement, Value, ValueWithSpan, Visit, Visitor,
 };
@@ -149,6 +150,30 @@ impl SqlDialect {
         self != Self::PostgreSql
     }
 
+    /// The database's own grammar, which judges SQL that `sqlparser` rejects: SQLite's,
+    /// which `sqlite3-parser` generates from SQLite's Lemon grammar, and PostgreSQL's,
+    /// which `pg_query` builds from the PostgreSQL server's source.
+    fn exact_grammar(self) -> Option<ExactGrammar> {
+        match self {
+            Self::Sqlite => Some(ExactGrammar {
+                database: "SQLite",
+                parse: parse_sqlite,
+                // The guard of SQLite's lexer, as the lookup takes words of two bytes or more.
+                is_keyword: |word| {
+                    word.len() >= 2
+                        && word.is_ascii()
+                        && sqlite3_parser::dialect::keyword_token(word.as_bytes()).is_some()
+                },
+            }),
+            Self::PostgreSql => Some(ExactGrammar {
+                database: "PostgreSQL",
+                parse: parse_postgresql,
+                is_keyword: is_postgresql_keyword,
+            }),
+            _ => None,
+        }
+    }
+
     /// Whether the dialect takes PostgreSQL's `DO`, which `sqlparser` 0.64 lacks and later
     /// releases parse in the PostgreSQL dialect only.
     fn takes_do(self) -> bool {
@@ -219,6 +244,14 @@ impl SlotKind {
     /// The tokens the interpolation may become, tried in order: a template is reported
     /// only when the SQL rejects every one of them where the interpolation is. Nothing
     /// comes last: a slot is tried as nothing only where the SQL rejects it.
+    /// Whether the interpolation is passed as a value, which may also be written as a literal.
+    fn is_value(self) -> bool {
+        matches!(
+            self,
+            Self::Value | Self::ValueOrNumber | Self::ValueOrString | Self::ValueOrLiteral
+        )
+    }
+
     fn stand_ins(self) -> &'static [StandIn] {
         match self {
             Self::Value => &[StandIn::Parameter],
@@ -314,6 +347,22 @@ pub struct ParsedSql {
     /// The interpolations whose stand-in is a bound parameter where PostgreSQL takes a
     /// constant, by `interpolation_index`.
     pub constant_positions: BTreeMap<usize, ConstantPosition>,
+    /// A word close to a keyword that the database reads as a name where `sqlparser`
+    /// stopped, in SQL that only the database's own grammar takes.
+    pub misspelt_keyword: Option<MisspeltKeyword>,
+}
+
+/// A word of the template's text that the database reads as a name, close to one of its
+/// keywords, as `DEFUALT` is to `DEFAULT`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MisspeltKeyword {
+    /// The word as the template writes it.
+    pub word: String,
+    /// The keyword, in upper case.
+    pub keyword: &'static str,
+    /// The database, as a message names it, such as `SQLite`.
+    pub database: &'static str,
+    pub span: SourceSpan,
 }
 
 /// Where a bound parameter stands that PostgreSQL takes only a constant in.
@@ -417,6 +466,13 @@ impl Grammar {
             Self::Before(tail) => first_token.is_some_and(|token| tail.completes(token)),
             _ => true,
         }
+    }
+
+    /// Whether the grammar parses statements, alone or around a clause's host or tail,
+    /// rather than the items of a clause, which a statement around them would let SQL
+    /// leave.
+    fn parses_statements(self) -> bool {
+        matches!(self, Self::Statements | Self::After(_) | Self::Before(_))
     }
 
     /// The kind a slot has in the grammar: an [`SlotKind::Element`] is one operand inside
@@ -597,7 +653,11 @@ enum StandIn {
 ///
 /// The SQL is valid when it follows one of the `shape`'s grammars; when it follows none,
 /// the error is the farthest one it has as a clause its first token starts, else the one
-/// it has as statements.
+/// it has as statements. `sqlparser` lacks parts of some databases' grammars, such as
+/// SQLite's `PRAGMA` values, so before an error is reported, the same tries run with the
+/// database's own grammar where one is at hand (`SqlDialect::exact_grammar`), in the
+/// grammars that parse statements: the SQL is valid when it accepts a rendering, and the
+/// parse shows its statement count, enclosing tokens and a misspelt keyword only.
 ///
 /// Returns what the parse shows, or `None` when the SQL cannot be checked: it does not
 /// parse but the template has a [`SlotKind::Fragment`] slot, which may supply any SQL, or
@@ -609,68 +669,64 @@ pub fn check_template_with_slots(
     shape: SqlShape,
 ) -> BackendResult<Option<ParsedSql>> {
     let parser_dialect = dialect.parser_dialect();
-    let name_prefix = stand_in_name_prefix(template);
+    let name_prefix = &stand_in_name_prefix(template);
+    let render = |grammar| {
+        move |choices: &HashMap<usize, usize>| {
+            RenderedSql::new(template, dialect, grammar, slots, name_prefix, choices)
+        }
+    };
     // No slot's first stand-in is a keyword, so stand-ins do not start a clause.
-    let first_token = RenderedSql::new(
-        template,
-        dialect,
-        Grammar::Statements,
-        slots,
-        &name_prefix,
-        &HashMap::new(),
-    )
-    .first_token(parser_dialect.as_ref());
-    let parse = |choices: &HashMap<usize, usize>, grammar| {
-        let sql = RenderedSql::new(template, dialect, grammar, slots, &name_prefix, choices);
-        let parsed = sql.parse(parser_dialect.as_ref(), grammar);
-        (sql, parsed)
+    let first_token =
+        render(Grammar::Statements)(&HashMap::new()).first_token(parser_dialect.as_ref());
+    let grammars = || {
+        shape
+            .grammars()
+            .iter()
+            .copied()
+            .filter(|grammar| grammar.fits_start(first_token.as_ref()))
     };
     // The failure to report: the farthest as a clause the first token starts, else as
     // statements.
-    let mut reported: Option<(RenderedSql<'_>, ParseFailure)> = None;
-    for grammar in shape
-        .grammars()
-        .iter()
-        .filter(|grammar| grammar.fits_start(first_token.as_ref()))
-    {
-        // The stand-in each interpolation holds in the rendering that got farthest, and the
-        // last one it has tried, by `interpolation_index`.
-        let mut choices = HashMap::new();
-        let mut tried = HashMap::new();
-        let mut best = match parse(&choices, *grammar) {
-            (_, Ok(parsed)) => return Ok(parsed),
-            (sql, Err(failure)) => (sql, failure),
+    let mut reported: Option<(Grammar, RenderedSql<'_>, ParseFailure)> = None;
+    for grammar in grammars() {
+        let (sql, failure) = match search(render(grammar), |sql| {
+            sql.parse(parser_dialect.as_ref(), grammar)
+        }) {
+            ControlFlow::Break(parsed) => return Ok(parsed),
+            ControlFlow::Continue(best) => best,
         };
-        // The interpolations the rendering that got farthest has failed at.
-        let mut rejected = best.0.slots_at(&best.1).collect::<HashSet<_>>();
-        while let Some(index) = best.0.slot_to_try(&best.1, &tried, &rejected) {
-            let choice = tried.entry(index).or_insert(0);
-            *choice += 1;
-            let mut next_choices = choices.clone();
-            next_choices.insert(index, *choice);
-            match parse(&next_choices, *grammar) {
-                (_, Ok(parsed)) => return Ok(parsed),
-                (sql, Err(failure)) if sql.progress(&failure) > best.0.progress(&best.1) => {
-                    rejected.extend(sql.slots_at(&failure));
-                    best = (sql, failure);
-                    choices = next_choices;
-                }
-                _ => {}
-            }
-        }
         match (grammar, &reported) {
-            (Grammar::After(_) | Grammar::Statements, None) => reported = Some(best),
-            (Grammar::After(_), Some((sql, failure)))
-                if best.0.progress(&best.1) > sql.progress(failure) =>
+            (Grammar::After(_) | Grammar::Statements, None) => {
+                reported = Some((grammar, sql, failure));
+            }
+            (Grammar::After(_), Some((_, best, best_failure)))
+                if sql.progress(&failure) > best.progress(best_failure) =>
             {
-                reported = Some(best);
+                reported = Some((grammar, sql, failure));
             }
             _ => {}
         }
     }
-    let (sql, failure) = reported.expect("every shape tries statements");
+    let (grammar, sql, failure) = reported.expect("every shape tries statements");
     if sql.has_fragment() {
         return Ok(None);
+    }
+    if let Some(exact) = dialect.exact_grammar() {
+        for exact_grammar in grammars().filter(|grammar| grammar.parses_statements()) {
+            if let ControlFlow::Break(parsed) = search_every(render(exact_grammar), |sql| {
+                sql.parse_exact(parser_dialect.as_ref(), exact_grammar, exact.parse)
+            }) {
+                return Ok(parsed.map(|parsed| ParsedSql {
+                    misspelt_keyword: sql.misspelt_keyword(
+                        parser_dialect.as_ref(),
+                        grammar,
+                        &failure,
+                        exact,
+                    ),
+                    ..parsed
+                }));
+            }
+        }
     }
     Err(sql.error(failure))
 }
@@ -691,6 +747,102 @@ fn joins_name(template: &TemplateInput, token_index: usize) -> bool {
             .chars()
             .next()
             .is_some_and(is_name_char)
+}
+
+/// Tries the renderings `render` makes of the template, by the stand-in each interpolation
+/// holds, until `parse` accepts one: every slot first holds its first stand-in, and where
+/// the SQL is rejected, [`RenderedSql::slot_to_try`] picks a slot to hold its next one. A
+/// try is kept when the SQL parses farther. Breaks with what `parse` returns for the
+/// rendering it accepts, else goes on with the first rendering that got farthest and its
+/// failure.
+fn search<'a>(
+    render: impl Fn(&HashMap<usize, usize>) -> RenderedSql<'a>,
+    parse: impl Fn(&RenderedSql<'a>) -> Result<Option<ParsedSql>, ParseFailure>,
+) -> ControlFlow<Option<ParsedSql>, (RenderedSql<'a>, ParseFailure)> {
+    // The stand-in each interpolation holds in the rendering that got farthest, and the
+    // last one it has tried, by `interpolation_index`.
+    let mut choices = HashMap::new();
+    let mut tried = HashMap::new();
+    let first = render(&choices);
+    let mut best = match parse(&first) {
+        Ok(parsed) => return ControlFlow::Break(parsed),
+        Err(failure) => (first, failure),
+    };
+    // The interpolations the rendering that got farthest has failed at.
+    let mut rejected = best.0.slots_at(&best.1).collect::<HashSet<_>>();
+    while let Some(index) = best.0.slot_to_try(&best.1, &tried, &rejected) {
+        let choice = tried.entry(index).or_insert(0);
+        *choice += 1;
+        let mut next_choices = choices.clone();
+        next_choices.insert(index, *choice);
+        let sql = render(&next_choices);
+        match parse(&sql) {
+            Ok(parsed) => return ControlFlow::Break(parsed),
+            Err(failure) if sql.progress(&failure) > best.0.progress(&best.1) => {
+                rejected.extend(sql.slots_at(&failure));
+                best = (sql, failure);
+                choices = next_choices;
+            }
+            Err(_) => {}
+        }
+    }
+    ControlFlow::Continue(best)
+}
+
+/// The renderings [`search_every`] tries at most.
+const EVERY_RENDERING: usize = 256;
+
+/// Tries [`search`]'s renderings, then every combination of the stand-ins the slots may
+/// hold but nothing, when there are at most [`EVERY_RENDERING`] of them, until `parse`
+/// accepts one. A database's parser may give no error position, as `pg_query` does not,
+/// and then no failure says which slot to try next: in `PASSWORD {pw:l} VALID UNTIL
+/// {expiry:l}` both slots must hold a string. A slot holds nothing only where [`search`]
+/// tries it, after the SQL fails at the slot.
+fn search_every<'a>(
+    render: impl Fn(&HashMap<usize, usize>) -> RenderedSql<'a>,
+    parse: impl Fn(&RenderedSql<'a>) -> Result<Option<ParsedSql>, ParseFailure>,
+) -> ControlFlow<Option<ParsedSql>> {
+    if let ControlFlow::Break(parsed) = search(&render, &parse) {
+        return ControlFlow::Break(parsed);
+    }
+    let counts = render(&HashMap::new())
+        .slots()
+        .map(|(_, slot)| {
+            let stand_ins = slot.kind.stand_ins().iter();
+            let count = stand_ins.take_while(|s| **s != StandIn::Nothing).count();
+            (slot.interpolation.interpolation_index, count)
+        })
+        .filter(|(_, count)| *count > 1)
+        .collect::<Vec<_>>();
+    let renderings = counts
+        .iter()
+        .try_fold(1usize, |product, (_, count)| product.checked_mul(*count));
+    if renderings.is_none_or(|renderings| renderings > EVERY_RENDERING) {
+        return ControlFlow::Continue(());
+    }
+    let mut choices = counts
+        .iter()
+        .map(|(index, _)| (*index, 0))
+        .collect::<HashMap<_, _>>();
+    loop {
+        if let Ok(parsed) = parse(&render(&choices)) {
+            return ControlFlow::Break(parsed);
+        }
+        // The next combination, counting with each slot as a digit.
+        let mut carried = true;
+        for (index, count) in &counts {
+            let choice = choices.entry(*index).or_insert(0);
+            *choice += 1;
+            if *choice < *count {
+                carried = false;
+                break;
+            }
+            *choice = 0;
+        }
+        if carried {
+            return ControlFlow::Continue(());
+        }
+    }
 }
 
 /// A prefix that no static text contains, so no stand-in name equals a name the template
@@ -731,6 +883,7 @@ struct RenderedSql<'a> {
 }
 
 /// One template segment in the rendered SQL, as a range of character offsets.
+#[derive(Clone)]
 struct Piece<'a> {
     start: usize,
     end: usize,
@@ -738,11 +891,14 @@ struct Piece<'a> {
     slot: Option<Slot<'a>>,
 }
 
+#[derive(Clone)]
 struct Slot<'a> {
     interpolation: &'a TemplateInterpolation,
     kind: SlotKind,
     /// The stand-in name, or `None` when the stand-in is not a name.
     name: Option<String>,
+    /// Whether the slot is written as the dialect's parameter, not glued to a name.
+    parameter: bool,
 }
 
 impl Slot<'_> {
@@ -786,7 +942,8 @@ impl<'a> RenderedSql<'a> {
                     let index = interpolation.interpolation_index;
                     let kind = grammar.slot_kind(slots.get(index).copied().unwrap_or_default());
                     let choice = choices.get(&index).copied().unwrap_or(0);
-                    let (stand_in, name) = match kind.stand_ins()[choice] {
+                    let chosen = kind.stand_ins()[choice];
+                    let (stand_in, name) = match chosen {
                         StandIn::Name => {
                             let name = format!("{name_prefix}_{index}_");
                             (name.clone(), Some(name))
@@ -819,10 +976,12 @@ impl<'a> RenderedSql<'a> {
                     };
                     text.push_str(&stand_in);
                     char_len += stand_in.chars().count();
+                    let parameter = chosen == StandIn::Parameter && name.is_none();
                     Some(Slot {
                         interpolation,
                         kind,
                         name,
+                        parameter,
                     })
                 }
             };
@@ -833,20 +992,47 @@ impl<'a> RenderedSql<'a> {
                 slot,
             });
         }
-        let line_starts = std::iter::once(0)
-            .chain(
-                text.chars()
-                    .enumerate()
-                    .filter(|(_, ch)| *ch == '\n')
-                    .map(|(offset, _)| offset + 1),
-            )
-            .collect();
         Self {
             dialect,
+            line_starts: line_starts(&text),
             text,
-            line_starts,
             char_len,
             pieces,
+        }
+    }
+
+    /// The SQL with `replacement` in place of the text from `start` to `end`, which is
+    /// static text.
+    fn replaced(&self, start: usize, end: usize, replacement: &str) -> Self {
+        let replacement_len = replacement.chars().count();
+        let moved = |offset: usize| {
+            if offset < end {
+                offset
+            } else {
+                offset - end + start + replacement_len
+            }
+        };
+        let text = self
+            .text
+            .chars()
+            .take(start)
+            .chain(replacement.chars())
+            .chain(self.text.chars().skip(end))
+            .collect::<String>();
+        Self {
+            dialect: self.dialect,
+            line_starts: line_starts(&text),
+            text,
+            char_len: moved(self.char_len),
+            pieces: self
+                .pieces
+                .iter()
+                .map(|piece| Piece {
+                    start: moved(piece.start),
+                    end: moved(piece.end),
+                    ..piece.clone()
+                })
+                .collect(),
         }
     }
 
@@ -916,6 +1102,74 @@ impl<'a> RenderedSql<'a> {
                 ..parsed
             })
         })
+    }
+
+    /// Parses the SQL in `grammar`, which parses statements, with `exact_parser`, a
+    /// database's [`ExactGrammar::parse`], after the host's SQL or before the tail's.
+    fn parse_exact(
+        &self,
+        dialect: &dyn Dialect,
+        grammar: Grammar,
+        exact_parser: ExactParse,
+    ) -> Result<Option<ParsedSql>, ParseFailure> {
+        let (host, tail) = match grammar {
+            Grammar::After(host) => (format!("{} ", host.sql()), String::new()),
+            // On a new line, past a line comment that ends the template.
+            Grammar::Before(tail) => (String::new(), format!("\n{}", tail.sql())),
+            _ => (String::new(), String::new()),
+        };
+        let sql = format!("{host}{}{tail}", self.text);
+        // A bound parameter is an expression, which fits in a cast wherever SQL takes it,
+        // while libpg_query also takes `$1` where PostgreSQL takes only a constant, as
+        // normalized queries write it, such as `SET x = $1`, `PASSWORD $1` or `id $1`, a
+        // typed literal. Grouping parentheses would not do: `id ($1)` calls `id`. A
+        // parameter glued to a name is part of the name. A failure in a cast is at no token
+        // of the SQL.
+        let parsed = exact_parser(&sql).and_then(|statement_count| {
+            if !self
+                .slots()
+                .any(|(_, slot)| slot.parameter && slot.kind.is_value())
+            {
+                return Ok(statement_count);
+            }
+            let in_casts = self
+                .pieces
+                .iter()
+                .map(|piece| {
+                    let text = self.rendered_text(piece.start, piece.end);
+                    match &piece.slot {
+                        Some(slot) if slot.parameter && slot.kind.is_value() => {
+                            format!("CAST({text} AS text)")
+                        }
+                        _ => text,
+                    }
+                })
+                .collect::<String>();
+            exact_parser(&format!("{host}{in_casts}{tail}"))
+                .map(|_| statement_count)
+                .map_err(|(message, _)| (message, None))
+        });
+        match parsed {
+            Ok(statement_count) => Ok(Some(ParsedSql {
+                statement_count,
+                enclosing_tokens: Tokenizer::new(dialect, &self.text)
+                    .tokenize_with_location()
+                    .map(|tokens| self.enclosing_tokens(&tokens))
+                    .unwrap_or_default(),
+                ..ParsedSql::default()
+            })),
+            // A failure in the tail is at the end of the SQL.
+            Err((message, offset)) => Err(ParseFailure {
+                message,
+                range: offset
+                    .and_then(|offset| sql.get(..offset))
+                    .and_then(|before| before.chars().count().checked_sub(host.len()))
+                    .map(|start| {
+                        let start = start.min(self.char_len);
+                        (start, start)
+                    }),
+            }),
+        }
     }
 
     /// Parses `tokens` to their end with `parse`, which returns the statements or the
@@ -1076,6 +1330,85 @@ impl<'a> RenderedSql<'a> {
             .find(|token| !matches!(token, Token::Whitespace(_)))
     }
 
+    /// The word of the static text that `failure`, `sqlparser`'s in `grammar`, is at, or
+    /// the one just before it when it is at another token, when it is close to one of the
+    /// database's keywords but not one, so the database read it as a name: an edit away,
+    /// or two in a word of six letters or more, and with the keyword in its place
+    /// `sqlparser` reads past the failure. Of the keywords that are, the closest.
+    fn misspelt_keyword(
+        &self,
+        dialect: &dyn Dialect,
+        grammar: Grammar,
+        failure: &ParseFailure,
+        exact: ExactGrammar,
+    ) -> Option<MisspeltKeyword> {
+        let (failure_start, _) = failure.range?;
+        let tokens = Tokenizer::new(dialect, &self.text)
+            .tokenize_with_location()
+            .ok()?;
+        let read = tokens
+            .iter()
+            .filter(|token| !matches!(token.token, Token::Whitespace(_)))
+            .map(|token| (&token.token, self.span_range(token.span)))
+            .take_while(|(_, (start, _))| *start <= failure_start)
+            .collect::<Vec<_>>();
+        let (token, (start, end)) = match read.as_slice() {
+            [.., at @ (Token::Word(_), (start, _))] if *start == failure_start => *at,
+            [.., before, (_, (start, _))] if *start == failure_start => *before,
+            [.., before] => *before,
+            [] => return None,
+        };
+        let Token::Word(word) = token else {
+            return None;
+        };
+        if word.quote_style.is_some()
+            || self.slots_in(start, end).next().is_some()
+            || (exact.is_keyword)(&word.value)
+        {
+            return None;
+        }
+        let word_len = word.value.chars().count();
+        let max_edits = if word_len < 6 { 1 } else { 2 };
+        let upper = word.value.to_uppercase();
+        let mut keywords = sqlparser::keywords::ALL_KEYWORDS
+            .iter()
+            .map(|keyword| {
+                (
+                    edit_distance(&upper, keyword),
+                    keyword.len().abs_diff(word_len),
+                    *keyword,
+                )
+            })
+            .filter(|(edits, _, _)| *edits <= max_edits)
+            .collect::<Vec<_>>();
+        keywords.sort_unstable();
+        // Where `sqlparser` reads past the failure: after the keyword when the failure is
+        // at the word, else after the token the failure is at.
+        let past = |keyword: &str| {
+            if failure_start < end {
+                start + keyword.chars().count()
+            } else {
+                failure_start - end + start + keyword.chars().count() + 1
+            }
+        };
+        let keyword = keywords
+            .into_iter()
+            .map(|(_, _, keyword)| keyword)
+            .filter(|keyword| (exact.is_keyword)(keyword))
+            .find(
+                |keyword| match self.replaced(start, end, keyword).parse(dialect, grammar) {
+                    Ok(_) => true,
+                    Err(failure) => failure.range.is_some_and(|(at, _)| at >= past(keyword)),
+                },
+            )?;
+        Some(MisspeltKeyword {
+            word: word.value.clone(),
+            keyword,
+            database: exact.database,
+            span: self.source_span(start, end),
+        })
+    }
+
     fn has_fragment(&self) -> bool {
         self.slots()
             .any(|(_, slot)| slot.kind == SlotKind::Fragment)
@@ -1208,13 +1541,10 @@ impl<'a> RenderedSql<'a> {
             && source == slot.source()
         {
             match slot.kind {
-                SlotKind::Value
-                | SlotKind::ValueOrNumber
-                | SlotKind::ValueOrString
-                | SlotKind::ValueOrLiteral => message.push_str(", which is passed as a value"),
+                kind if kind.is_value() => message.push_str(", which is passed as a value"),
                 SlotKind::Literal => message.push_str(", which is passed as a literal"),
                 SlotKind::Identifier => message.push_str(", which is passed as an identifier"),
-                SlotKind::Fragment | SlotKind::Call | SlotKind::Element | SlotKind::Unknown => {}
+                _ => {}
             }
         }
     }
@@ -1565,6 +1895,94 @@ fn parse_do_options(parser: &mut Parser<'_>) -> Result<(), ParserError> {
         }
     }
     Ok(())
+}
+
+/// A database's parse of SQL: the statement count of SQL its grammar takes, or its error
+/// and the byte offset of the token the error is at, when it says.
+type ExactParse = fn(&str) -> Result<usize, (String, Option<usize>)>;
+
+/// A database's own grammar.
+#[derive(Clone, Copy)]
+struct ExactGrammar {
+    /// The database, as a message names it.
+    database: &'static str,
+    parse: ExactParse,
+    /// Whether a word is one of the database's keywords, in any case.
+    is_keyword: fn(&str) -> bool,
+}
+
+/// [`ExactGrammar::parse`] with SQLite's grammar.
+fn parse_sqlite(sql: &str) -> Result<usize, (String, Option<usize>)> {
+    let bump = sqlite3_parser::Bump::new();
+    let mut parser = sqlite3_parser::lexer::sql::Parser::new(&bump, sql.as_bytes());
+    let mut statement_count = 0;
+    loop {
+        match parser.next() {
+            Ok(Some(_)) => statement_count += 1,
+            Ok(None) => return Ok(statement_count),
+            Err(error) => {
+                // Lines count from 1, and columns from 1 in bytes.
+                let offset = match &error {
+                    sqlite3_parser::lexer::sql::Error::ParserError(_, Some(position)) => sql
+                        .split_inclusive('\n')
+                        .take(position.line - 1)
+                        .map(str::len)
+                        .sum::<usize>()
+                        .checked_add(position.column - 1),
+                    _ => None,
+                };
+                return Err((error.to_string(), offset));
+            }
+        }
+    }
+}
+
+/// [`ExactGrammar::parse`] with PostgreSQL's grammar. `pg_query` gives no error position
+/// (pganalyze/pg_query.rs#90), so [`search_every`] tries the combinations of stand-ins.
+fn parse_postgresql(sql: &str) -> Result<usize, (String, Option<usize>)> {
+    pg_query::split_with_parser(sql)
+        .map(|statements| statements.len())
+        .map_err(|error| (error.to_string(), None))
+}
+
+fn is_postgresql_keyword(word: &str) -> bool {
+    matches!(
+        pg_query::scan_tokens(word).as_deref(),
+        Ok([token]) if token.keyword_kind != pg_query::protobuf::KeywordKind::NoKeyword as i32
+    )
+}
+
+/// The edits that turn `a` into `b`: inserting, deleting or replacing a character, or
+/// swapping two adjacent ones.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b) = (a.chars().collect::<Vec<_>>(), b.chars().collect::<Vec<_>>());
+    // Distances from prefixes of `a` to each prefix of `b`, for the last two rows too.
+    let mut rows = [Vec::new(), Vec::new(), (0..=b.len()).collect::<Vec<_>>()];
+    for i in 1..=a.len() {
+        rows.rotate_left(1);
+        let mut row = vec![i; b.len() + 1];
+        for j in 1..=b.len() {
+            let replaced = rows[1][j - 1] + usize::from(a[i - 1] != b[j - 1]);
+            row[j] = replaced.min(rows[1][j] + 1).min(row[j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                row[j] = row[j].min(rows[0][j - 2] + 1);
+            }
+        }
+        rows[2] = row;
+    }
+    rows[2][b.len()]
+}
+
+/// The character offset of each line start of `text`.
+fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(
+            text.chars()
+                .enumerate()
+                .filter(|(_, ch)| *ch == '\n')
+                .map(|(offset, _)| offset + 1),
+        )
+        .collect()
 }
 
 /// Splits `sqlparser`'s ` at Line: L, Column: C` suffix off a message.
@@ -2990,6 +3408,348 @@ mod tests {
             ),
             none
         );
+    }
+
+    #[test]
+    fn sqlite_grammar_judges_sql_that_sqlparser_rejects() {
+        for (sql, count) in [
+            ("PRAGMA journal_mode=WAL", 1),
+            ("PRAGMA foreign_keys = ON", 1),
+            ("PRAGMA cache_size=-64000", 1),
+            ("PRAGMA table_info(users);", 1),
+            ("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL", 2),
+            (
+                "CREATE TRIGGER IF NOT EXISTS t_ad AFTER DELETE ON m BEGIN \
+                 DELETE FROM m_fts WHERE rowid = old.rowid; END;",
+                1,
+            ),
+            (
+                "CREATE VIRTUAL TABLE IF NOT EXISTS m_fts USING fts5(key UNINDEXED, tags)",
+                1,
+            ),
+        ] {
+            assert_eq!(
+                check(&[T(sql)], SqlDialect::Sqlite, &[]),
+                Ok(Some(count)),
+                "{sql}"
+            );
+            assert!(check(&[T(sql)], SqlDialect::Generic, &[]).is_err(), "{sql}");
+        }
+
+        // The tries choose stand-ins by SQLite's errors: a negative PRAGMA value is a number.
+        let pragma = [T("PRAGMA /* \u{e9} */ cache_size = -"), S("{n}")];
+        assert_eq!(check(&pragma, SqlDialect::Sqlite, &[]), Ok(Some(1)));
+        assert!(check(&pragma, SqlDialect::Sqlite, &[SlotKind::Identifier]).is_err());
+
+        // `interval` is a name in SQLite; a clause is judged after its host, and a statement
+        // head before its tail.
+        let interval = [
+            T("SELECT id, interval FROM jobs WHERE chat_id = "),
+            S("{chat_id}"),
+        ];
+        assert_eq!(check(&interval, SqlDialect::Sqlite, &[]), Ok(Some(1)));
+        for parts in [
+            &[T("WHERE interval > "), S("{n}")][..],
+            &[T("WITH j AS (SELECT interval FROM jobs)")][..],
+            &[T("WITH j AS (SELECT interval FROM jobs) -- the jobs")][..],
+        ] {
+            assert_eq!(
+                clause(parts, SqlDialect::Sqlite, &[SlotKind::Element]),
+                Ok(Some(1))
+            );
+        }
+        // Clause items are judged by `sqlparser` alone.
+        assert!(clause(&[T("interval > 1")], SqlDialect::Sqlite, &[]).is_err());
+
+        // What the parse shows keeps the enclosing tokens.
+        let parsed = check_template_with_slots(
+            &template(&[
+                T("SELECT interval FROM jobs WHERE name LIKE '%"),
+                S("{x}"),
+                T("%'"),
+            ]),
+            SqlDialect::Sqlite,
+            &[SlotKind::Element],
+            SqlShape::Statement,
+        )
+        .expect("sql parses")
+        .expect("sql is checked");
+        assert_eq!(
+            parsed.enclosing_tokens,
+            BTreeMap::from([(0, EnclosingToken::String)])
+        );
+
+        // SQL that SQLite rejects keeps `sqlparser`'s error.
+        for (parts, slots, message) in [
+            (
+                &[T("PRAGMA journal_mode=")][..],
+                &[][..],
+                "Expected: a value, found: EOF",
+            ),
+            (
+                &[T("SELEC interval FROM jobs")][..],
+                &[][..],
+                "Expected: an SQL statement, found: SELEC",
+            ),
+            (
+                &[
+                    T("SELECT interval FROM jobs WHERE id = "),
+                    S("{id}"),
+                    T(" ODER BY id"),
+                ][..],
+                &[SlotKind::Element][..],
+                "Expected: end of statement, found: ODER",
+            ),
+            (
+                &[T("PRAGMA cache_size = -"), S("{n}")][..],
+                &[SlotKind::Value][..],
+                "Expected: a value, found: -",
+            ),
+        ] {
+            assert_eq!(
+                error(parts, SqlDialect::Sqlite, slots).0,
+                message,
+                "{slots:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn edit_distance_counts_insertions_deletions_replacements_and_swaps() {
+        for (a, b, edits) in [
+            ("DEFAULT", "DEFAULT", 0),
+            ("DEFUALT", "DEFAULT", 1),
+            ("SELEC", "SELECT", 1),
+            ("FORM", "FROM", 1),
+            ("SETT", "SET", 1),
+            ("SELECTED", "SELECT", 2),
+            ("WAL", "ALL", 2),
+            ("", "AS", 2),
+            ("CA", "ABC", 3),
+        ] {
+            assert_eq!(edit_distance(a, b), edits, "{a} {b}");
+            assert_eq!(edit_distance(b, a), edits, "{b} {a}");
+        }
+    }
+
+    #[test]
+    fn misspelt_keywords_are_words_the_database_reads_as_names_where_sqlparser_stops() {
+        let misspelt = |parts: &[Part<'_>], dialect, slots: &[SlotKind]| {
+            check_template_with_slots(&template(parts), dialect, slots, SqlShape::Statement)
+                .expect("sql parses")
+                .expect("sql is checked")
+                .misspelt_keyword
+                .map(|misspelt| {
+                    (
+                        misspelt.word,
+                        misspelt.keyword,
+                        misspelt.database,
+                        misspelt.span,
+                    )
+                })
+        };
+        assert_eq!(
+            misspelt(
+                &[T("CREATE TABLE t (x TEXT DEFUALT 'a')")],
+                SqlDialect::Sqlite,
+                &[]
+            ),
+            Some((
+                "DEFUALT".to_string(),
+                "DEFAULT",
+                "SQLite",
+                SourceSpan::between(position(0, 23), position(0, 30))
+            ))
+        );
+        // Any case; the closest keyword with the database's grammar.
+        assert_eq!(
+            misspelt(
+                &[T("GRANT selec ON logs TO "), S("{role}")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Identifier]
+            ),
+            Some((
+                "selec".to_string(),
+                "SELECT",
+                "PostgreSQL",
+                SourceSpan::between(position(0, 6), position(0, 11))
+            ))
+        );
+
+        // Names where `sqlparser` stops that a keyword does not get it past, keywords,
+        // interpolations, quoted names and SQL that `sqlparser` takes.
+        for (case, (parts, dialect, slots)) in [
+            (
+                &[T("PRAGMA journal_mode=WAL")][..],
+                SqlDialect::Sqlite,
+                &[][..],
+            ),
+            (&[T("PRAGMA cache_size=x")], SqlDialect::Sqlite, &[]),
+            (&[T("PRAGMA table_info(form)")], SqlDialect::Sqlite, &[]),
+            (&[T("PRAGMA table_info(selected)")], SqlDialect::Sqlite, &[]),
+            (&[T("PRAGMA secure_delete = FAST")], SqlDialect::Sqlite, &[]),
+            (&[T("PRAGMA table_info(\"form\")")], SqlDialect::Sqlite, &[]),
+            (
+                &[T("SELECT form, selected FROM t")],
+                SqlDialect::Sqlite,
+                &[],
+            ),
+            (
+                &[T("CREATE DATABASE form OWNER selected")],
+                SqlDialect::PostgreSql,
+                &[],
+            ),
+            (
+                &[T("GRANT "), S("{privilege}"), T(" ON logs TO app")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Identifier],
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(misspelt(parts, dialect, slots), None, "case {case}");
+        }
+    }
+
+    #[test]
+    fn postgresql_grammar_judges_sql_that_sqlparser_rejects() {
+        for sql in [
+            "CREATE DATABASE app OWNER app_user TEMPLATE template0 ENCODING 'UTF8'",
+            "CREATE USER app WITH PASSWORD 'secret'",
+            "CREATE ROLE app WITH LOGIN",
+            "DROP DATABASE IF EXISTS app WITH (FORCE)",
+            "DROP OWNED BY app",
+            "ALTER DATABASE app RENAME TO app_old",
+            "ALTER TABLE public.logs SET SCHEMA archive",
+            "COMMENT ON FUNCTION normalize_phone(text) IS 'Digits only'",
+            "REINDEX INDEX logs_pkey",
+            "ALTER ROLE app SET search_path = app, public",
+            "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
+            "DROP EVENT TRIGGER trg",
+        ] {
+            assert_eq!(
+                check(&[T(sql)], SqlDialect::PostgreSql, &[]),
+                Ok(Some(1)),
+                "{sql}"
+            );
+            assert!(check(&[T(sql)], SqlDialect::Generic, &[]).is_err(), "{sql}");
+        }
+        assert_eq!(
+            check(
+                &[T("CREATE DATABASE app OWNER app_user; DROP OWNED BY app")],
+                SqlDialect::PostgreSql,
+                &[]
+            ),
+            Ok(Some(2))
+        );
+
+        // psycopg's slots: `pg_query` gives no error position, so every combination of
+        // the slots' stand-ins is tried.
+        assert_eq!(
+            check(
+                &[
+                    T("CREATE USER "),
+                    S("{name:i}"),
+                    T(" WITH PASSWORD "),
+                    S("{pw:l}"),
+                    T(" VALID UNTIL "),
+                    S("{expiry:l}"),
+                ],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Identifier, SlotKind::Literal, SlotKind::Literal]
+            ),
+            Ok(Some(1))
+        );
+        let user = [
+            T("CREATE USER "),
+            S("{name:i}"),
+            T(" WITH PASSWORD "),
+            S("{pw}"),
+        ];
+        assert_eq!(
+            check(
+                &user,
+                SqlDialect::PostgreSql,
+                &[SlotKind::Identifier, SlotKind::Literal]
+            ),
+            Ok(Some(1))
+        );
+        // A value is an expression: libpg_query takes `$1` after `PASSWORD` and `NOTIFY`,
+        // where PostgreSQL takes only a string.
+        let (message, _) = error(
+            &user,
+            SqlDialect::PostgreSql,
+            &[SlotKind::Identifier, SlotKind::Value],
+        );
+        assert_eq!(message, "Expected: end of statement, found: PASSWORD");
+        let (message, _) = error(
+            &[T("NOTIFY ch, "), S("{x}")],
+            SqlDialect::PostgreSql,
+            &[SlotKind::Value],
+        );
+        assert_eq!(
+            message,
+            "Expected: literal string, found: {x}, which is passed as a value"
+        );
+        assert_eq!(
+            check(
+                &[T("SELECT xmlelement(name foo, "), S("{x}"), T(")")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Value]
+            ),
+            Ok(Some(1))
+        );
+
+        // A value glued to a name is part of it, which the parse shows.
+        let parsed = check_template_with_slots(
+            &template(&[T("CREATE DATABASE logs_"), S("{day}"), T(" OWNER app")]),
+            SqlDialect::PostgreSql,
+            &[SlotKind::Value],
+            SqlShape::Statement,
+        )
+        .expect("sql parses")
+        .expect("sql is checked");
+        assert_eq!(
+            parsed.enclosing_tokens,
+            BTreeMap::from([(0, EnclosingToken::Name)])
+        );
+
+        // SQL that PostgreSQL rejects keeps `sqlparser`'s error.
+        for (sql, message) in [
+            (
+                "CREATE DATABSE app OWNER app_user",
+                "Expected: an object type after CREATE, found: DATABSE",
+            ),
+            (
+                "DROP DATABASE IF EXIST app WITH (FORCE)",
+                "Expected: end of statement, found: EXIST",
+            ),
+        ] {
+            assert_eq!(
+                error(&[T(sql)], SqlDialect::PostgreSql, &[]).0,
+                message,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_errors_are_at_the_byte_offset_of_their_token() {
+        assert_eq!(parse_sqlite(""), Ok(0));
+        assert_eq!(parse_sqlite("SELECT 1;;\nSELECT 2"), Ok(2));
+        for (sql, offset) in [
+            ("SELECT 1 FROM", Some(13)),
+            ("SELECT 1;\nSELEC 2", Some(10)),
+            ("SELECT 1;\nSELECT '\u{e9}' FRM t", Some(26)),
+            ("SELECT 'a", None),
+        ] {
+            assert_eq!(
+                parse_sqlite(sql).map_err(|(_, offset)| offset),
+                Err(offset),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

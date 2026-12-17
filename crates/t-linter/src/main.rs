@@ -16,8 +16,10 @@ struct Cli {
 fn init_logging(default_filter: &str) {
     INIT.call_once(|| {
         tracing_subscriber::fmt()
+            // sqlite3-parser logs each SQL it rejects as an error; tstring-sql reports it.
             .with_env_filter(
-                std::env::var("RUST_LOG").unwrap_or_else(|_| default_filter.to_string()),
+                std::env::var("RUST_LOG")
+                    .unwrap_or_else(|_| format!("{default_filter},sqlite3Parser=off")),
             )
             .with_writer(std::io::stderr)
             .with_ansi(false)

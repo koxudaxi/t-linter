@@ -9,4 +9,6 @@ repository.workspace = true
 
 [dependencies]
 sqlparser.workspace = true
+sqlite3-parser.workspace = true
+pg_query.workspace = true
 tstring-syntax.workspace = true

@@ -93,4 +93,11 @@ cargo install --path crates/t-linter
 ```
 
 !!! note
-    Building from source requires the [Rust toolchain](https://www.rust-lang.org/tools/install).
+    Building from source, and installing the source distribution from PyPI on a
+    platform without a wheel, requires the
+    [Rust toolchain](https://www.rust-lang.org/tools/install), a C compiler and
+    libclang: the `pg_query` crate compiles PostgreSQL's parser and generates its
+    bindings with bindgen. libclang comes with the Xcode command line tools on
+    macOS, with `libclang-dev` on Debian and Ubuntu, with `clang-devel` on Fedora
+    and RHEL, and with LLVM on Windows; set `LIBCLANG_PATH` to its directory when
+    it is not found.

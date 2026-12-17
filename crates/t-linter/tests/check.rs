@@ -1897,6 +1897,56 @@ conn.execute(t"DO $$ BEGIN NULL; END $$ SELECT 1")
 }
 
 #[test]
+fn check_postgresql_sql_that_sqlparser_rejects_is_judged_by_postgresql_grammar() {
+    let dir = test_dir("postgresql-grammar");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"postgresql\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+import psycopg
+
+conn = psycopg.connect("dbname=app")
+conn.execute(t"CREATE DATABASE {name:i} OWNER {owner:i} TEMPLATE template0")
+conn.execute(t"DROP DATABASE IF EXISTS {name:i} WITH (FORCE)")
+conn.execute(t"CREATE USER {name:i} WITH PASSWORD {pw:l}")
+conn.execute(t"COMMENT ON FUNCTION normalize_phone(text) IS {note:l}")
+reindex: Annotated[Template, "sql"] = t"REINDEX INDEX {index}"
+conn.execute(t"CREATE USER {name:i} WITH PASSWORD {pw}")
+conn.execute(t"CREATE DATABSE {name:i} OWNER {owner:i}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    // PostgreSQL takes a password only as a string, which psycopg does not send a value as.
+    assert_eq!(
+        diagnostics,
+        [(11, "embedded-parse-error"), (12, "embedded-parse-error")],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_sql_dialect_config_selects_the_parser_dialect() {
     let cases = [
         // (pyproject [tool.t-linter.sql] body, template, parse errors)
@@ -3097,6 +3147,136 @@ tstring(t"SELECT * FROM t WHERE MATCH (title) AGAINST ({q} IN BOOLEAN MODE)")
 
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+#[test]
+fn check_sqlite_sql_that_sqlparser_rejects_is_judged_by_sqlite_grammar() {
+    let dir = test_dir("sqlite-grammar");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"sqlite\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+from sqlalchemy import tstring
+
+chat_id = 1
+tstring(t"PRAGMA journal_mode=WAL")
+tstring(t"PRAGMA cache_size=-64000")
+tstring(t"CREATE VIRTUAL TABLE IF NOT EXISTS m_fts USING fts5(key UNINDEXED, tags)")
+tstring(t"SELECT id, interval FROM jobs WHERE chat_id = {chat_id}")
+pragma: Annotated[Template, "sql"] = t"PRAGMA table_info(users)"
+tstring(t"SELECT id, interval FROM jobs WHERE chat_id = {chat_id} ODER BY id")
+typo: Annotated[Template, "sql"] = t"PRAGMA journal_mode="
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    let reported = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["rule"].as_str().unwrap().to_string(),
+                diagnostic["start_line"].as_u64().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        reported,
+        [
+            ("embedded-parse-error".to_string(), 11),
+            ("embedded-parse-error".to_string(), 12),
+        ],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sql_misspelt_keyword_the_database_reads_as_a_name_is_a_warning() {
+    let reported = |dialect: &str, source: &str| {
+        let dir = test_dir(&format!("misspelt-keyword-{dialect}"));
+        write_file(
+            &dir.join("pyproject.toml"),
+            &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+        );
+        write_file(&dir.join("query.py"), source);
+        let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(output.status.code(), Some(0), "{stdout}");
+        let _ = fs::remove_dir_all(dir);
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic["rule"].as_str().unwrap().to_string(),
+                    diagnostic["severity"].as_str().unwrap().to_string(),
+                    diagnostic["start_line"].as_u64().unwrap(),
+                    diagnostic["start_column"].as_u64().unwrap(),
+                    diagnostic["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let warning = |line, column, word: &str, keyword: &str, database: &str| {
+        (
+            "sql-misspelt-keyword".to_string(),
+            "warning".to_string(),
+            line,
+            column,
+            format!(
+                "`{word}` is close to the keyword `{keyword}`, but {database} reads it as a \
+                 name here: the statement means something else or fails when it runs"
+            ),
+        )
+    };
+
+    // SQLite reads a type name of several words, and PostgreSQL any name as a privilege;
+    // names that only resemble keywords are not reported.
+    assert_eq!(
+        reported(
+            "sqlite",
+            r#"from typing import Annotated
+from string.templatelib import Template
+
+a: Annotated[Template, "sql"] = t"CREATE TABLE t (created_at DATETIME DEFUALT CURRENT_TIMESTAMP)"
+b: Annotated[Template, "sql"] = t"PRAGMA journal_mode=WAL"
+c: Annotated[Template, "sql"] = t"PRAGMA table_info(form)"
+d: Annotated[Template, "sql"] = t"PRAGMA table_info(selected)"
+"#
+        ),
+        [warning(4, 71, "DEFUALT", "DEFAULT", "SQLite")]
+    );
+    assert_eq!(
+        reported(
+            "postgresql",
+            r#"from typing import Annotated
+from string.templatelib import Template
+
+a: Annotated[Template, "sql"] = t"GRANT SELEC ON ALL TABLES IN SCHEMA public TO app"
+b: Annotated[Template, "sql"] = t"GRANT insrt, UPDATE ON logs TO app"
+c: Annotated[Template, "sql"] = t"GRANT DELET ON logs TO app"
+d: Annotated[Template, "sql"] = t"CREATE DATABASE form OWNER selected"
+"#
+        ),
+        [
+            warning(4, 41, "SELEC", "SELECT", "PostgreSQL"),
+            warning(5, 41, "insrt", "INSERT", "PostgreSQL"),
+            warning(6, 41, "DELET", "DELETE", "PostgreSQL"),
+        ]
+    );
 }
 
 #[test]

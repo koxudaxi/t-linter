@@ -136,6 +136,42 @@ error. The `postgresql` dialect also takes `DO` blocks, such as
 `DO $$ ... $$` and `DO LANGUAGE plpgsql $$ ... $$`; an interpolation in the
 block is inside its string.
 
+Each dialect's syntax is that of the `sqlparser` crate, which lacks parts of
+some databases' grammars. With `dialect = "sqlite"` and with `postgresql`
+(psycopg templates included), SQL that `sqlparser` rejects is also parsed with
+the database's own grammar: SQLite's (the `sqlite3-parser` crate) or the
+PostgreSQL server's (the `pg_query` crate). It is valid when the database takes
+it, with every interpolation as one of the tokens it may become (up to 256
+combinations of them; PostgreSQL gives no error position, so in a statement with
+more, only the last interpolation is tried again and valid SQL may still be
+reported), so
+`PRAGMA journal_mode=WAL`, `PRAGMA cache_size=-64000`,
+`PRAGMA table_info(users)`, `CREATE TRIGGER IF NOT EXISTS ...`, fts5's
+`UNINDEXED` and a column named `interval` are valid in SQLite, and
+`CREATE DATABASE ... OWNER ...`, `CREATE USER ... WITH PASSWORD '...'`,
+`DROP DATABASE ... WITH (FORCE)`, `DROP OWNED BY ...`, `REINDEX ...` and
+`COMMENT ON FUNCTION f(text) IS '...'` in PostgreSQL. A value psycopg sends as a
+parameter must fit where PostgreSQL takes an expression, so
+`conn.execute(t"CREATE USER {name:i} WITH PASSWORD {pw}")` still reports an
+`embedded-parse-error`: write `{pw:l}`. `sql.as_string()` writes `{pw}` as a
+literal, so the same template is valid there. A SQLAlchemy clause
+is judged after the query it continues, such as `WHERE ...` after
+`SELECT ... FROM ...`; a bare list of expressions, `ORDER BY` items or `FROM`
+items is not. Errors in SQL that the database also rejects are still
+`sqlparser`'s. Where `sqlparser` stops at a word that the database reads as a
+name but that is close to one of its keywords, t-linter reports a
+`sql-misspelt-keyword` warning: SQLite reads
+`created_at DATETIME DEFUALT CURRENT_TIMESTAMP` as a column whose type name is
+`DATETIME DEFUALT CURRENT_TIMESTAMP`, with no default, and PostgreSQL takes
+`SELEC` in `GRANT SELEC ON ...` as a privilege name and rejects it when the
+statement runs. The word is one edit from the keyword (a letter added, removed,
+changed, or two letters swapped), or two in a word of six letters or more, and
+`sqlparser` reads past it with the keyword in its place, so a name such as
+`PRAGMA table_info(form)` are not reported. SQL that only the database's grammar takes reports no
+`sql-in-clause`, `sql-static-placeholder` or `sql-parameter-not-allowed`
+findings, which come from `sqlparser`'s parse. Other dialects use `sqlparser`
+alone.
+
 Without a library, t-linter does not know whether an interpolation is a
 parameter, a literal, a name or a parenthesized subquery, so it accepts any of
 them wherever SQL takes one: `SELECT * FROM {table}`, `WHERE id = {user_id}`,
