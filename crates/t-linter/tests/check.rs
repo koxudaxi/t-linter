@@ -1897,6 +1897,56 @@ conn.execute(t"DO $$ BEGIN NULL; END $$ SELECT 1")
 }
 
 #[test]
+fn check_postgresql_sql_that_sqlparser_rejects_is_judged_by_postgresql_grammar() {
+    let dir = test_dir("postgresql-grammar");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"postgresql\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+import psycopg
+
+conn = psycopg.connect("dbname=app")
+conn.execute(t"CREATE DATABASE {name:i} OWNER {owner:i} TEMPLATE template0")
+conn.execute(t"DROP DATABASE IF EXISTS {name:i} WITH (FORCE)")
+conn.execute(t"CREATE USER {name:i} WITH PASSWORD {pw:l}")
+conn.execute(t"COMMENT ON FUNCTION normalize_phone(text) IS {note:l}")
+reindex: Annotated[Template, "sql"] = t"REINDEX INDEX {index}"
+conn.execute(t"CREATE USER {name:i} WITH PASSWORD {pw}")
+conn.execute(t"CREATE DATABSE {name:i} OWNER {owner:i}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    // PostgreSQL takes a password only as a string, which psycopg does not send a value as.
+    assert_eq!(
+        diagnostics,
+        [(11, "embedded-parse-error"), (12, "embedded-parse-error")],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_sql_dialect_config_selects_the_parser_dialect() {
     let cases = [
         // (pyproject [tool.t-linter.sql] body, template, parse errors)

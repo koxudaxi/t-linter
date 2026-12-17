@@ -151,10 +151,12 @@ impl SqlDialect {
     }
 
     /// The database's own parser, which judges SQL that `sqlparser` rejects: SQLite's
-    /// grammar, which `sqlite3-parser` generates from SQLite's Lemon grammar.
+    /// grammar, which `sqlite3-parser` generates from SQLite's Lemon grammar, and
+    /// PostgreSQL's, which `pg_query` builds from the PostgreSQL server's source.
     fn exact_parser(self) -> Option<ExactParser> {
         match self {
             Self::Sqlite => Some(parse_sqlite),
+            Self::PostgreSql => Some(parse_postgresql),
             _ => None,
         }
     }
@@ -979,7 +981,33 @@ impl<'a> RenderedSql<'a> {
             _ => (String::new(), String::new()),
         };
         let sql = format!("{host}{}{tail}", self.text);
-        match exact_parser(&sql) {
+        // A bound parameter is an expression, which fits in parentheses wherever SQL takes
+        // it, while libpg_query also takes `$1` where PostgreSQL takes only a constant, as
+        // normalized queries write it, such as `SET x = $1` or `PASSWORD $1`. A parameter
+        // glued to a name is part of the name. A failure with parentheses is at no token of
+        // the SQL.
+        let parsed = exact_parser(&sql).and_then(|statement_count| {
+            if !self.slots().any(|(_, slot)| slot.kind == SlotKind::Value) {
+                return Ok(statement_count);
+            }
+            let in_parentheses = self
+                .pieces
+                .iter()
+                .map(|piece| {
+                    let text = self.rendered_text(piece.start, piece.end);
+                    match &piece.slot {
+                        Some(slot) if slot.kind == SlotKind::Value && slot.name.is_none() => {
+                            format!("({text})")
+                        }
+                        _ => text,
+                    }
+                })
+                .collect::<String>();
+            exact_parser(&format!("{host}{in_parentheses}{tail}"))
+                .map(|_| statement_count)
+                .map_err(|(message, _)| (message, None))
+        });
+        match parsed {
             Ok(statement_count) => Ok(Some(ParsedSql {
                 statement_count,
                 enclosing_tokens: Tokenizer::new(dialect, &self.text)
@@ -1679,6 +1707,14 @@ fn parse_sqlite(sql: &str) -> Result<usize, (String, Option<usize>)> {
             }
         }
     }
+}
+
+/// [`ExactParser`] with PostgreSQL's grammar. `pg_query` gives no error position
+/// (pganalyze/pg_query.rs#90), so the tries after a failure are the last slot's.
+fn parse_postgresql(sql: &str) -> Result<usize, (String, Option<usize>)> {
+    pg_query::split_with_parser(sql)
+        .map(|statements| statements.len())
+        .map_err(|error| (error.to_string(), None))
 }
 
 /// Splits `sqlparser`'s ` at Line: L, Column: C` suffix off a message.
@@ -3205,6 +3241,113 @@ mod tests {
                 error(parts, SqlDialect::Sqlite, slots).0,
                 message,
                 "{slots:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn postgresql_grammar_judges_sql_that_sqlparser_rejects() {
+        for sql in [
+            "CREATE DATABASE app OWNER app_user TEMPLATE template0 ENCODING 'UTF8'",
+            "CREATE USER app WITH PASSWORD 'secret'",
+            "CREATE ROLE app WITH LOGIN",
+            "DROP DATABASE IF EXISTS app WITH (FORCE)",
+            "DROP OWNED BY app",
+            "ALTER DATABASE app RENAME TO app_old",
+            "ALTER TABLE public.logs SET SCHEMA archive",
+            "COMMENT ON FUNCTION normalize_phone(text) IS 'Digits only'",
+            "REINDEX INDEX logs_pkey",
+            "ALTER ROLE app SET search_path = app, public",
+            "CREATE OR REPLACE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
+            "DROP EVENT TRIGGER trg",
+        ] {
+            assert_eq!(
+                check(&[T(sql)], SqlDialect::PostgreSql, &[]),
+                Ok(Some(1)),
+                "{sql}"
+            );
+            assert!(check(&[T(sql)], SqlDialect::Generic, &[]).is_err(), "{sql}");
+        }
+        assert_eq!(
+            check(
+                &[T("CREATE DATABASE app OWNER app_user; DROP OWNED BY app")],
+                SqlDialect::PostgreSql,
+                &[]
+            ),
+            Ok(Some(2))
+        );
+
+        // psycopg's slots: the tries after a failure are the last slot's, as `pg_query`
+        // gives no error position.
+        let user = [
+            T("CREATE USER "),
+            S("{name:i}"),
+            T(" WITH PASSWORD "),
+            S("{pw}"),
+        ];
+        assert_eq!(
+            check(
+                &user,
+                SqlDialect::PostgreSql,
+                &[SlotKind::Identifier, SlotKind::Literal]
+            ),
+            Ok(Some(1))
+        );
+        // A value is an expression: libpg_query takes `$1` after `PASSWORD` and `NOTIFY`,
+        // where PostgreSQL takes only a string.
+        let (message, _) = error(
+            &user,
+            SqlDialect::PostgreSql,
+            &[SlotKind::Identifier, SlotKind::Value],
+        );
+        assert_eq!(message, "Expected: end of statement, found: PASSWORD");
+        let (message, _) = error(
+            &[T("NOTIFY ch, "), S("{x}")],
+            SqlDialect::PostgreSql,
+            &[SlotKind::Value],
+        );
+        assert_eq!(
+            message,
+            "Expected: literal string, found: {x}, which is passed as a value"
+        );
+        assert_eq!(
+            check(
+                &[T("SELECT xmlelement(name foo, "), S("{x}"), T(")")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Value]
+            ),
+            Ok(Some(1))
+        );
+
+        // A value glued to a name is part of it, which the parse shows.
+        let parsed = check_template_with_slots(
+            &template(&[T("CREATE DATABASE logs_"), S("{day}"), T(" OWNER app")]),
+            SqlDialect::PostgreSql,
+            &[SlotKind::Value],
+            SqlShape::Statement,
+        )
+        .expect("sql parses")
+        .expect("sql is checked");
+        assert_eq!(
+            parsed.enclosing_tokens,
+            BTreeMap::from([(0, EnclosingToken::Name)])
+        );
+
+        // SQL that PostgreSQL rejects keeps `sqlparser`'s error.
+        for (sql, message) in [
+            (
+                "CREATE DATABSE app OWNER app_user",
+                "Expected: an object type after CREATE, found: DATABSE",
+            ),
+            (
+                "DROP DATABASE IF EXIST app WITH (FORCE)",
+                "Expected: end of statement, found: EXIST",
+            ),
+        ] {
+            assert_eq!(
+                error(&[T(sql)], SqlDialect::PostgreSql, &[]).0,
+                message,
+                "{sql}"
             );
         }
     }

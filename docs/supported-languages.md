@@ -137,18 +137,26 @@ error. The `postgresql` dialect also takes `DO` blocks, such as
 block is inside its string.
 
 Each dialect's syntax is that of the `sqlparser` crate, which lacks parts of
-some databases' grammars. With `dialect = "sqlite"`, SQL that `sqlparser`
-rejects is also parsed with SQLite's own grammar (the `sqlite3-parser` crate),
-and is valid when SQLite takes it, with every interpolation as one of the tokens
-it may become: so `PRAGMA journal_mode=WAL`, `PRAGMA cache_size=-64000`,
+some databases' grammars. With `dialect = "sqlite"` and with `postgresql`
+(psycopg templates included), SQL that `sqlparser` rejects is also parsed with
+the database's own grammar: SQLite's (the `sqlite3-parser` crate) or the
+PostgreSQL server's (the `pg_query` crate). It is valid when the database takes
+it, with every interpolation as one of the tokens it may become, so
+`PRAGMA journal_mode=WAL`, `PRAGMA cache_size=-64000`,
 `PRAGMA table_info(users)`, `CREATE TRIGGER IF NOT EXISTS ...`, fts5's
-`UNINDEXED` and a column named `interval` are valid. A SQLAlchemy clause is
-judged after the query it continues, such as `WHERE ...` after
+`UNINDEXED` and a column named `interval` are valid in SQLite, and
+`CREATE DATABASE ... OWNER ...`, `CREATE USER ... WITH PASSWORD '...'`,
+`DROP DATABASE ... WITH (FORCE)`, `DROP OWNED BY ...`, `REINDEX ...` and
+`COMMENT ON FUNCTION f(text) IS '...'` in PostgreSQL. A psycopg value must fit
+where PostgreSQL takes an expression, so `CREATE USER {name:i} WITH PASSWORD {pw}`
+still reports an `embedded-parse-error`: write `{pw:l}`. A SQLAlchemy clause
+is judged after the query it continues, such as `WHERE ...` after
 `SELECT ... FROM ...`; a bare list of expressions, `ORDER BY` items or `FROM`
-items is not. Errors in SQL that SQLite also rejects are still `sqlparser`'s.
-SQL that only SQLite's grammar takes reports no `sql-in-clause` or
-`sql-static-placeholder` findings, which come from `sqlparser`'s parse. Other
-dialects use `sqlparser` alone.
+items is not. Errors in SQL that the database also rejects are still
+`sqlparser`'s. SQL that only the database's grammar takes reports no
+`sql-in-clause`, `sql-static-placeholder` or `sql-parameter-not-allowed`
+findings, which come from `sqlparser`'s parse. Other dialects use `sqlparser`
+alone.
 
 Without a library, t-linter does not know whether an interpolation is a
 parameter, a literal, a name or a parenthesized subquery, so it accepts any of
