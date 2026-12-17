@@ -45,7 +45,7 @@ impl<'de> Deserialize<'de> for RuleSeverity {
 #[serde(default, rename_all = "kebab-case")]
 pub struct SqlConfig {
     pub library: Option<String>,
-    /// The SQL dialect of templates without a library; libraries fix their own dialect.
+    /// The SQL dialect of templates whose library does not fix one, as psycopg does.
     #[serde(deserialize_with = "deserialize_optional_sql_dialect")]
     pub dialect: Option<String>,
     #[serde(alias = "databaseUrl")]

@@ -11,6 +11,7 @@ use super::rules::{
     RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER, RULE_FORMAT_SPEC_UNKNOWN,
     RULE_IN_CLAUSE, RULE_MULTI_STATEMENT, RULE_TUPLE_PARAMETER, content_subrange,
     interpolation_diagnostic, interpolation_raw_subrange, is_identifier_byte, location_range,
+    remove_conversion_edit, template_diagnostic,
 };
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
 use crate::parser::ModuleContext;
@@ -62,8 +63,12 @@ pub(super) fn lint_rules(
             Finding::TupleLiteral(interpolation) => {
                 is_plain_parameter(interpolation).then(|| tuple_parameter(path, interpolation))
             }
-            Finding::InClause(interpolation, previous, next) => is_plain_parameter(interpolation)
-                .then(|| in_clause(path, template, previous, interpolation, next)),
+            Finding::InClause(interpolation, previous, next) => {
+                // The fix edits the static text after the interpolation.
+                let next = next?;
+                is_plain_parameter(interpolation)
+                    .then(|| in_clause(path, template, previous, interpolation, next))
+            }
             Finding::MultiStatement => Some(multi_statement(path, template)),
         })
         .map(|mut diagnostic| {
@@ -253,17 +258,7 @@ fn conversion_unsupported(
     conversion: &str,
 ) -> LintDiagnostic {
     let conversion_text = format!("!{conversion}");
-    let suggested_edits = interpolation
-        .raw_source
-        .find(&conversion_text)
-        .map(|start| {
-            let range =
-                interpolation_raw_subrange(interpolation, start, start + conversion_text.len());
-            DiagnosticEdit {
-                range,
-                new_text: String::new(),
-            }
-        })
+    let suggested_edits = remove_conversion_edit(interpolation, &conversion_text)
         .into_iter()
         .collect();
     interpolation_diagnostic(
@@ -401,25 +396,15 @@ fn in_clause(
 }
 
 fn multi_statement(path: &Path, template: &TemplateStringInfo) -> LintDiagnostic {
-    let range = location_range(&template.location);
-    LintDiagnostic {
-        rule: RULE_MULTI_STATEMENT.to_string(),
-        severity: LintSeverity::Warning,
-        language: Some("sql".to_string()),
-        message:
-            "multiple SQL statements in one template cannot be prepared; split into separate execute() calls"
-                .to_string(),
-        file: path.to_path_buf(),
-        start_line: range.start_line,
-        start_column: range.start_column,
-        end_line: range.end_line,
-        end_column: range.end_column,
-        expected_type: Some("single SQL statement".to_string()),
-        found_type: Some("multiple SQL statements".to_string()),
-        schema_pointer: None,
-        source_of_truth: None,
-        suggested_edits: Vec::new(),
-    }
+    template_diagnostic(
+        path,
+        RULE_MULTI_STATEMENT,
+        LintSeverity::Warning,
+        "multiple SQL statements in one template cannot be prepared; split into separate execute() calls",
+        template,
+        Some("single SQL statement"),
+        Some("multiple SQL statements"),
+    )
 }
 
 fn replace_format_spec_edit(

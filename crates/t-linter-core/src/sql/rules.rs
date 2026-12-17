@@ -13,6 +13,7 @@ pub(super) const RULE_COMPOSABLE_SPEC_MISMATCH: &str = "sql-composable-spec-mism
 pub(super) const RULE_DICT_NEEDS_JSON_WRAPPER: &str = "sql-dict-needs-json-wrapper";
 pub(super) const RULE_IN_CLAUSE: &str = "sql-in-clause";
 pub(super) const RULE_MULTI_STATEMENT: &str = "sql-multi-statement";
+pub(super) const RULE_NESTED_TEMPLATE: &str = "sql-nested-template";
 pub(super) const RULE_TUPLE_PARAMETER: &str = "sql-tuple-parameter";
 
 pub(super) enum Finding<'a> {
@@ -25,8 +26,13 @@ pub(super) enum Finding<'a> {
     ExpressionTarget(&'a InterpolationInfo, String),
     DictLiteral(&'a InterpolationInfo),
     TupleLiteral(&'a InterpolationInfo),
-    /// `IN ({x})` or `IN {x}`: the static parts before and after the interpolation.
-    InClause(&'a InterpolationInfo, IndexedPart<'a>, IndexedPart<'a>),
+    /// `IN ({x})` or `IN {x}`: the static parts before and after the interpolation, none
+    /// after `IN {x}` at the end of the template.
+    InClause(
+        &'a InterpolationInfo,
+        IndexedPart<'a>,
+        Option<IndexedPart<'a>>,
+    ),
     /// More than one statement in a template that parses.
     MultiStatement,
 }
@@ -115,7 +121,10 @@ fn indexed_parts(template: &TemplateStringInfo) -> Vec<IndexedPart<'_>> {
     parts
 }
 
-fn resolve_expression_target(expression: &str, context: &ModuleContext) -> Option<String> {
+pub(super) fn resolve_expression_target(
+    expression: &str,
+    context: &ModuleContext,
+) -> Option<String> {
     let expression = expression.trim();
     if is_nested_template_literal(expression) {
         return Some("string.templatelib.Template".to_string());
@@ -166,16 +175,17 @@ fn is_tuple_literal(expression: &str) -> bool {
 fn in_clause_static_neighbors<'a>(
     parts: &[IndexedPart<'a>],
     interpolation_index: usize,
-) -> Option<(IndexedPart<'a>, IndexedPart<'a>)> {
+) -> Option<(IndexedPart<'a>, Option<IndexedPart<'a>>)> {
     let previous = previous_static(parts, interpolation_index)?;
-    let next = next_static(parts, interpolation_index)?;
+    let next = next_static(parts, interpolation_index);
     let previous_text = match previous.part {
         PartRef::Static(text) => text,
         PartRef::Interpolation(_) => return None,
     };
-    let next_text = match next.part {
-        PartRef::Static(text) => text,
-        PartRef::Interpolation(_) => return None,
+    let next_text = match next.map(|next| next.part) {
+        Some(PartRef::Static(text)) => text,
+        Some(PartRef::Interpolation(_)) => return None,
+        None => "",
     };
 
     if static_ends_with_in_open_paren(previous_text) && next_text.trim_start().starts_with(')') {
@@ -254,6 +264,47 @@ pub(super) fn interpolation_diagnostic(
         source_of_truth: None,
         suggested_edits,
     }
+}
+
+/// A diagnostic on the whole template; the library sets its `source_of_truth`.
+pub(super) fn template_diagnostic(
+    path: &Path,
+    rule: &str,
+    severity: LintSeverity,
+    message: impl Into<String>,
+    template: &TemplateStringInfo,
+    expected_type: Option<&str>,
+    found_type: Option<&str>,
+) -> LintDiagnostic {
+    let range = location_range(&template.location);
+    LintDiagnostic {
+        rule: rule.to_string(),
+        severity,
+        language: Some("sql".to_string()),
+        message: message.into(),
+        file: path.to_path_buf(),
+        start_line: range.start_line,
+        start_column: range.start_column,
+        end_line: range.end_line,
+        end_column: range.end_column,
+        expected_type: expected_type.map(str::to_string),
+        found_type: found_type.map(str::to_string),
+        schema_pointer: None,
+        source_of_truth: None,
+        suggested_edits: Vec::new(),
+    }
+}
+
+/// Removes `!conversion` from the interpolation.
+pub(super) fn remove_conversion_edit(
+    interpolation: &InterpolationInfo,
+    conversion_text: &str,
+) -> Option<DiagnosticEdit> {
+    let start = interpolation.raw_source.find(conversion_text)?;
+    Some(DiagnosticEdit {
+        range: interpolation_raw_subrange(interpolation, start, start + conversion_text.len()),
+        new_text: String::new(),
+    })
 }
 
 pub(super) fn interpolation_raw_subrange(

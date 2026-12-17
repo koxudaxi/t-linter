@@ -1,4 +1,5 @@
-# expect: sql-format-spec-unknown
+# expect: sql-format-spec-unknown:error
+# runtime: raises
 from typing import Annotated
 from string.templatelib import Template
 

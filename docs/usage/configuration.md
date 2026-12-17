@@ -50,8 +50,8 @@ dialect = "postgresql"
 
 | Key | Description |
 |-----|-------------|
-| `dialect` | SQL dialect that SQL templates without a library parse as: `generic` (default), `postgresql`, `mysql`, `sqlite`, `mssql`, `snowflake`, `bigquery`, `duckdb`, `redshift`, `clickhouse`, `hive`, `ansi`, `databricks`, `spark`, `oracle`, or `teradata`. psycopg templates always parse as PostgreSQL. An unknown dialect name is a configuration error. |
-| `library` | SQL library, such as `psycopg`, for SQL templates whose call site does not name one |
+| `dialect` | SQL dialect that SQL templates parse as: `generic` (default), `postgresql`, `mysql`, `sqlite`, `mssql`, `snowflake`, `bigquery`, `duckdb`, `redshift`, `clickhouse`, `hive`, `ansi`, `databricks`, `spark`, `oracle`, or `teradata`. psycopg templates always parse as PostgreSQL. An unknown dialect name is a configuration error. |
+| `library` | SQL library, `psycopg` or `sqlalchemy` (case-insensitive), for SQL templates whose call site does not name one |
 
 See [SQL Notes](../supported-languages.md#sql-notes) for how dialects and
 libraries change SQL validation, and [SQL Catalog Cache](sql-catalog-cache.md)
@@ -97,6 +97,7 @@ external type checkers are not suppressed by these comments.
 - `sql-dict-needs-json-wrapper`
 - `sql-in-clause`
 - `sql-multi-statement`
+- `sql-nested-template`
 - `sql-tuple-parameter`
 
 ## Ignore File

@@ -228,6 +228,7 @@ pub fn lint_source_with_config(
             path,
             source,
             template,
+            &templates,
             &module_context,
             &static_spread_analysis,
             &config.sql,
@@ -516,6 +517,7 @@ fn lint_template(
     path: &Path,
     source: &str,
     template: &TemplateStringInfo,
+    templates: &[TemplateStringInfo],
     module_context: &ModuleContext,
     static_spread_analysis: &StaticSpreadAnalysis,
     sql_config: &SqlConfig,
@@ -531,7 +533,7 @@ fn lint_template(
 
     #[cfg(not(feature = "sql"))]
     {
-        let _ = sql_config;
+        let _ = (templates, sql_config);
         if language == "sql" {
             return Ok(Vec::new());
         }
@@ -541,6 +543,7 @@ fn lint_template(
         return Ok(lint_sql_template(
             path,
             template,
+            templates,
             module_context,
             sql_config,
         ));
@@ -612,12 +615,14 @@ fn lint_template(
 fn lint_sql_template(
     path: &Path,
     template: &TemplateStringInfo,
+    templates: &[TemplateStringInfo],
     module_context: &ModuleContext,
     sql_config: &SqlConfig,
 ) -> Vec<LintDiagnostic> {
     let library = crate::sql::library_for(sql_config, template);
+    let embedded = is_in_sql_interpolation(template, templates);
     let (mut diagnostics, statement_count) =
-        match crate::sql::check_template(sql_config, template, library) {
+        match crate::sql::check_template(sql_config, template, library, module_context, embedded) {
             Ok(statement_count) => (Vec::new(), statement_count),
             Err(error) => (
                 backend_error_diagnostics(path, template, "sql", error),
@@ -629,6 +634,24 @@ fn lint_sql_template(
     }
     sort_and_dedup_diagnostics(&mut diagnostics);
     diagnostics
+}
+
+#[cfg(feature = "sql")]
+fn is_in_sql_interpolation(
+    template: &TemplateStringInfo,
+    templates: &[TemplateStringInfo],
+) -> bool {
+    let start = (template.location.start_line, template.location.start_column);
+    let end = (template.location.end_line, template.location.end_column);
+    templates
+        .iter()
+        .filter(|other| other.language.as_deref().and_then(normalize_language) == Some("sql"))
+        .flat_map(|other| &other.parts)
+        .any(|part| {
+            matches!(part, TemplatePart::Interpolation(interpolation)
+                if (interpolation.location.start_line, interpolation.location.start_column) <= start
+                    && end <= (interpolation.location.end_line, interpolation.location.end_column))
+        })
 }
 
 fn lint_backend_template(

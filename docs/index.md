@@ -24,7 +24,7 @@ t-linter validates and formats embedded languages inside Python template strings
 - **Interpolation Type Checking** - Optional LSP diagnostics for JSON, YAML, TOML, psycopg SQL, and TDOM interpolations through Ty, Pyright, or Pyrefly
 - **SQL Catalog Cache** - Narrows psycopg SQL parameters from PostgreSQL metadata, even when the editor session has no live database
 - **JSON Schema Binding** - Checks JSON template keys and static value shapes against `TypedDict` or dataclass models with `Json(schema=...)`
-- **Callee Inference** - Detects backend languages from helpers such as `tdom.html(...)`
+- **Callee Inference** - Detects backend languages from helpers such as `tdom.html(...)` and SQLAlchemy's `tstring(...)`
 - **Fast** - Single Rust binary with Tree-sitter parsers
 
 ## Supported Languages

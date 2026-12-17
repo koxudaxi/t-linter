@@ -201,6 +201,40 @@ impl SlotKind {
     }
 }
 
+/// What a template's SQL is where it is used.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum SqlShape {
+    /// One or more whole statements, as when the template is executed.
+    #[default]
+    Statement,
+    /// A statement, or a clause embedded in one: expressions, such as a condition or a
+    /// column list without aliases, `ORDER BY` items, or `FROM` items with their joins.
+    StatementOrClause,
+}
+
+impl SqlShape {
+    /// The grammars the SQL may follow, tried in order.
+    fn grammars(self) -> &'static [Grammar] {
+        match self {
+            Self::Statement => &[Grammar::Statements],
+            Self::StatementOrClause => &[
+                Grammar::Statements,
+                Grammar::Expressions,
+                Grammar::OrderByItems,
+                Grammar::FromItems,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Grammar {
+    Statements,
+    Expressions,
+    OrderByItems,
+    FromItems,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StandIn {
     Name,
@@ -220,7 +254,7 @@ pub fn check_template_with_profile(
     template: &TemplateInput,
     profile: SqlProfile,
 ) -> BackendResult<()> {
-    check_template_with_slots(template, profile, &[]).map(|_| ())
+    check_template_with_slots(template, profile, &[], SqlShape::Statement).map(|_| ())
 }
 
 /// Checks the SQL `template` becomes in `dialect` when each interpolation is the kind at
@@ -232,6 +266,9 @@ pub fn check_template_with_profile(
 /// several tokens tries the next one where the SQL rejects the current one, so the
 /// template is reported only when no token of the kind fits.
 ///
+/// The SQL is valid when it follows one of the `shape`'s grammars; when it follows none,
+/// the error is the one it has as a statement. A clause counts as one statement.
+///
 /// Returns the number of statements, or `None` when the SQL cannot be checked: it does
 /// not parse but the template has a [`SlotKind::Fragment`] slot, which may supply any SQL,
 /// or it nests deeper than the parser's recursion limit.
@@ -239,26 +276,35 @@ pub fn check_template_with_slots(
     template: &TemplateInput,
     dialect: SqlDialect,
     slots: &[SlotKind],
+    shape: SqlShape,
 ) -> BackendResult<Option<usize>> {
     let parser_dialect = dialect.parser_dialect();
     let name_prefix = stand_in_name_prefix(template);
-    // The stand-in each interpolation currently tries, by `interpolation_index`.
-    let mut choices = HashMap::new();
-    loop {
-        let sql = RenderedSql::new(template, dialect, slots, &name_prefix, &choices);
-        let failure = match sql.parse(parser_dialect.as_ref()) {
-            Ok(statement_count) => return Ok(statement_count),
-            Err(failure) => failure,
-        };
-        if let Some(slot) = sql.slot_with_next_stand_in_at(&failure) {
-            choices.insert(slot.interpolation.interpolation_index, slot.choice + 1);
-            continue;
+    let mut statement_failure = None;
+    for grammar in shape.grammars() {
+        // The stand-in each interpolation currently tries, by `interpolation_index`.
+        let mut choices = HashMap::new();
+        loop {
+            let sql = RenderedSql::new(template, dialect, slots, &name_prefix, &choices);
+            let failure = match sql.parse(parser_dialect.as_ref(), *grammar) {
+                Ok(statement_count) => return Ok(statement_count),
+                Err(failure) => failure,
+            };
+            if let Some(slot) = sql.slot_with_next_stand_in_at(&failure) {
+                choices.insert(slot.interpolation.interpolation_index, slot.choice + 1);
+                continue;
+            }
+            if statement_failure.is_none() {
+                statement_failure = Some((sql, failure));
+            }
+            break;
         }
-        if sql.has_fragment() {
-            return Ok(None);
-        }
-        return Err(sql.error(failure));
     }
+    let (sql, failure) = statement_failure.expect("every shape tries statements first");
+    if sql.has_fragment() {
+        return Ok(None);
+    }
+    Err(sql.error(failure))
 }
 
 /// A prefix that no static text contains, so no stand-in name equals a name the template
@@ -399,9 +445,13 @@ impl<'a> RenderedSql<'a> {
         }
     }
 
-    /// Parses the SQL and returns its statement count, or `None` when it nests deeper
-    /// than the parser can follow, so it is valid as far as anyone can tell.
-    fn parse(&self, dialect: &dyn Dialect) -> Result<Option<usize>, ParseFailure> {
+    /// Parses the SQL in `grammar` and returns its statement count, or `None` when it nests
+    /// deeper than the parser can follow, so it is valid as far as anyone can tell.
+    fn parse(
+        &self,
+        dialect: &dyn Dialect,
+        grammar: Grammar,
+    ) -> Result<Option<usize>, ParseFailure> {
         let tokens = Tokenizer::new(dialect, &self.text)
             .tokenize_with_location()
             .map_err(|error| ParseFailure {
@@ -414,8 +464,19 @@ impl<'a> RenderedSql<'a> {
             .map(|token| token.span)
             .collect::<Vec<_>>();
         let mut parser = Parser::new(dialect).with_tokens_with_locations(tokens);
-        let error = match parser.parse_statements() {
-            Ok(statements) => return Ok(Some(statements.len())),
+        let parsed = match grammar {
+            Grammar::Statements => parser.parse_statements().map(|statements| statements.len()),
+            Grammar::Expressions => parser.parse_comma_separated(Parser::parse_expr).map(|_| 1),
+            Grammar::OrderByItems => parser
+                .parse_comma_separated(Parser::parse_order_by_expr)
+                .map(|_| 1),
+            Grammar::FromItems => parser
+                .parse_comma_separated(Parser::parse_table_and_joins)
+                .map(|_| 1),
+        }
+        .and_then(|count| parser.expect_token(&Token::EOF).map(|_| count));
+        let error = match parsed {
+            Ok(statement_count) => return Ok(Some(statement_count)),
             Err(error) => error,
         };
         let (message, location) = match error {
@@ -704,7 +765,7 @@ mod tests {
         dialect: SqlDialect,
         slots: &[SlotKind],
     ) -> BackendResult<Option<usize>> {
-        check_template_with_slots(&template(parts), dialect, slots)
+        check_template_with_slots(&template(parts), dialect, slots, SqlShape::Statement)
     }
 
     fn error(parts: &[Part<'_>], dialect: SqlDialect, slots: &[SlotKind]) -> (String, SourceSpan) {
@@ -790,6 +851,39 @@ mod tests {
             "SELECT t_linter_slot_0_ FROM t_linter_slot_1_ WHERE a = t_linter_slot_2_ AND b = \
              t_linter_slot_3_ t_linter_slot_4_"
         );
+    }
+
+    #[test]
+    fn clauses_parse_where_a_statement_embeds_them() {
+        let clause = |parts: &[Part<'_>]| {
+            check_template_with_slots(
+                &template(parts),
+                SqlDialect::Generic,
+                &[],
+                SqlShape::StatementOrClause,
+            )
+        };
+        let condition = [T("a = "), S("{x}"), T(" AND b IS NOT NULL")];
+        assert_eq!(clause(&condition), Ok(Some(1)));
+        assert!(check(&condition, SqlDialect::Generic, &[]).is_err());
+        assert_eq!(
+            clause(&[T("users u JOIN orders o ON o.user_id = u.id")]),
+            Ok(Some(1))
+        );
+        assert_eq!(clause(&[T("created_at DESC NULLS LAST, id")]), Ok(Some(1)));
+        assert_eq!(
+            clause(&[T("SELECT * FROM t WHERE a = "), S("{x}")]),
+            Ok(Some(1))
+        );
+        assert_eq!(clause(&[T("SELECT 1; SELECT 2")]), Ok(Some(2)));
+
+        // SQL that is neither reports what it lacks as a statement.
+        let error = clause(&[T("SELEC * FROM t")]).expect_err("typo");
+        assert_eq!(
+            error.diagnostics[0].message,
+            "Expected: an SQL statement, found: SELEC"
+        );
+        assert!(clause(&[T("a = = 1")]).is_err());
     }
 
     #[test]

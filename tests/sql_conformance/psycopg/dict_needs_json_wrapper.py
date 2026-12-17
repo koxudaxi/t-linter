@@ -1,4 +1,5 @@
-# expect: sql-dict-needs-json-wrapper
+# expect: sql-dict-needs-json-wrapper:error
+# runtime: raises
 from typing import Annotated
 from string.templatelib import Template
 

@@ -4,7 +4,7 @@ t-linter supports syntax highlighting and validation for the following embedded 
 
 ## Language Detection
 
-Languages are detected through direct annotations, function parameter annotations, type aliases, and supported callee inference such as `tdom.html(...)`.
+Languages are detected through direct annotations, function parameter annotations, type aliases, and supported callee inference such as `tdom.html(...)` or SQLAlchemy's `tstring(...)`.
 
 ```python
 from typing import Annotated
@@ -114,8 +114,8 @@ becomes in it. Parse errors point at the static text or the interpolation that
 breaks the statement, and name an interpolation as it is written, such as
 `{table}`.
 
-SQL templates without a library parse as generic SQL. Set the dialect your
-database speaks with `dialect`:
+SQL templates parse as generic SQL unless their library speaks one dialect
+only, as psycopg does. Set the dialect your database speaks with `dialect`:
 
 ```toml
 [tool.t-linter.sql]
@@ -184,6 +184,56 @@ the editor session has no live database.
 
 See [SQL Catalog Cache](usage/sql-catalog-cache.md) for the end-to-end workflow,
 CI behavior, and an example diagnostic.
+
+SQLAlchemy 2.1 templates are the templates passed to `tstring(...)` or
+`TString(...)` from `sqlalchemy`, `sqlalchemy.sql`, `sqlalchemy.sql.expression`
+or `sqlalchemy.sql.elements`, under any import alias:
+
+```python
+import sqlalchemy as sa
+from sqlalchemy import bindparam, column, tstring
+
+stmt = tstring(t"SELECT {column('name')} FROM users WHERE id = {user_id}")
+in_ids = sa.tstring(t"SELECT * FROM users WHERE id IN {bindparam('ids', ids, expanding=True)}")
+```
+
+SQLAlchemy rejects a raw template passed to `text()` or `execute()`, so such a
+template is not SQLAlchemy SQL. To apply SQLAlchemy's rules to templates
+annotated as `"sql"`, set `library = "sqlalchemy"`.
+
+The engine URL picks the database at runtime, so SQLAlchemy templates parse in
+the configured `dialect`. Each interpolation parses as what SQLAlchemy makes of
+it:
+
+| Interpolation | SQLAlchemy sends | Parses where SQL takes |
+|---------------|------------------|------------------------|
+| A call into `sqlalchemy`, such as `{column('id')}`, `{select(...)}`, `{bindparam(...)}`, `{func.count(...)}` or `{tstring(...)}` | the SQL the element renders | anything: a template with such an interpolation reports no parse error |
+| Anything else, such as `{user_id}` or `{User.id}` | a bound parameter, or the SQL of the element the name holds | a value or a name |
+
+A `tstring(...)` may be executed or embedded in another construct, such as
+`.where(tstring(...))`, `.order_by(tstring(...))` or
+`.select_from(tstring(...))`, and the call does not show which. So a SQLAlchemy
+template is valid when it parses as statements or as a clause: expressions such
+as a condition, `ORDER BY` items, or `FROM` items with their joins. When it
+parses as neither, the error is the one it has as a statement. A SQL template
+inside another SQL template's interpolation, such as
+`{tstring(t"id = {user_id}")}`, is checked the same way.
+
+SQLAlchemy templates report:
+
+| Rule | Severity | Reported for |
+|------|----------|--------------|
+| `sql-conversion-unsupported` | warning | `{value!r}`: SQLAlchemy ignores the conversion. The fix removes it. |
+| `sql-format-spec-unknown` | warning | any format spec, which SQLAlchemy ignores. `{table:i}` does not make a name; interpolate a SQL element such as `column()`, `table()` or `literal_column()`. |
+| `sql-nested-template` | error | a raw nested t-string such as `{t'id = 1'}`, which SQLAlchemy binds as a value the driver rejects. When the template is passed to `tstring(...)` directly, the fix wraps the nested t-string in the same call. |
+| `sql-dict-needs-json-wrapper` | error | a dict literal. The fix writes `literal(..., JSON)`. |
+| `sql-in-clause` | warning, error | `IN ({ids})` (warning: it fails when `ids` is a list) or `IN {ids}` (error: it always fails) where `{ids}` is not a call into `sqlalchemy`. When `ids` is a plain name, the fix writes `IN {bindparam('ids', ids, expanding=True)}`. |
+| `sql-multi-statement` | error | more than one statement: SQLAlchemy executes one at a time. |
+
+Fixes name `literal`, `JSON` and `bindparam` as written; import them from
+`sqlalchemy`. Tuples are not reported, because MySQL drivers expand a tuple
+parameter and other drivers reject it. SQLAlchemy templates get no
+interpolation type checks and no SQL catalog cache.
 
 ## HTML Notes
 
