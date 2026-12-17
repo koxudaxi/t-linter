@@ -1811,7 +1811,10 @@ When enabled, psycopg templates report:
 | `sql-tuple-parameter` | warning | a tuple literal, which psycopg sends as a composite value: a list is an array. No fix: a composite, point or range target takes the tuple. |
 | `sql-in-clause` | warning | `IN ({ids})`, which runs when `ids` is a scalar and fails when it is a list; for a list use `= ANY({ids})`. Reported where the SQL parses with `{ids}` as the only item of an `IN` or `NOT IN` list, so not for `position('a' IN ({s}))`. No fix: the right one depends on the value. `IN {ids}` is an `embedded-parse-error`, because PostgreSQL rejects a parameter there. |
 | `sql-multi-statement` | error | more than one statement in a query with bound parameters, which PostgreSQL rejects. A query without them runs every statement, because psycopg sends it with the simple query protocol; `sql.as_string()` and `sql.as_bytes()` run nothing. |
+| `sql-parameter-not-allowed` | error | a parameter (`{value}`, `:s`, `:b`, `:t`) where PostgreSQL takes only a constant: in a statement other than `SELECT`, `VALUES`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` and the statements that run one or take expressions (`EXPLAIN`, `DECLARE`, `CREATE TABLE AS`, `CALL`), such as `SET statement_timeout = {ms}` or `CREATE ROLE app PASSWORD {pw}`, or as the value of a typed literal, such as `INTERVAL {days} DAY` or `DATE {d}`, which is a quoted string. psycopg2 wrote the value into the SQL there. Not reported for `:l`, `sql.as_string()` and `sql.as_bytes()`, which write it into the SQL. No fix: write the value with `:l` in a statement, and cast or multiply a parameter in a typed literal, as in `{days} * INTERVAL '1 day'`. |
+| `sql-static-placeholder` | error | a bound parameter that the template's text writes, such as `WHERE id = :id` or `WHERE id = $1`: psycopg sends the text as written and makes parameters only from interpolations, so PostgreSQL rejects it, or reads the value of an interpolation that psycopg numbers `$1` too. Casts (`::jsonb`), the `?` operators, strings, comments, `PREPARE` and function bodies are not parameters. Not reported for `sql.as_string()` and `sql.as_bytes()`, whose SQL another call may bind. No fix: interpolate the value. |
 | `sql-interpolation-in-quotes` | error or warning | an interpolation inside a string literal, a quoted identifier or a comment, where PostgreSQL reads what psycopg writes as part of that token. A parameter (`{value}`, `:s`, `:b`, `:t`) is not substituted there, so `LIKE '%{name}%'` never uses the value and PostgreSQL rejects a parameter whose type it cannot tell, such as a str: an error, and a warning in a comment, where the value is meant to be unused. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()`, in a string literal is a warning: the quotes of a str end the literal, a number runs. `:i` in a quoted identifier is an error: its double quotes end the identifier. Not reported: `'{name:i}'::regclass`, `:l` and `:q` in a dollar-quoted function body, and `:l`, `:i` and `:q` in comments. No fix: joining the parts with `\|\|` breaks typed literals such as `INTERVAL '{n} days'`. |
+| `sql-interpolation-in-name` | error or warning | an interpolation glued to the letters of a name, such as `FROM logs_{day}` or `FROM {table:i}_archive`, where PostgreSQL reads what psycopg writes as part of that name. A parameter is never used there: an error. `:i` writes double quotes, which end the name: an error. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()`, is a warning: the quotes of a str end the name, a number joins it. Not reported: `:q`, names joined with a dot, such as `app.{table:i}`, and an interpolation next to another one, such as `{table:i}{suffix:q}`. No fix: interpolate the whole name with `:i`. |
 
 For catalog-backed parameter narrowing, configure a PostgreSQL connection and
 prepare the offline cache:
@@ -1864,7 +1867,7 @@ it:
 | A call of `text()`, `tstring()`, `literal_column()`, `TextClause()` or `TString()` from `sqlalchemy`, `sqlalchemy.sql`, `sqlalchemy.sql.expression` or `sqlalchemy.sql.elements` | its SQL text as written | anything: a template with such an interpolation reports no parse error |
 | A call through `func`, such as `{func.count(User.id)}` | a function call | a function call, which `OVER`, `FILTER` or `WITHIN GROUP` may follow |
 | Any other call into `sqlalchemy`, such as `{column('id')}`, `{select(...)}`, `{bindparam(...)}` or `{null()}`, or a Python literal, such as `{5}`, `{'a'}` or `{None}` | the SQL the element renders, or a bound parameter | a value, a name, `NULL`, or a parenthesized subquery or list |
-| Anything else, such as `{user_id}`, `{User.id}`, `{where}` or `{build_filter()}` | a bound parameter, or the SQL of the element it holds, which may be `text()` or `tstring()` | what the row above parses as or, where the template is a statement, SQL text that starts the query, as in `{base} WHERE ...`, continues it, as in `... FROM users u {joins} {where}`, or is empty |
+| Anything else, such as `{user_id}`, `{User.id}`, `{where}` or `{build_filter()}` | a bound parameter, or the SQL of the element it holds, which may be `text()` or `tstring()` | what the row above parses as or, where the template is a statement, SQL text that starts the query or an `UPDATE`, as in `{base} WHERE ...` or `{head} SET ...`, continues it, as in `... FROM users u {joins} {where}`, or is empty |
 
 So `tstring(t"SELEC * FROM {column('q')}")` reports `SELEC`, while
 `tstring(t"SELECT u.id FROM users u {joins} {where} {limit}")` is valid for
@@ -1877,12 +1880,16 @@ A `tstring(...)` may be executed, embedded in another construct, such as
 `.select_from(tstring(...))`, or interpolated into another template, and the
 call does not show which. So a SQLAlchemy template is valid when it parses as
 statements or as a clause: expressions such as a condition, `ORDER BY` items,
-`FROM` items with their joins, or a clause that continues a query and starts
-with its keyword, such as `WHERE ...`, `AND ...`, `JOIN ...`, `ON ...`,
-`ORDER BY ...`, `DESC`, `LIMIT ...`, `UNION ...`, `SET ...`, `VALUES ...` or
-`, column`. A misspelt keyword, such as `WHER ...`, starts no clause. When the
-template parses as none of these, the error is the one it has as the clause
-its first keyword starts, else as a statement.
+`FROM` items with their joins, a clause that continues a query and starts
+with its keyword, such as `FROM ...`, `WHERE ...`, `AND ...`, `JOIN ...`,
+`ON ...`, `ORDER BY ...`, `DESC`, `LIMIT ...`, `UNION ...`, `SET ...`,
+`VALUES ...`, `ON CONFLICT ...`, `ON DUPLICATE KEY UPDATE ...`,
+`RETURNING ...`, `DISTINCT ...`, `OVER (...)` or `, column`, or the head of a
+statement that SQL after it completes, such as `WITH recent AS (...)`,
+`EXPLAIN ...`, `INSERT INTO users (id, name)` or `UPDATE users`. A misspelt
+keyword, such as `WHER ...`, starts no clause. When the template parses as
+none of these, the error is the farthest one it has as a clause its first
+keyword starts, else the one it has as a statement.
 
 SQLAlchemy templates report:
 
@@ -1893,8 +1900,10 @@ SQLAlchemy templates report:
 | `sql-nested-template` | error | a raw nested t-string such as `{t'id = 1'}`, which SQLAlchemy binds as a value the driver rejects. When the template is passed to `tstring(...)` directly, the fix wraps the nested t-string in the same call. |
 | `sql-dict-needs-json-wrapper` | error | a dict literal. The fix writes `literal(..., JSON)` with the names the module imports from `sqlalchemy`, or as attributes of the imported `sqlalchemy` module; it is not offered when the module imports neither. |
 | `sql-in-clause` | warning | `IN ({ids})`, which fails when `ids` is a list, or `IN {ids}`, which runs only when `ids` is a SQL element that renders its own parentheses, such as `select(...)` or `bindparam('ids', ids, expanding=True)`; reported where the SQL parses with `{ids}` as the only item or the whole right side of an `IN` or `NOT IN` predicate, so not for `position('a' IN {s})`, and `{ids}` is not a call into `sqlalchemy`. No fix: the right one depends on the value. |
-| `sql-multi-statement` | error | more than one statement: SQLAlchemy executes one at a time. |
-| `sql-interpolation-in-quotes` | error or warning | an interpolation that is not a call into `sqlalchemy` inside a string literal, a quoted identifier or a comment, such as `LIKE '%{name}%'`. SQLAlchemy binds it as a parameter, which the database does not substitute there, so the value is never used, and drivers such as sqlite3 reject the parameter ("Incorrect number of bindings supplied"): an error, and a warning in a comment, where the value is meant to be unused and drivers that write values into the SQL run. A SQL element renders its SQL there as written and is not reported. No fix: joining the parts with `\|\|` is not concatenation in every database. |
+| `sql-multi-statement` | error or warning | more than one statement, which SQLAlchemy sends to the driver in one call. With `dialect = "sqlite"` an error: sqlite3 executes one statement at a time. Else a warning: mysqlclient and psycopg2 run every statement, while drivers such as PyMySQL, asyncpg and sqlite3 reject them. |
+| `sql-static-placeholder` | error | a bound parameter that the template's text writes, as the dialect reads one, such as `WHERE id = :id`, `WHERE id = ?` or `WHERE id = $1`: SQLAlchemy sends the text as written and binds only interpolations, so the driver rejects it or reads another value. `@name`, a variable in MySQL and MSSQL, casts, strings and comments are not parameters. No fix: interpolate the value. |
+| `sql-interpolation-in-quotes` | error or warning | an interpolation that is not a call into `sqlalchemy` inside a string literal, a quoted identifier or a comment, such as `LIKE '%{name}%'`. SQLAlchemy binds it as a parameter, which the database does not substitute there, so the value is never used. With `dialect = "sqlite"` an error, comments included: sqlite3 rejects the parameter the SQL does not take ("Incorrect number of bindings supplied"). Else a warning: drivers that write values into the SQL, such as PyMySQL, mysqlclient and psycopg2, run it when the value is a number, and in a comment. A SQL element renders its SQL there as written and is not reported. No fix: joining the parts with `\|\|` is not concatenation in every database. |
+| `sql-interpolation-in-name` | error or warning | an interpolation that is not a call into `sqlalchemy` glued to the letters of a name, such as `FROM logs_{day}`: SQLAlchemy binds it as a parameter, which the database reads as part of that name. An error with `dialect = "sqlite"`, else a warning, as for `sql-interpolation-in-quotes`: drivers that write values into the SQL make a number part of the name. A SQL element, such as `{literal_column(day)}`, renders its SQL there and is not reported. No fix: interpolate a SQL element for the whole name, such as `table()` or `literal_column()`. |
 
 Tuple and set literals are not reported: SQLAlchemy binds them as
 they are, and whether that works depends on the driver. SQLAlchemy
