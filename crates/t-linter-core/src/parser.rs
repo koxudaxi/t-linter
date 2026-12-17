@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -1739,9 +1739,9 @@ impl TemplateStringParser {
                 )?,
                 None => None,
             };
-            let kind = match (annotated, value) {
-                (Some(kind), _) => Some(kind),
-                (None, Some(value)) => self.psycopg_receiver_kind_for_expression(
+            // The value says more than the annotation, such as a pool's cursor factory.
+            let assigned = match value {
+                Some(value) => self.psycopg_receiver_kind_for_expression(
                     value,
                     source,
                     context,
@@ -1749,8 +1749,9 @@ impl TemplateStringParser {
                     scope_directives,
                     name_bindings,
                 )?,
-                (None, None) => None,
+                None => None,
             };
+            let kind = assigned.or(annotated);
             let Some(kind) = kind else {
                 continue;
             };
@@ -1866,6 +1867,7 @@ impl TemplateStringParser {
                     bindings: &bindings_by_scope,
                     scope_directives,
                     import_target: &import_target,
+                    budget: Cell::new(0),
                 };
                 // Only SQL libraries read what a name holds.
                 let reads_values = info.language.as_deref() == Some("sql");
@@ -1882,6 +1884,7 @@ impl TemplateStringParser {
                     };
                     interpolation.import_target = import_target(expression)?;
                     if reads_values && expression.kind() == "identifier" {
+                        names.budget.set(NAME_VALUES_BUDGET);
                         interpolation.bound_values = names
                             .of_name(expression, &mut HashSet::new())?
                             .filter(|values| !values.is_empty());
@@ -5410,6 +5413,21 @@ struct NameValues<'a, 'tree> {
     scope_directives: &'a [ScopeDirective],
     /// What an expression calls where it is, as an interpolation's `import_target`.
     import_target: &'a dyn Fn(Node) -> Result<Option<String>>,
+    /// The expressions left to read for the interpolation, beyond which its value is not
+    /// known, so chains of names stay cheap.
+    budget: Cell<usize>,
+}
+
+/// The expressions [`NameValues`] reads for one interpolation at most.
+const NAME_VALUES_BUDGET: usize = 256;
+
+/// Adds the values `values` does not hold yet.
+fn extend_unique(values: &mut Vec<BoundValue>, bound: Vec<BoundValue>) {
+    for value in bound {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
 }
 
 /// The values an expression may evaluate to, `None` when one is not known.
@@ -5419,6 +5437,10 @@ impl NameValues<'_, '_> {
     /// The values `expression` may evaluate to: those of a name, of either branch of a
     /// conditional expression, else the expression.
     fn of_expression(&self, expression: Node, visiting: &mut HashSet<usize>) -> Result<Bound> {
+        let Some(budget) = self.budget.get().checked_sub(1) else {
+            return Ok(None);
+        };
+        self.budget.set(budget);
         match expression.kind() {
             "identifier" => self.of_name(expression, visiting),
             "parenthesized_expression" => self.of_all([expression.named_child(0)], visiting),
@@ -5444,7 +5466,7 @@ impl NameValues<'_, '_> {
             else {
                 return Ok(None);
             };
-            values.extend(bound);
+            extend_unique(&mut values, bound);
         }
         Ok(Some(values))
     }
@@ -5490,7 +5512,7 @@ impl NameValues<'_, '_> {
             let Some(bound) = bound else {
                 return Ok(None);
             };
-            values.extend(bound);
+            extend_unique(&mut values, bound);
         }
         Ok(Some(values))
     }

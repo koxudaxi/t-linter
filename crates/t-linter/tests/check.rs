@@ -874,6 +874,29 @@ def loosely_annotated(x):
     let _ = fs::remove_dir_all(dir);
 }
 
+#[test]
+fn check_reads_long_chains_of_names_in_bounded_time() {
+    let dir = test_dir("sqlalchemy-name-chain");
+    let mut source = String::from("from sqlalchemy import tstring\n\nflag = True\na0 = 1\n");
+    for level in 1..=40 {
+        let previous = level - 1;
+        source.push_str(&format!(
+            "a{level} = a{previous} if flag else a{previous}\n"
+        ));
+    }
+    source.push_str("tstring(t\"SELECT * FROM users WHERE id = {a40}\")\n");
+    write_file(&dir.join("query.py"), &source);
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// A `ClientCursor` writes values into the SQL as literals and runs it, as a connection
 /// or pool whose `cursor_factory` is one does, so values may stand where PostgreSQL takes
 /// a constant and the query may hold more than one statement, while a placeholder its
@@ -887,7 +910,7 @@ fn check_psycopg_client_cursor_writes_values_as_literals() {
 from psycopg import ClientCursor, Cursor
 from psycopg_pool import ConnectionPool
 
-pool = ConnectionPool("", kwargs={"autocommit": True, "cursor_factory": ClientCursor})
+pool: ConnectionPool = ConnectionPool("", kwargs={"autocommit": True, "cursor_factory": ClientCursor})
 
 
 def client(cur: ClientCursor, ms: int):
