@@ -1638,7 +1638,7 @@ tstring(t"SELECT * FROM users WHERE id NOT IN {ids} AND active")
             (11, "sql-in-clause", "warning", 0),
             (12, "sql-in-clause", "warning", 0),
             (13, "sql-in-clause", "warning", 0),
-            (14, "sql-multi-statement", "error", 0),
+            (14, "sql-multi-statement", "warning", 0),
             (15, "sql-in-clause", "warning", 0),
         ],
         "{stdout}"
@@ -1649,6 +1649,41 @@ tstring(t"SELECT * FROM users WHERE id NOT IN {ids} AND active")
     assert!(message(11).contains("'IN ({x})' fails for a list"));
     assert!(message(12).contains("runs only when x is a SQL element"));
     assert!(message(15).contains("runs only when x is a SQL element"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_multi_statement_is_an_error_only_where_sqlite3_runs_it() {
+    let dir = test_dir("sqlalchemy-multi-statement");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import tstring
+
+tstring(t"CREATE TABLE a (id int); CREATE INDEX a_id ON a (id)")
+"#,
+    );
+
+    // sqlite3 executes one statement at a time; mysqlclient and psycopg2 run them all.
+    for (dialect, severity) in [
+        ("sqlite", "error"),
+        ("generic", "warning"),
+        ("postgresql", "warning"),
+        ("mysql", "warning"),
+    ] {
+        write_file(
+            &dir.join("pyproject.toml"),
+            &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+        );
+        let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let diagnostics = json["diagnostics"].as_array().unwrap();
+
+        assert_eq!(diagnostics.len(), 1, "{dialect}: {stdout}");
+        assert_eq!(diagnostics[0]["rule"], "sql-multi-statement");
+        assert_eq!(diagnostics[0]["severity"], severity, "{dialect}");
+    }
 
     let _ = fs::remove_dir_all(dir);
 }

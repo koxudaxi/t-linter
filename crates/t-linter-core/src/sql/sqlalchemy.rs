@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use tstring_sql::{EnclosingToken, InOperand, ParsedSql, SlotKind};
+use tstring_sql::{EnclosingToken, InOperand, ParsedSql, SlotKind, SqlDialect};
 
 use super::rules::{
     self, Finding, RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER,
@@ -20,6 +20,7 @@ const SQLALCHEMY_SOURCE_OF_TRUTH: &str = "SQLAlchemy 2.1 (https://docs.sqlalchem
 
 pub(super) fn lint_rules(
     path: &Path,
+    dialect: SqlDialect,
     template: &TemplateStringInfo,
     parsed: Option<&ParsedSql>,
     module_context: &ModuleContext,
@@ -51,7 +52,7 @@ pub(super) fn lint_rules(
                 (!is_sql_element(interpolation, module_context))
                     .then(|| interpolation_in_quotes(path, interpolation, token))
             }
-            Finding::MultiStatement => Some(multi_statement(path, template)),
+            Finding::MultiStatement => Some(multi_statement(path, dialect, template)),
         })
         .map(|mut diagnostic| {
             diagnostic.source_of_truth = Some(SQLALCHEMY_SOURCE_OF_TRUTH.to_string());
@@ -122,6 +123,15 @@ fn is_python_literal(expression: &str) -> bool {
                 | "none"
         )
     )
+}
+
+/// Whether SQLAlchemy runs the dialect's SQL only through sqlite3 or drivers built on it,
+/// such as aiosqlite, which execute one statement per call and bind each value as a
+/// parameter. Other dialects have drivers that run several statements in a call and write
+/// values into the SQL, such as mysqlclient for MySQL and psycopg2 for PostgreSQL, or are
+/// not known to lack them, so what fails there depends on the driver.
+fn runs_on_sqlite3_only(dialect: SqlDialect) -> bool {
+    dialect == SqlDialect::Sqlite
 }
 
 /// Whether the interpolation calls into SQLAlchemy, so is a SQL element rather than a value
@@ -296,12 +306,28 @@ fn interpolation_in_quotes(
     )
 }
 
-fn multi_statement(path: &Path, template: &TemplateStringInfo) -> LintDiagnostic {
+/// SQLAlchemy sends the statements to the driver in one call.
+fn multi_statement(
+    path: &Path,
+    dialect: SqlDialect,
+    template: &TemplateStringInfo,
+) -> LintDiagnostic {
+    let (severity, message) = if runs_on_sqlite3_only(dialect) {
+        (
+            LintSeverity::Error,
+            "SQLAlchemy sends the statements in one call, and sqlite3 executes one statement at a time; split into separate execute() calls",
+        )
+    } else {
+        (
+            LintSeverity::Warning,
+            "SQLAlchemy sends the statements in one call, which drivers such as PyMySQL, asyncpg and sqlite3 reject; split into separate execute() calls",
+        )
+    };
     template_diagnostic(
         path,
         RULE_MULTI_STATEMENT,
-        LintSeverity::Error,
-        "SQLAlchemy executes one statement at a time; split into separate execute() calls",
+        severity,
+        message,
         template,
         Some("single SQL statement"),
         Some("multiple SQL statements"),
