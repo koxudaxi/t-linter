@@ -1601,6 +1601,7 @@ external type checkers are not suppressed by these comments.
 - `sql-composable-spec-mismatch`
 - `sql-dict-needs-json-wrapper`
 - `sql-in-clause`
+- `sql-interpolation-in-quotes`
 - `sql-multi-statement`
 - `sql-nested-template`
 - `sql-tuple-parameter`
@@ -1761,6 +1762,9 @@ Without a library, t-linter does not know whether an interpolation is a
 parameter, a literal, a name or a parenthesized subquery, so it accepts any of
 them wherever SQL takes one: `SELECT * FROM {table}`, `WHERE id = {user_id}`,
 `varchar({length})` and `WHERE id IN {subquery}` all parse.
+An interpolation inside a string literal, a quoted identifier or a comment, such
+as `LIKE '%{name}%'`, is not reported without a library either: whether that
+works depends on what the template's processor writes there.
 
 psycopg templates always parse as PostgreSQL, whatever `dialect` says, and each
 interpolation parses as what psycopg makes of it:
@@ -1798,6 +1802,7 @@ When enabled, psycopg templates report:
 | `sql-tuple-parameter` | warning | a tuple literal, which psycopg sends as a composite value: a list is an array. No fix: a composite, point or range target takes the tuple. |
 | `sql-in-clause` | warning | `IN ({ids})`, which runs when `ids` is a scalar and fails when it is a list; for a list use `= ANY({ids})`. Reported where the SQL parses with `{ids}` as the only item of an `IN` or `NOT IN` list, so not for `position('a' IN ({s}))`. No fix: the right one depends on the value. `IN {ids}` is an `embedded-parse-error`, because PostgreSQL rejects a parameter there. |
 | `sql-multi-statement` | error | more than one statement in a query with bound parameters, which PostgreSQL rejects. A query without them runs every statement, because psycopg sends it with the simple query protocol; `sql.as_string()` and `sql.as_bytes()` run nothing. |
+| `sql-interpolation-in-quotes` | error or warning | an interpolation inside a string literal, a quoted identifier or a comment, where PostgreSQL reads what psycopg writes as part of that token. A parameter (`{value}`, `:s`, `:b`, `:t`) is not substituted there, so `LIKE '%{name}%'` never uses the value and PostgreSQL rejects a parameter whose type it cannot tell, such as a str: an error, and a warning in a comment, where the value is meant to be unused. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()`, in a string literal is a warning: the quotes of a str end the literal, a number runs. `:i` in a quoted identifier is an error: its double quotes end the identifier. Not reported: `'{name:i}'::regclass`, `:l` and `:q` in a dollar-quoted function body, and `:l`, `:i` and `:q` in comments. No fix: joining the parts with `\|\|` breaks typed literals such as `INTERVAL '{n} days'`. |
 
 For catalog-backed parameter narrowing, configure a PostgreSQL connection and
 prepare the offline cache:
@@ -1867,6 +1872,7 @@ SQLAlchemy templates report:
 | `sql-dict-needs-json-wrapper` | error | a dict literal. The fix writes `literal(..., JSON)` with the names the module imports from `sqlalchemy`, or as attributes of the imported `sqlalchemy` module; it is not offered when the module imports neither. |
 | `sql-in-clause` | warning | `IN ({ids})`, which fails when `ids` is a list, or `IN {ids}`, which runs only when `ids` is a SQL element that renders its own parentheses, such as `select(...)` or `bindparam('ids', ids, expanding=True)`; reported where the SQL parses with `{ids}` as the only item or the whole right side of an `IN` or `NOT IN` predicate, so not for `position('a' IN {s})`, and `{ids}` is not a call into `sqlalchemy`. No fix: the right one depends on the value. |
 | `sql-multi-statement` | error | more than one statement: SQLAlchemy executes one at a time. |
+| `sql-interpolation-in-quotes` | error or warning | an interpolation that is not a call into `sqlalchemy` inside a string literal, a quoted identifier or a comment, such as `LIKE '%{name}%'`. SQLAlchemy binds it as a parameter, which the database does not substitute there, so the value is never used, and drivers such as sqlite3 reject the parameter ("Incorrect number of bindings supplied"): an error, and a warning in a comment, where the value is meant to be unused and drivers that write values into the SQL run. A SQL element renders its SQL there as written and is not reported. No fix: joining the parts with `\|\|` is not concatenation in every database. |
 
 Tuple and set literals are not reported: SQLAlchemy binds them as
 they are, and whether that works depends on the driver. SQLAlchemy
