@@ -9,8 +9,8 @@ use tstring_sql::{EnclosingToken, InOperand, ParsedSql, SlotKind, SqlDialect};
 use super::rules::{
     self, Finding, RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER,
     RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_INTERPOLATION_IN_QUOTES, RULE_MULTI_STATEMENT,
-    RULE_NESTED_TEMPLATE, interpolation_diagnostic, location_range, remove_conversion_edit,
-    template_diagnostic,
+    RULE_NESTED_TEMPLATE, RULE_STATIC_PLACEHOLDER, interpolation_diagnostic, location_range,
+    remove_conversion_edit, span_diagnostic, template_diagnostic,
 };
 use crate::TemplateStringInfo;
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
@@ -53,6 +53,17 @@ pub(super) fn lint_rules(
                     .then(|| interpolation_in_quotes(path, interpolation, token))
             }
             Finding::MultiStatement => Some(multi_statement(path, dialect, template)),
+            Finding::StaticPlaceholder(placeholder) => Some(span_diagnostic(
+                path,
+                RULE_STATIC_PLACEHOLDER,
+                LintSeverity::Error,
+                format!(
+                    "SQLAlchemy sends '{}' as written and binds only interpolations, so the driver rejects it or reads another value; interpolate the value instead",
+                    placeholder.text
+                ),
+                template,
+                &placeholder.span,
+            )),
         })
         .map(|mut diagnostic| {
             diagnostic.source_of_truth = Some(SQLALCHEMY_SOURCE_OF_TRUTH.to_string());

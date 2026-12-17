@@ -9,9 +9,9 @@ use super::catalog::{CachedSqlCatalog, SqlCatalogQuery};
 use super::rules::{
     self, Finding, RULE_COMPOSABLE_SPEC_MISMATCH, RULE_CONVERSION_UNSUPPORTED,
     RULE_DICT_NEEDS_JSON_WRAPPER, RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE,
-    RULE_INTERPOLATION_IN_QUOTES, RULE_MULTI_STATEMENT, RULE_TUPLE_PARAMETER,
-    interpolation_diagnostic, interpolation_raw_subrange, location_range, remove_conversion_edit,
-    template_diagnostic,
+    RULE_INTERPOLATION_IN_QUOTES, RULE_MULTI_STATEMENT, RULE_STATIC_PLACEHOLDER,
+    RULE_TUPLE_PARAMETER, interpolation_diagnostic, interpolation_raw_subrange, location_range,
+    remove_conversion_edit, span_diagnostic, template_diagnostic,
 };
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
 use crate::parser::ModuleContext;
@@ -81,6 +81,20 @@ pub(super) fn lint_rules(
                         if slot_kind(interpolation, server_params) == SlotKind::Value)
                 })
                 .then(|| multi_statement(path, template)),
+            // `sql.as_string()` makes SQL text that another call may bind.
+            Finding::StaticPlaceholder(placeholder) => server_params.then(|| {
+                span_diagnostic(
+                    path,
+                    RULE_STATIC_PLACEHOLDER,
+                    LintSeverity::Error,
+                    format!(
+                        "psycopg sends '{}' as written and makes parameters only from interpolations, so PostgreSQL rejects it or reads another value; interpolate the value instead",
+                        placeholder.text
+                    ),
+                    template,
+                    &placeholder.span,
+                )
+            }),
         })
         .map(|mut diagnostic| {
             diagnostic.source_of_truth = Some(psycopg_source_of_truth());

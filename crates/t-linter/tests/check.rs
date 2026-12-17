@@ -1194,6 +1194,76 @@ literal_comment: Annotated[Template, "sql"] = t"SELECT 1 -- {name:l}\n"
 }
 
 #[test]
+fn check_sql_placeholders_in_static_text_are_reported_where_only_interpolations_bind() {
+    let dir = test_dir("sql-static-placeholders");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"sqlite\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import sql
+from sqlalchemy import tstring
+
+uid = 1
+conn = psycopg.connect("")
+conn.execute(t"SELECT * FROM users WHERE id = :uid")
+conn.execute(t"SELECT * FROM users WHERE id = $1 AND name = {uid}")
+conn.execute(t"SELECT data::jsonb ? 'a' FROM users WHERE note = ':x' -- $1\n")
+sql.as_string(t"SELECT * FROM users WHERE id = $1")
+tstring(t"SELECT * FROM users WHERE id = :uid")
+tstring(t"SELECT * FROM users WHERE id = ? AND name = {uid}")
+tstring(t"SELECT * FROM users WHERE name = ':uid' AND id = {uid}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["start_column"].as_u64().unwrap(),
+                diagnostic["end_column"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (7, 47, 51, "sql-static-placeholder", "error"),
+            (8, 47, 49, "sql-static-placeholder", "error"),
+            (11, 42, 46, "sql-static-placeholder", "error"),
+            (12, 42, 43, "sql-static-placeholder", "error"),
+        ],
+        "{stdout}"
+    );
+    assert!(
+        json["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("psycopg sends ':uid' as written")
+    );
+    assert!(
+        json["diagnostics"][2]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("SQLAlchemy sends ':uid' as written")
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_psycopg_multi_statement_is_an_error_only_with_bound_parameters() {
     let dir = test_dir("psycopg-sql-multi-statement");
     write_file(

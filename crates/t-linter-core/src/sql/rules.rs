@@ -4,7 +4,8 @@
 use std::path::Path;
 
 use tree_sitter::Parser;
-use tstring_sql::{EnclosingToken, InOperand, ParsedSql};
+use tstring_sql::{EnclosingToken, InOperand, ParsedSql, StaticPlaceholder};
+use tstring_syntax::SourceSpan;
 
 use crate::lint::{DiagnosticEdit, DiagnosticEditRange, LintDiagnostic, LintSeverity};
 use crate::parser::{InterpolationInfo, ModuleContext};
@@ -18,6 +19,7 @@ pub(super) const RULE_IN_CLAUSE: &str = "sql-in-clause";
 pub(super) const RULE_INTERPOLATION_IN_QUOTES: &str = "sql-interpolation-in-quotes";
 pub(super) const RULE_MULTI_STATEMENT: &str = "sql-multi-statement";
 pub(super) const RULE_NESTED_TEMPLATE: &str = "sql-nested-template";
+pub(super) const RULE_STATIC_PLACEHOLDER: &str = "sql-static-placeholder";
 pub(super) const RULE_TUPLE_PARAMETER: &str = "sql-tuple-parameter";
 
 pub(super) enum Finding<'a> {
@@ -36,6 +38,8 @@ pub(super) enum Finding<'a> {
     InQuotes(&'a InterpolationInfo, EnclosingToken),
     /// More than one statement in a template that parses.
     MultiStatement,
+    /// `:id` in the template's static text, which no interpolation binds.
+    StaticPlaceholder(StaticPlaceholder),
 }
 
 /// `parsed` is `None` when the SQL did not parse.
@@ -91,6 +95,13 @@ pub(super) fn findings<'a>(
     if parsed.is_some_and(|parsed| parsed.statement_count > 1) {
         findings.push(Finding::MultiStatement);
     }
+
+    findings.extend(
+        parsed
+            .into_iter()
+            .flat_map(|parsed| parsed.static_placeholders.iter().cloned())
+            .map(Finding::StaticPlaceholder),
+    );
 
     findings
 }
@@ -248,7 +259,47 @@ pub(super) fn template_diagnostic(
     expected_type: Option<&str>,
     found_type: Option<&str>,
 ) -> LintDiagnostic {
-    let range = location_range(&template.location);
+    located_diagnostic(
+        path,
+        rule,
+        severity,
+        message,
+        &template.location,
+        expected_type,
+        found_type,
+    )
+}
+
+/// A diagnostic on a span of the template's SQL; the library sets its `source_of_truth`.
+pub(super) fn span_diagnostic(
+    path: &Path,
+    rule: &str,
+    severity: LintSeverity,
+    message: impl Into<String>,
+    template: &TemplateStringInfo,
+    span: &SourceSpan,
+) -> LintDiagnostic {
+    located_diagnostic(
+        path,
+        rule,
+        severity,
+        message,
+        &template.backend_span_to_location(span),
+        None,
+        None,
+    )
+}
+
+fn located_diagnostic(
+    path: &Path,
+    rule: &str,
+    severity: LintSeverity,
+    message: impl Into<String>,
+    location: &crate::parser::Location,
+    expected_type: Option<&str>,
+    found_type: Option<&str>,
+) -> LintDiagnostic {
+    let range = location_range(location);
     LintDiagnostic {
         rule: rule.to_string(),
         severity,

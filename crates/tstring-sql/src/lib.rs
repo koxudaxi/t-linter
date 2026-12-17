@@ -10,7 +10,9 @@ use std::fmt;
 use std::ops::ControlFlow;
 use std::str::FromStr;
 
-use sqlparser::ast::{Expr, Ident, InTarget, Spanned, Statement, Visit, Visitor};
+use sqlparser::ast::{
+    Expr, Ident, InTarget, Spanned, Statement, Value, ValueWithSpan, Visit, Visitor,
+};
 use sqlparser::dialect::{
     AnsiDialect, BigQueryDialect, ClickHouseDialect, DatabricksDialect, Dialect, DuckDbDialect,
     GenericDialect, HiveDialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect,
@@ -300,6 +302,19 @@ pub struct ParsedSql {
     /// The interpolations inside a token that starts before them, by
     /// `interpolation_index`: the SQL reads what they become as part of that token.
     pub enclosing_tokens: BTreeMap<usize, EnclosingToken>,
+    /// The bound parameters that the template's static text writes, such as `:id`, `$1`
+    /// or `?`, in template order. Not a parameter of a statement that names its own, as
+    /// `PREPARE` and the body of `CREATE FUNCTION` do, nor `@name`, which is a variable in
+    /// MySQL and MSSQL.
+    pub static_placeholders: Vec<StaticPlaceholder>,
+}
+
+/// A bound parameter that a template's static text writes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StaticPlaceholder {
+    /// The parameter as the template writes it, such as `:id`.
+    pub text: String,
+    pub span: SourceSpan,
 }
 
 /// How an interpolation is the right side of an `IN` predicate.
@@ -967,11 +982,14 @@ impl<'a> RenderedSql<'a> {
             token_spans,
             in_operands: BTreeMap::new(),
             string_identifiers: Vec::new(),
+            static_placeholders: Vec::new(),
+            statements_with_own_parameters: 0,
         };
         let _ = ast.visit(&mut walk);
         let parsed = ParsedSql {
             statement_count,
             in_operands: walk.in_operands,
+            static_placeholders: walk.static_placeholders,
             ..ParsedSql::default()
         };
         (parsed, walk.string_identifiers)
@@ -1273,10 +1291,47 @@ struct AstWalk<'s, 'a> {
     token_spans: &'s [Span],
     in_operands: BTreeMap<usize, InOperand>,
     string_identifiers: Vec<Span>,
+    static_placeholders: Vec<StaticPlaceholder>,
+    /// How many statements around the node name their own parameters.
+    statements_with_own_parameters: usize,
 }
 
 impl Visitor for AstWalk<'_, '_> {
     type Break = ();
+
+    fn pre_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
+        if names_own_parameters(statement) {
+            self.statements_with_own_parameters += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_statement(&mut self, statement: &Statement) -> ControlFlow<Self::Break> {
+        if names_own_parameters(statement) {
+            self.statements_with_own_parameters -= 1;
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<Self::Break> {
+        if let Value::Placeholder(text) = &value.value
+            && !text.starts_with('@')
+            && self.statements_with_own_parameters == 0
+        {
+            let (start, end) = self.sql.span_range(value.span);
+            if !self
+                .sql
+                .slots()
+                .any(|(piece, _)| piece.start <= start && end <= piece.end)
+            {
+                self.static_placeholders.push(StaticPlaceholder {
+                    text: text.clone(),
+                    span: self.sql.source_span(start, end),
+                });
+            }
+        }
+        ControlFlow::Continue(())
+    }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         self.in_operands
@@ -1304,6 +1359,17 @@ fn is_stand_in(expr: &Expr, sql: &RenderedSql<'_>) -> bool {
             .any(|(_, slot)| slot.name.as_deref() == Some(call.to_string().as_str())),
         _ => false,
     }
+}
+
+/// Whether the statement's placeholders are its own parameters: `PREPARE`'s, or a
+/// function's or procedure's in its body.
+fn names_own_parameters(statement: &Statement) -> bool {
+    matches!(
+        statement,
+        Statement::Prepare { .. }
+            | Statement::CreateFunction(_)
+            | Statement::CreateProcedure { .. }
+    )
 }
 
 fn next_token(token_index: usize) -> SourcePosition {
@@ -2490,6 +2556,72 @@ mod tests {
             ),
             none
         );
+    }
+
+    #[test]
+    fn placeholders_the_static_text_writes_are_told_from_stand_ins() {
+        let placeholders = |parts: &[Part<'_>], dialect: SqlDialect, slots: &[SlotKind]| {
+            check_template_with_slots(&template(parts), dialect, slots, SqlShape::Statement).map(
+                |parsed| {
+                    parsed.map(|parsed| {
+                        parsed
+                            .static_placeholders
+                            .into_iter()
+                            .map(|placeholder| (placeholder.text, placeholder.span))
+                            .collect::<Vec<_>>()
+                    })
+                },
+            )
+        };
+        let at = |text: &str, start: usize| {
+            Ok(Some(vec![(
+                text.to_string(),
+                SourceSpan::between(position(0, start), position(0, start + text.len())),
+            )]))
+        };
+        let none = Ok(Some(Vec::new()));
+        let value = [SlotKind::Value];
+        let filter = "SELECT * FROM t WHERE id = ";
+        for (sql, dialect) in [
+            (":uid", SqlDialect::Generic),
+            (":uid", SqlDialect::PostgreSql),
+            ("$1", SqlDialect::PostgreSql),
+            ("?", SqlDialect::Sqlite),
+            ("?", SqlDialect::MySql),
+            (":1", SqlDialect::Oracle),
+        ] {
+            let parts = [T(&format!("{filter}{sql} AND name = ")), S("{name}")];
+            assert_eq!(
+                placeholders(&parts, dialect, &value),
+                at(sql, filter.len()),
+                "{dialect}: {sql}"
+            );
+        }
+        // The stand-in of an unknown slot that parses as a parameter is no placeholder.
+        assert_eq!(
+            placeholders(
+                &[T("SELECT * FROM t LIMIT "), S("{n}")],
+                SqlDialect::Snowflake,
+                &[]
+            ),
+            none
+        );
+
+        // Casts, PostgreSQL's `?` operators, strings and comments write no parameter, nor
+        // does a statement with parameters of its own, nor a MySQL variable.
+        for (sql, dialect) in [
+            (
+                "SELECT data::jsonb ? 'a', data ?| array['a'] FROM t WHERE note = ':x' -- :y",
+                SqlDialect::PostgreSql,
+            ),
+            (
+                "PREPARE p (int) AS SELECT * FROM t WHERE id = $1",
+                SqlDialect::PostgreSql,
+            ),
+            ("SELECT * FROM t WHERE id = @id", SqlDialect::MySql),
+        ] {
+            assert_eq!(placeholders(&[T(sql)], dialect, &[]), none, "{sql}");
+        }
     }
 
     #[test]
