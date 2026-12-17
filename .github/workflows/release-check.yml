@@ -44,7 +44,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             maturin_args: --release --out dist --compatibility pypi -i python3.14
           - os: macos
-            runner: macos-14
+            runner: macos-15
             target: aarch64-apple-darwin
             maturin_args: --release --out dist --compatibility pypi
           - os: windows
