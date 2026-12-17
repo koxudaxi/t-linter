@@ -7,7 +7,7 @@ use std::path::Path;
 use tstring_sql::SlotKind;
 
 use super::rules::{
-    self, Finding, IndexedPart, PartRef, RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER,
+    self, Finding, RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER,
     RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_MULTI_STATEMENT, RULE_NESTED_TEMPLATE,
     interpolation_diagnostic, location_range, remove_conversion_edit, template_diagnostic,
 };
@@ -41,9 +41,9 @@ pub(super) fn lint_rules(
             }
             // MySQL drivers expand a tuple parameter, others reject it.
             Finding::TupleLiteral(_) => None,
-            Finding::InClause(interpolation, previous, _) => {
+            Finding::InClause(interpolation, parenthesized) => {
                 (!is_sql_element(interpolation, module_context))
-                    .then(|| in_clause(path, previous, interpolation))
+                    .then(|| in_clause(path, interpolation, parenthesized))
             }
             Finding::MultiStatement => Some(multi_statement(path, template)),
         })
@@ -71,36 +71,7 @@ pub(super) fn slot_kind(
 /// that SQLAlchemy binds.
 fn is_sql_element(interpolation: &InterpolationInfo, module_context: &ModuleContext) -> bool {
     rules::resolve_expression_target(&interpolation.expression, module_context)
-        .is_some_and(|target| is_in_sqlalchemy(&target))
-}
-
-fn is_in_sqlalchemy(target: &str) -> bool {
-    target
-        .strip_prefix("sqlalchemy")
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-}
-
-/// How the module can write SQLAlchemy's `name`: the name it imports from SQLAlchemy,
-/// else the name as an attribute of the `sqlalchemy` module it imports.
-fn sqlalchemy_name(name: &str, module_context: &ModuleContext) -> Option<String> {
-    let imports = &module_context.imports;
-    let imported = imports
-        .iter()
-        .filter(|(_, target)| {
-            is_in_sqlalchemy(target)
-                && target
-                    .rsplit_once('.')
-                    .is_some_and(|(_, last)| last == name)
-        })
-        .map(|(local, _)| local.clone())
-        .min();
-    imported.or_else(|| {
-        imports
-            .iter()
-            .filter(|(_, target)| *target == "sqlalchemy")
-            .map(|(local, _)| format!("{local}.{name}"))
-            .min()
-    })
+        .is_some_and(|target| rules::is_within(&target, "sqlalchemy"))
 }
 
 fn conversion_ignored(
@@ -181,8 +152,8 @@ fn dict_needs_json_wrapper(
     module_context: &ModuleContext,
 ) -> LintDiagnostic {
     // The fix writes names the module has imported.
-    let suggested_edits = sqlalchemy_name("literal", module_context)
-        .zip(sqlalchemy_name("JSON", module_context))
+    let suggested_edits = rules::imported_name("sqlalchemy.literal", module_context)
+        .zip(rules::imported_name("sqlalchemy.JSON", module_context))
         .map(|(literal, json)| DiagnosticEdit {
             range: location_range(&interpolation.location),
             new_text: format!("{literal}({}, {json})", interpolation.expression),
@@ -207,11 +178,10 @@ fn dict_needs_json_wrapper(
 /// interpolation does not show which, and no edit fits every value.
 fn in_clause(
     path: &Path,
-    previous: IndexedPart<'_>,
     interpolation: &InterpolationInfo,
+    parenthesized: bool,
 ) -> LintDiagnostic {
-    let message = if matches!(previous.part, PartRef::Static(text) if text.trim_end().ends_with('('))
-    {
+    let message = if parenthesized {
         "SQLAlchemy binds the value as one parameter, so 'IN ({x})' fails for a list; for a list use 'IN {bindparam(\"name\", values, expanding=True)}'"
     } else {
         "SQLAlchemy binds a value as one parameter, so 'IN {x}' runs only when x is a SQL element that renders its own parentheses, such as select() or bindparam(\"name\", values, expanding=True)"
