@@ -31,7 +31,6 @@ pub struct ModuleContext {
 
 #[derive(Debug, Clone)]
 struct ScopedImportBinding {
-    scope: ScopeKey,
     name: String,
     binding_start: usize,
     import_target: String,
@@ -914,16 +913,14 @@ impl TemplateStringParser {
                 };
 
                 if let Some(binding_node) = import_alias_node.or(import_name_node) {
-                    let scope = enclosing_scope(binding_node);
                     module_type_data
                         .scoped_import_bindings
                         .push(ScopedImportBinding {
-                            scope,
                             name: key.clone(),
                             binding_start: binding_node.start_byte(),
                             import_target: value.clone(),
                         });
-                    if matches!(scope.kind, ScopeKind::Module) {
+                    if matches!(enclosing_scope(binding_node).kind, ScopeKind::Module) {
                         module_type_data.imports.insert(key, value);
                     }
                 }
@@ -1865,6 +1862,7 @@ impl TemplateStringParser {
                 let names = NameValues {
                     root: tree.root_node(),
                     source,
+                    name_bindings,
                     bindings: &bindings_by_scope,
                     scope_directives,
                     import_target: &import_target,
@@ -2819,8 +2817,10 @@ impl TemplateStringParser {
         Ok(context.callable_signatures.get(&import_target))
     }
 
-    /// What the callee refers to through the imports in scope where it is called, with the
-    /// attributes written after its root name; a local definition refers to itself.
+    /// What the callee refers to through the binding of its root name that is active where
+    /// it is called, with the attributes written after that name: the import's target, or
+    /// for a local definition, itself. A name no scope binds there refers to the module's
+    /// import, or to a signature the module has for it.
     fn resolve_callee_import_target(
         &self,
         callee: &str,
@@ -2833,55 +2833,46 @@ impl TemplateStringParser {
     ) -> Result<Option<String>> {
         let root = root_identifier_text(callee);
         let root_identifier = callee_node.and_then(root_identifier_node);
-        let import_target = match root_identifier {
-            Some(identifier) => resolve_import_target_for_identifier(
-                identifier,
-                source,
-                scope_directives,
-                &context.scoped_import_bindings,
-            )?,
-            None => None,
-        }
-        .or_else(|| context.imports.get(root).cloned());
-
-        if callee.contains('.') {
-            let Some(import_target) = import_target else {
-                return Ok(None);
-            };
-            if root_identifier.is_none()
-                || module_reference_is_shadowed(
-                    callee_node,
-                    source,
-                    assignments,
-                    scope_directives,
-                    name_bindings,
-                )?
-            {
-                return Ok(None);
+        let active = match root_identifier {
+            Some(identifier) => {
+                active_name_binding(identifier, source, scope_directives, name_bindings)?
             }
-            let suffix = &callee[root.len()..];
-            return Ok(Some(format!("{import_target}{suffix}")));
-        }
+            None => None,
+        };
+        let import_target = match active {
+            Some(binding) if binding.kind == NameBindingKind::Import => context
+                .scoped_import_bindings
+                .iter()
+                .find(|import| {
+                    import.binding_start == binding.binding_start && import.name == binding.name
+                })
+                .map(|import| import.import_target.clone()),
+            Some(_) => None,
+            None => context.imports.get(root).cloned(),
+        };
 
         if import_target.is_some()
-            && direct_callable_reference_is_shadowed(
-                callee_node,
-                source,
-                assignments,
-                scope_directives,
-                name_bindings,
-                context.local_callable_signature_names.contains(callee),
-            )?
+            && let Some(identifier) = root_identifier
+            && reference_is_shadowed(identifier, source, assignments, scope_directives)?
         {
             return Ok(None);
         }
 
-        Ok(import_target.or_else(|| {
-            context
-                .callable_signatures
-                .contains_key(callee)
-                .then(|| callee.to_string())
-        }))
+        if callee.contains('.') {
+            let Some(import_target) = import_target.filter(|_| root_identifier.is_some()) else {
+                return Ok(None);
+            };
+            let suffix = &callee[root.len()..];
+            return Ok(Some(format!("{import_target}{suffix}")));
+        }
+
+        let refers_to_itself = match active {
+            Some(binding) if binding.kind != NameBindingKind::Import => {
+                context.local_callable_signature_names.contains(callee)
+            }
+            _ => context.callable_signatures.contains_key(callee),
+        };
+        Ok(import_target.or_else(|| refers_to_itself.then(|| callee.to_string())))
     }
 
     fn resolve_template_hint_from_type_node(
@@ -4826,12 +4817,7 @@ fn resolve_prior_psycopg_receiver_kind(
     scope_directives: &[ScopeDirective],
     name_bindings: &[NameBinding],
 ) -> Result<Option<PsycopgReceiverKind>> {
-    let Some(binding) = resolve_prior_name_binding_for_identifier(
-        identifier,
-        source,
-        name_bindings,
-        scope_directives,
-    )?
+    let Some(binding) = active_name_binding(identifier, source, scope_directives, name_bindings)?
     else {
         return Ok(None);
     };
@@ -4846,30 +4832,6 @@ fn resolve_prior_psycopg_receiver_kind(
                 && candidate.binding_start == binding.binding_start
         })
         .map(|binding| binding.kind))
-}
-
-fn resolve_prior_name_binding_for_identifier(
-    identifier: Node,
-    source: &str,
-    bindings: &[NameBinding],
-    scope_directives: &[ScopeDirective],
-) -> Result<Option<NameBinding>> {
-    let name = identifier.utf8_text(source.as_bytes())?;
-    let scope_chain = filtered_scope_chain(identifier, name, scope_directives);
-    let use_position = identifier.start_byte();
-
-    for scope in &scope_chain {
-        if let Some(binding) = bindings.iter().rev().find(|binding| {
-            binding.name == name
-                && binding.scope.start == scope.start
-                && binding.scope.end == scope.end
-                && binding.binding_start < use_position
-        }) {
-            return Ok(Some(binding.clone()));
-        }
-    }
-
-    Ok(None)
 }
 
 fn resolve_callable_parameter<'a>(
@@ -5223,7 +5185,8 @@ fn collect_name_bindings(tree: &Tree, source: &str) -> Result<Vec<NameBinding>> 
         }
     }
 
-    bindings.sort_by_key(|binding| binding.binding_start);
+    // By name, then in source order, which `active_name_binding` reads.
+    bindings.sort_by(|a, b| (&a.name, a.binding_start).cmp(&(&b.name, b.binding_start)));
     Ok(bindings)
 }
 
@@ -5391,26 +5354,47 @@ fn resolve_assignment_for_identifier(
     Ok(None)
 }
 
-fn resolve_name_binding_for_identifier(
+/// The binding of the name `identifier` reads that is active where it is evaluated, among
+/// `bindings`, which are sorted by name and then by position: in the scope that evaluates
+/// it, the last one before it, or in a function, where any binding makes the name local,
+/// the last one when none comes before; in a scope that a function around the identifier
+/// is nested in, the last one, since the function runs after the scope has run.
+fn active_name_binding<'a>(
     identifier: Node,
     source: &str,
-    bindings: &[NameBinding],
     scope_directives: &[ScopeDirective],
-) -> Result<Option<NameBindingKind>> {
+    bindings: &'a [NameBinding],
+) -> Result<Option<&'a NameBinding>> {
     let name = identifier.utf8_text(source.as_bytes())?;
-    let scope_chain = filtered_scope_chain(identifier, name, scope_directives);
+    let first = bindings.partition_point(|binding| binding.name.as_str() < name);
+    let bindings = &bindings[first..];
+    let bindings = &bindings[..bindings.partition_point(|binding| binding.name == name)];
+    if bindings.is_empty() {
+        return Ok(None);
+    }
+    let scopes = scope_chain(identifier);
+    let resolving = filter_scope_chain(scopes.clone(), name, scope_directives);
     let use_position = identifier.start_byte();
+    let mut in_function = false;
 
-    for scope in &scope_chain {
-        if let Some(binding) = bindings.iter().rev().find(|binding| {
-            binding.name == name
-                && binding.scope.start == scope.start
-                && binding.scope.end == scope.end
-                && (scope_uses_function_like_binding_rules(scope.kind)
-                    || binding.binding_start < use_position)
-        }) {
-            return Ok(Some(binding.kind));
+    for scope in scopes {
+        if resolving.contains(&scope) {
+            let mut in_scope = bindings.iter().filter(|binding| {
+                binding.scope.start == scope.start && binding.scope.end == scope.end
+            });
+            let binding = if in_function {
+                in_scope.next_back()
+            } else {
+                let last = in_scope.clone().next_back();
+                in_scope
+                    .rfind(|binding| binding.binding_start < use_position)
+                    .or(last.filter(|_| scope_uses_function_like_binding_rules(scope.kind)))
+            };
+            if binding.is_some() {
+                return Ok(binding);
+            }
         }
+        in_function |= scope_uses_function_like_binding_rules(scope.kind);
     }
 
     Ok(None)
@@ -5420,6 +5404,8 @@ fn resolve_name_binding_for_identifier(
 struct NameValues<'a, 'tree> {
     root: Node<'tree>,
     source: &'a str,
+    name_bindings: &'a [NameBinding],
+    /// The name bindings by scope and name.
     bindings: &'a HashMap<(ScopeKey, &'a str), Vec<&'a NameBinding>>,
     scope_directives: &'a [ScopeDirective],
     /// What an expression calls where it is, as an interpolation's `import_target`.
@@ -5463,8 +5449,8 @@ impl NameValues<'_, '_> {
         Ok(Some(values))
     }
 
-    /// The values of every binding of the name in the scope that resolves it, wherever the
-    /// binding is in that scope. `global`, `nonlocal`, a comprehension or an `except`
+    /// The values of every binding of the name in the scope of its active binding, wherever
+    /// the binding is in that scope. `global`, `nonlocal`, a comprehension or an `except`
     /// clause may rebind the name elsewhere, and no scope binds a builtin.
     fn of_name(&self, identifier: Node, visiting: &mut HashSet<usize>) -> Result<Bound> {
         let name = identifier.utf8_text(self.source.as_bytes())?;
@@ -5477,10 +5463,13 @@ impl NameValues<'_, '_> {
         {
             return Ok(None);
         }
-        let Some(bindings) = filtered_scope_chain(identifier, name, self.scope_directives)
-            .into_iter()
-            .find_map(|scope| self.bindings.get(&(scope, name)))
-        else {
+        let Some(bindings) = active_name_binding(
+            identifier,
+            self.source,
+            self.scope_directives,
+            self.name_bindings,
+        )?
+        .and_then(|active| self.bindings.get(&(active.scope, name))) else {
             return Ok(None);
         };
         let mut values = Vec::new();
@@ -5574,31 +5563,6 @@ fn scalar_annotation(annotation: &TypeExpr) -> Option<bool> {
     }
 }
 
-fn resolve_import_target_for_identifier(
-    identifier: Node,
-    source: &str,
-    scope_directives: &[ScopeDirective],
-    bindings: &[ScopedImportBinding],
-) -> Result<Option<String>> {
-    let name = identifier.utf8_text(source.as_bytes())?;
-    let scope_chain = filtered_scope_chain(identifier, name, scope_directives);
-    let use_position = identifier.start_byte();
-
-    for scope in &scope_chain {
-        if let Some(binding) = bindings.iter().rev().find(|binding| {
-            binding.name == name
-                && binding.scope.start == scope.start
-                && binding.scope.end == scope.end
-                && (scope_uses_function_like_binding_rules(scope.kind)
-                    || binding.binding_start < use_position)
-        }) {
-            return Ok(Some(binding.import_target.clone()));
-        }
-    }
-
-    Ok(None)
-}
-
 fn assignment_key_for_node_with_directives(
     identifier: Node,
     source: &str,
@@ -5667,8 +5631,15 @@ fn filtered_scope_chain(
     name: &str,
     scope_directives: &[ScopeDirective],
 ) -> Vec<ScopeKey> {
-    let mut scopes = scope_chain(node);
+    filter_scope_chain(scope_chain(node), name, scope_directives)
+}
 
+/// The scopes of `scopes`, a node's scope chain, that resolve `name` there.
+fn filter_scope_chain(
+    mut scopes: Vec<ScopeKey>,
+    name: &str,
+    scope_directives: &[ScopeDirective],
+) -> Vec<ScopeKey> {
     loop {
         let Some((index, scope)) = scopes
             .iter()
@@ -5954,86 +5925,19 @@ fn python_discovery_output_paths(index: usize) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-fn module_reference_is_shadowed(
-    callee_node: Option<Node>,
+/// Whether a binding the name bindings do not hold, an assignment the module tracks, a
+/// comprehension target or an `except` alias, rebinds `identifier` where it is read.
+fn reference_is_shadowed(
+    identifier: Node,
     source: &str,
     assignments: &[VariableAssignment],
     scope_directives: &[ScopeDirective],
-    name_bindings: &[NameBinding],
 ) -> Result<bool> {
-    let Some(callee_node) = callee_node else {
-        return Ok(false);
-    };
-    let Some(root_identifier) = root_identifier_node(callee_node) else {
-        return Ok(false);
-    };
-
-    if resolve_assignment_for_identifier(root_identifier, source, assignments, scope_directives)?
-        .is_some()
-    {
-        return Ok(true);
-    }
-
-    if comprehension_target_shadows_identifier(root_identifier, source)? {
-        return Ok(true);
-    }
-
-    if except_alias_shadows_identifier(root_identifier, source)? {
-        return Ok(true);
-    }
-
-    Ok(matches!(
-        resolve_name_binding_for_identifier(
-            root_identifier,
-            source,
-            name_bindings,
-            scope_directives,
-        )?,
-        Some(NameBindingKind::Definition | NameBindingKind::TypeAlias | NameBindingKind::Value)
-    ))
-}
-
-fn direct_callable_reference_is_shadowed(
-    callee_node: Option<Node>,
-    source: &str,
-    assignments: &[VariableAssignment],
-    scope_directives: &[ScopeDirective],
-    name_bindings: &[NameBinding],
-    has_local_callable_signature: bool,
-) -> Result<bool> {
-    let Some(callee_node) = callee_node else {
-        return Ok(false);
-    };
-    let Some(identifier) = root_identifier_node(callee_node) else {
-        return Ok(false);
-    };
-
-    if resolve_assignment_for_identifier(identifier, source, assignments, scope_directives)?
-        .is_some()
-    {
-        return Ok(true);
-    }
-
-    if comprehension_target_shadows_identifier(identifier, source)? {
-        return Ok(true);
-    }
-
-    if except_alias_shadows_identifier(identifier, source)? {
-        return Ok(true);
-    }
-
     Ok(
-        match resolve_name_binding_for_identifier(
-            identifier,
-            source,
-            name_bindings,
-            scope_directives,
-        )? {
-            Some(NameBindingKind::Value) => true,
-            Some(NameBindingKind::TypeAlias) => true,
-            Some(NameBindingKind::Definition) => !has_local_callable_signature,
-            _ => false,
-        },
+        resolve_assignment_for_identifier(identifier, source, assignments, scope_directives)?
+            .is_some()
+            || comprehension_target_shadows_identifier(identifier, source)?
+            || except_alias_shadows_identifier(identifier, source)?,
     )
 }
 

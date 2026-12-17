@@ -2873,6 +2873,49 @@ def captured(cfg):
     let _ = fs::remove_dir_all(dir);
 }
 
+/// `text` is SQLAlchemy's until a later `def` rebinds it, and in a function the module's
+/// last binding, so its result is SQL text, then a value.
+#[test]
+fn check_sqlalchemy_calls_follow_the_active_binding() {
+    let dir = test_dir("sqlalchemy-active-binding");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import text, tstring
+
+imported = tstring(t"SELECT * FROM users WHERE id IN {text('(1, 2)')}")
+
+
+def query():
+    return tstring(t"SELECT * FROM users WHERE id IN {text('(1, 2)')}")
+
+
+def text(sql: str) -> str:
+    return sql
+
+
+local = tstring(t"SELECT * FROM users WHERE id IN {text('(1, 2)')}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "sql-in-clause");
+            diagnostic["start_line"].as_u64().unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(lines, [7, 14], "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn check_sqlalchemy_templates_parse_in_the_configured_dialect() {
     for (config, parse_errors) in [
@@ -4872,6 +4915,70 @@ template: Annotated[Template, "thtml"] = t"<Button disabled='yes' />"
         .collect::<Vec<_>>();
     assert!(rules.contains(&"component-missing-prop".to_string()));
     assert!(rules.contains(&"component-prop-type-error".to_string()));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A component is the binding of its name that is active where the template is
+/// evaluated: an import until a later `def` rebinds the name, and in a function the module's
+/// last binding.
+#[test]
+fn check_tdom_component_follows_the_active_binding() {
+    let dir = test_dir("tdom-active-binding");
+    write_file(
+        &dir.join("components.py"),
+        r#"def Button(*, label: str) -> object:
+    return None
+"#,
+    );
+    write_file(
+        &dir.join("page.py"),
+        r#"from tdom import html
+from components import Button
+
+imported = html(t"<{Button} title='OK' />")
+
+
+def render():
+    return html(t"<{Button} title='OK' />")
+
+
+def Button(*, title: str) -> object:
+    return None
+
+
+local = html(t"<{Button} title='OK' />")
+broken = html(t"<{Button} label='OK' />")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "page.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let mut diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    diagnostics.sort_unstable();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (4, "component-missing-prop"),
+            (4, "component-unexpected-prop"),
+            (16, "component-missing-prop"),
+            (16, "component-unexpected-prop"),
+        ],
+        "{stdout}"
+    );
 
     let _ = fs::remove_dir_all(dir);
 }
