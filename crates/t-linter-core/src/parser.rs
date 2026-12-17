@@ -307,7 +307,13 @@ pub struct TemplateStringParser {
     module_cache: RefCell<HashMap<PathBuf, Option<Arc<ImportedModule>>>>,
     /// Signatures of imported modules' own definitions, read during the current parse.
     local_signature_memo: RefCell<HashMap<(ModuleCacheKey, String), Option<CallableSignature>>>,
+    /// Template languages that classes inherit from their bases, resolved during the
+    /// current parse. Bases shared by many classes are walked once.
+    marker_bases_memo: RefCell<HashMap<(ModuleCacheKey, String), Option<String>>>,
     current_file_path: Option<PathBuf>,
+    /// The source being checked. An import that leads back to its file reads this, not
+    /// the file on disk, which an editor may not have saved yet.
+    current_source: String,
     runtime_python_search_roots: Option<Vec<PathBuf>>,
     last_module_context: ModuleContext,
     last_module_type_data: ModuleTypeData,
@@ -326,7 +332,9 @@ impl TemplateStringParser {
             module_path_memo: RefCell::new(HashMap::new()),
             module_cache: RefCell::new(HashMap::new()),
             local_signature_memo: RefCell::new(HashMap::new()),
+            marker_bases_memo: RefCell::new(HashMap::new()),
             current_file_path: None,
+            current_source: String::new(),
             runtime_python_search_roots: None,
             last_module_context: ModuleContext::default(),
             last_module_type_data: ModuleTypeData::default(),
@@ -392,6 +400,8 @@ impl TemplateStringParser {
         self.module_path_memo.borrow_mut().clear();
         self.module_cache.borrow_mut().clear();
         self.local_signature_memo.borrow_mut().clear();
+        self.marker_bases_memo.borrow_mut().clear();
+        self.current_source = source.to_string();
         if self.runtime_python_search_roots.is_none() {
             self.runtime_python_search_roots = Some(discover_runtime_python_search_roots());
         }
@@ -674,7 +684,11 @@ impl TemplateStringParser {
             return Ok(Some(language));
         }
 
-        let visit_key = SymbolVisit::MarkerBases(module_type_data.module_key.clone(), name.into());
+        let memo_key = (module_type_data.module_key.clone(), name.to_string());
+        if let Some(inherited) = self.marker_bases_memo.borrow().get(&memo_key) {
+            return Ok(inherited.clone());
+        }
+        let visit_key = SymbolVisit::MarkerBases(memo_key.0.clone(), memo_key.1.clone());
         if !visited.insert(visit_key.clone()) {
             return Ok(None);
         }
@@ -689,6 +703,9 @@ impl TemplateStringParser {
             }
         }
         visited.remove(&visit_key);
+        self.marker_bases_memo
+            .borrow_mut()
+            .insert(memo_key, inherited.clone());
         Ok(inherited)
     }
 
@@ -1480,8 +1497,13 @@ impl TemplateStringParser {
         module_name: &str,
         module_path: &Path,
     ) -> Result<Option<ImportedModule>> {
-        let Ok(source) = fs::read_to_string(module_path) else {
-            return Ok(None);
+        let source = if self.is_current_file(module_path) {
+            self.current_source.clone()
+        } else {
+            let Ok(source) = fs::read_to_string(module_path) else {
+                return Ok(None);
+            };
+            source
         };
 
         let mut parser = Parser::new();
@@ -1500,6 +1522,17 @@ impl TemplateStringParser {
             ModuleCacheKey::Path(module_path.to_path_buf()),
         )?;
         Ok(Some(ImportedModule { source, tree, data }))
+    }
+
+    fn is_current_file(&self, path: &Path) -> bool {
+        let Some(current_file_path) = self.current_file_path.as_deref() else {
+            return false;
+        };
+        current_file_path == path
+            || matches!(
+                (fs::canonicalize(current_file_path), fs::canonicalize(path)),
+                (Ok(current), Ok(imported)) if current == imported
+            )
     }
 
     fn import_path_resolves_to_module(&self, import_path: &str) -> bool {
@@ -10548,6 +10581,81 @@ page: HtmlTemplate = t"<div><"
 
         assert_eq!(templates.len(), 1);
         assert_eq!(templates[0].language, Some("html".to_string()));
+    }
+
+    #[test]
+    fn test_marker_bases_shared_by_many_classes_are_resolved_once() {
+        let dir = parser_test_dir("marker-diamond-bases");
+        // Each level inherits both classes of the level below, so without reusing
+        // finished results the walk visits 2^depth paths.
+        let mut markers = String::from("class Level0A:\n    pass\n\nclass Level0B:\n    pass\n\n");
+        for level in 1..=40 {
+            let below = level - 1;
+            for side in ["A", "B"] {
+                markers.push_str(&format!(
+                    "class Level{level}{side}(Level{below}A, Level{below}B):\n    pass\n\n"
+                ));
+            }
+        }
+        write_file(&dir.join("markers.py"), &markers);
+
+        let source = r#"
+from typing import Annotated
+from string.templatelib import Template
+from markers import Level40A
+
+page: Annotated[Template, Level40A()] = t"<div><"
+"#;
+        let mut parser = TemplateStringParser::new().unwrap();
+        let templates = parser
+            .find_template_strings_in_file(source, &dir.join("app.py"))
+            .unwrap();
+
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].language, None);
+    }
+
+    #[test]
+    fn test_entry_file_imported_back_is_read_from_the_supplied_source() {
+        let dir = parser_test_dir("entry-file-supplied-source");
+        write_file(
+            &dir.join("app.py"),
+            r#"from typing import Final
+
+class Page:
+    tstring_language: Final = "html"
+"#,
+        );
+        write_file(
+            &dir.join("helper.py"),
+            r#"from typing import Annotated
+from string.templatelib import Template
+from app import Page
+
+def render(template: Annotated[Template, Page()]) -> None: ...
+"#,
+        );
+
+        // The editor buffer for app.py changed the marker's language without saving.
+        let source = r#"from typing import Final
+from helper import render
+
+class Page:
+    tstring_language: Final = "yaml"
+
+render(t"name: {name}")
+"#;
+        let mut parser = TemplateStringParser::new().unwrap();
+        let templates = parser
+            .find_template_strings_in_file(source, &dir.join("app.py"))
+            .unwrap();
+
+        let _ = fs::remove_dir_all(dir);
+
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].language, Some("yaml".to_string()));
     }
 
     #[test]
