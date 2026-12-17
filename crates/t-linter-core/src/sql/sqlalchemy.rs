@@ -71,10 +71,10 @@ pub(super) fn slot_kind(
 ) -> SlotKind {
     let target = match rules::resolve_expression_target(&interpolation.expression, module_context) {
         Some(target) if rules::is_within(&target, "sqlalchemy") => target,
-        // Another call, or a nested template such as `{t'AND ...'}`.
-        Some(_) => return SlotKind::Element,
-        None if is_python_literal(&interpolation.expression) => return SlotKind::Unknown,
-        None => return SlotKind::Element,
+        // A nested template, such as `{t'AND ...'}`, is SQL text.
+        Some(target) if target == "string.templatelib.Template" => return SlotKind::Element,
+        _ if is_python_literal(&interpolation.expression) => return SlotKind::Unknown,
+        _ => return SlotKind::Element,
     };
     let (module, name) = target.rsplit_once('.').unwrap_or_default();
     if matches!(
@@ -104,7 +104,7 @@ pub(super) fn slot_kind(
 /// number, a string, a display or comprehension, `True`, `False` or `None`.
 fn is_python_literal(expression: &str) -> bool {
     matches!(
-        rules::expression_kind(expression.trim().trim_start_matches(['-', '+'])),
+        rules::expression_kind(expression),
         Some(
             "integer"
                 | "float"
@@ -332,6 +332,10 @@ mod tests {
             ("users.c.id", false),
             ("f(x)", false),
             ("1 + x", false),
+            ("- -1", true),
+            ("(-1)", true),
+            ("'a(b)'", true),
+            ("[f(x)]", true),
         ] {
             assert_eq!(is_python_literal(expression), literal, "{expression}");
         }

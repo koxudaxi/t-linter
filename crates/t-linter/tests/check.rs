@@ -1962,6 +1962,8 @@ fn check_sqlalchemy_plain_interpolation_cannot_supply_sql() {
 
 tstring(t"SELECT 1 {union_all} SELECT 2")
 tstring(t"SELECT * FROM users WHERE id = {user_id} {'a'}")
+tstring(t"SELECT * FROM users WHERE id = {user_id} {'a(b)'}")
+tstring(t"SELECT * FROM users WHERE id = {user_id} {- -1}")
 "#,
     );
 
@@ -1970,14 +1972,17 @@ tstring(t"SELECT * FROM users WHERE id = {user_id} {'a'}")
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(json["summary"]["diagnostics"], 2, "{stdout}");
+    assert_eq!(json["summary"]["diagnostics"], 4, "{stdout}");
     assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
-    // Every token the value `{'a'}` may be fails there; the error is the one it has as a
+    // Every token a Python literal may be fails there; the error is the one it has as a
     // name.
-    assert_eq!(
-        json["diagnostics"][1]["message"],
-        "Expected: end of statement, found: {'a'}"
-    );
+    for (diagnostic, literal) in [(1, "{'a'}"), (2, "{'a(b)'}"), (3, "{- -1}")] {
+        assert_eq!(
+            json["diagnostics"][diagnostic]["message"],
+            format!("Expected: end of statement, found: {literal}"),
+            "{stdout}"
+        );
+    }
 
     let _ = fs::remove_dir_all(dir);
 }

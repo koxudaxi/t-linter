@@ -178,7 +178,8 @@ fn is_nested_template_literal(expression: &str) -> bool {
 }
 
 /// The kind Python's grammar gives the expression inside any grouping parentheses, such as
-/// `dictionary`, `tuple`, `integer` or `identifier`.
+/// `dictionary`, `tuple`, `integer` or `identifier`; a signed number, such as `-(1)`, is
+/// its number.
 pub(super) fn expression_kind(expression: &str) -> Option<&'static str> {
     let mut parser = Parser::new();
     parser
@@ -187,10 +188,23 @@ pub(super) fn expression_kind(expression: &str) -> Option<&'static str> {
     let tree = parser.parse(expression.trim(), None)?;
     let statement = tree.root_node().named_child(0)?;
     let mut node = statement.named_child(0)?;
-    // Grouping parentheses do not change the value, as in `((1, 2))`.
-    while node.kind() == "parenthesized_expression" && node.named_child_count() == 1 {
-        node = node.named_child(0)?;
+    // Grouping parentheses do not change the value, as in `((1, 2))`, nor a sign a number's
+    // kind.
+    let mut signed = None;
+    loop {
+        node = match node.kind() {
+            "parenthesized_expression" if node.named_child_count() == 1 => node.named_child(0)?,
+            "unary_operator" => {
+                signed.get_or_insert(node);
+                node.child_by_field_name("argument")?
+            }
+            _ => break,
+        };
     }
+    let node = match (signed, node.kind()) {
+        (Some(unary), kind) if !matches!(kind, "integer" | "float") => unary,
+        _ => node,
+    };
     (statement.kind() == "expression_statement" && statement.named_child_count() == 1)
         .then_some(node.kind())
 }
@@ -339,7 +353,10 @@ mod tests {
             ("(f(a, b))", Some("call")),
             ("[1, 2]", Some("list")),
             ("value", Some("identifier")),
-            ("-1", Some("unary_operator")),
+            ("-1", Some("integer")),
+            ("- -1.5", Some("float")),
+            ("(-1)", Some("integer")),
+            ("-(x)", Some("unary_operator")),
         ] {
             assert_eq!(expression_kind(expression), kind, "{expression}");
         }
