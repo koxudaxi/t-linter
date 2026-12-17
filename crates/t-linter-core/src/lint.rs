@@ -607,7 +607,8 @@ fn lint_template(
 }
 
 /// Checks the SQL with the `tstring-sql` backend, then runs the library's rules. The
-/// rules run on SQL that does not parse too; only statement counting needs the parse.
+/// rules run on SQL that does not parse too; statement counts and `IN` predicates need
+/// the parse.
 #[cfg(feature = "sql")]
 fn lint_sql_template(
     path: &Path,
@@ -616,16 +617,16 @@ fn lint_sql_template(
     sql_config: &SqlConfig,
 ) -> Vec<LintDiagnostic> {
     let library = crate::sql::library_for(sql_config, template);
-    let (mut diagnostics, statement_count) =
+    let (mut diagnostics, parsed) =
         match crate::sql::check_template(sql_config, template, library, module_context) {
-            Ok(statement_count) => (Vec::new(), statement_count),
+            Ok(parsed) => (Vec::new(), parsed),
             Err(error) => (
                 backend_error_diagnostics(path, template, "sql", error),
                 None,
             ),
         };
     if let Some(library) = library {
-        diagnostics.extend(library.lint_rules(path, template, statement_count, module_context));
+        diagnostics.extend(library.lint_rules(path, template, parsed.as_ref(), module_context));
     }
     sort_and_dedup_diagnostics(&mut diagnostics);
     diagnostics

@@ -3,12 +3,14 @@
 //! The caller says what each interpolation becomes in the SQL the database receives
 //! ([`SlotKind`]). The backend renders that SQL with a stand-in for every interpolation,
 //! parses it with `sqlparser` in a [`SqlDialect`], and reports errors with [`SourceSpan`]s
-//! in [`TemplateInput`] terms.
+//! in [`TemplateInput`] terms, or what the parse shows ([`ParsedSql`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::ControlFlow;
 use std::str::FromStr;
 
+use sqlparser::ast::{Expr, InTarget, Spanned, Visit, visit_expressions};
 use sqlparser::dialect::{
     AnsiDialect, BigQueryDialect, ClickHouseDialect, DatabricksDialect, Dialect, DuckDbDialect,
     GenericDialect, HiveDialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect,
@@ -229,6 +231,25 @@ impl SqlShape {
     }
 }
 
+/// What the SQL of a template that parses shows.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ParsedSql {
+    /// The number of statements; a clause counts as one.
+    pub statement_count: usize,
+    /// The interpolations that are on their own the right side of an `IN` or `NOT IN`
+    /// predicate, by `interpolation_index`.
+    pub in_operands: BTreeMap<usize, InOperand>,
+}
+
+/// How an interpolation is the right side of an `IN` predicate.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum InOperand {
+    /// `a IN ({x})`: the only item of a parenthesized list.
+    ListItem,
+    /// `a IN {x}`: the whole list, subquery or table.
+    Whole,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Grammar {
     Statements,
@@ -273,17 +294,17 @@ pub fn check_template_with_profile(
 /// template is reported only when no token of the kind fits.
 ///
 /// The SQL is valid when it follows one of the `shape`'s grammars; when it follows none,
-/// the error is the one it has as a statement. A clause counts as one statement.
+/// the error is the one it has as a statement.
 ///
-/// Returns the number of statements, or `None` when the SQL cannot be checked: it does
-/// not parse but the template has a [`SlotKind::Fragment`] slot, which may supply any SQL,
-/// or it nests deeper than the parser's recursion limit.
+/// Returns what the parse shows, or `None` when the SQL cannot be checked: it does not
+/// parse but the template has a [`SlotKind::Fragment`] slot, which may supply any SQL, or
+/// it nests deeper than the parser's recursion limit.
 pub fn check_template_with_slots(
     template: &TemplateInput,
     dialect: SqlDialect,
     slots: &[SlotKind],
     shape: SqlShape,
-) -> BackendResult<Option<usize>> {
+) -> BackendResult<Option<ParsedSql>> {
     let parser_dialect = dialect.parser_dialect();
     let name_prefix = stand_in_name_prefix(template);
     let mut statement_failure = None;
@@ -293,7 +314,7 @@ pub fn check_template_with_slots(
         loop {
             let sql = RenderedSql::new(template, dialect, slots, &name_prefix, &choices);
             let failure = match sql.parse(parser_dialect.as_ref(), *grammar) {
-                Ok(statement_count) => return Ok(statement_count),
+                Ok(parsed) => return Ok(parsed),
                 Err(failure) => failure,
             };
             if let Some(slot) = sql.slot_with_next_stand_in_at(&failure) {
@@ -452,13 +473,13 @@ impl<'a> RenderedSql<'a> {
         }
     }
 
-    /// Parses the SQL in `grammar` and returns its statement count, or `None` when it nests
+    /// Parses the SQL in `grammar` and returns what it shows, or `None` when it nests
     /// deeper than the parser can follow, so it is valid as far as anyone can tell.
     fn parse(
         &self,
         dialect: &dyn Dialect,
         grammar: Grammar,
-    ) -> Result<Option<usize>, ParseFailure> {
+    ) -> Result<Option<ParsedSql>, ParseFailure> {
         let tokens = Tokenizer::new(dialect, &self.text)
             .tokenize_with_location()
             .map_err(|error| ParseFailure {
@@ -471,19 +492,24 @@ impl<'a> RenderedSql<'a> {
             .map(|token| token.span)
             .collect::<Vec<_>>();
         let mut parser = Parser::new(dialect).with_tokens_with_locations(tokens);
+        // A clause counts as one statement.
         let parsed = match grammar {
-            Grammar::Statements => parser.parse_statements().map(|statements| statements.len()),
-            Grammar::Expressions => parser.parse_comma_separated(Parser::parse_expr).map(|_| 1),
+            Grammar::Statements => parser
+                .parse_statements()
+                .map(|statements| self.parsed(statements.len(), &statements, &significant_spans)),
+            Grammar::Expressions => parser
+                .parse_comma_separated(Parser::parse_expr)
+                .map(|clause| self.parsed(1, &clause, &significant_spans)),
             Grammar::OrderByItems => parser
                 .parse_comma_separated(Parser::parse_order_by_expr)
-                .map(|_| 1),
+                .map(|clause| self.parsed(1, &clause, &significant_spans)),
             Grammar::FromItems => parser
                 .parse_comma_separated(Parser::parse_table_and_joins)
-                .map(|_| 1),
+                .map(|clause| self.parsed(1, &clause, &significant_spans)),
         }
-        .and_then(|count| parser.expect_token(&Token::EOF).map(|_| count));
+        .and_then(|parsed| parser.expect_token(&Token::EOF).map(|_| parsed));
         let error = match parsed {
-            Ok(statement_count) => return Ok(Some(statement_count)),
+            Ok(parsed) => return Ok(Some(parsed)),
             Err(error) => error,
         };
         let (message, location) = match error {
@@ -505,6 +531,51 @@ impl<'a> RenderedSql<'a> {
             }
         };
         Err(ParseFailure { message, range })
+    }
+
+    /// What `ast`, the parse of the SQL, shows.
+    fn parsed(&self, statement_count: usize, ast: &impl Visit, token_spans: &[Span]) -> ParsedSql {
+        let mut in_operands = BTreeMap::new();
+        let _ = visit_expressions(ast, |expr| {
+            in_operands.extend(self.in_operand(expr, token_spans));
+            ControlFlow::<()>::Continue(())
+        });
+        ParsedSql {
+            statement_count,
+            in_operands,
+        }
+    }
+
+    /// The interpolation that is on its own the right side of `expr`, an `IN` predicate:
+    /// its only list item, or its whole subquery or table. The template writes the
+    /// interpolation as a list item when the token before it is `(`.
+    fn in_operand(&self, expr: &Expr, token_spans: &[Span]) -> Option<(usize, InOperand)> {
+        let Expr::In { target, .. } = expr else {
+            return None;
+        };
+        let span = match target {
+            InTarget::List(items) if items.len() == 1 => items[0].span(),
+            InTarget::Subquery(query) => query.span(),
+            InTarget::Table { name, args: None } => name.span(),
+            _ => return None,
+        };
+        // An empty range is a node `sqlparser` gives no span.
+        let (start, end) = self.span_range(span);
+        let (piece, slot) = self
+            .slots()
+            .find(|(piece, _)| piece.start <= start && start < end && end <= piece.end)?;
+        let previous_token = token_spans
+            .iter()
+            .map(|span| self.span_range(*span))
+            .take_while(|(_, token_end)| *token_end <= piece.start)
+            .last();
+        let operand = match previous_token {
+            Some((token_start, token_end)) if self.rendered_text(token_start, token_end) == "(" => {
+                InOperand::ListItem
+            }
+            _ => InOperand::Whole,
+        };
+        Some((slot.interpolation.interpolation_index, operand))
     }
 
     fn has_fragment(&self) -> bool {
@@ -767,12 +838,14 @@ mod tests {
         .text
     }
 
+    /// The statement count.
     fn check(
         parts: &[Part<'_>],
         dialect: SqlDialect,
         slots: &[SlotKind],
     ) -> BackendResult<Option<usize>> {
         check_template_with_slots(&template(parts), dialect, slots, SqlShape::Statement)
+            .map(|parsed| parsed.map(|parsed| parsed.statement_count))
     }
 
     fn error(parts: &[Part<'_>], dialect: SqlDialect, slots: &[SlotKind]) -> (String, SourceSpan) {
@@ -869,6 +942,7 @@ mod tests {
                 &[],
                 SqlShape::StatementOrClause,
             )
+            .map(|parsed| parsed.map(|parsed| parsed.statement_count))
         };
         let condition = [T("a = "), S("{x}"), T(" AND b IS NOT NULL")];
         assert_eq!(clause(&condition), Ok(Some(1)));
@@ -1266,6 +1340,102 @@ mod tests {
             &[],
         );
         assert_eq!(message, "Expected: end of statement, found: {x}");
+    }
+
+    #[test]
+    fn in_operands_are_interpolations_that_fill_the_right_side_of_in() {
+        let in_operands = |parts: &[Part<'_>], dialect: SqlDialect, slots: &[SlotKind]| {
+            check_template_with_slots(&template(parts), dialect, slots, SqlShape::Statement)
+                .map(|parsed| parsed.map(|parsed| parsed.in_operands.into_iter().collect()))
+        };
+        let operand = |operand| Ok(Some(vec![(0, operand)]));
+        let none = Ok(Some(Vec::new()));
+        for dialect in SqlDialect::ALL {
+            // After IN, a name parses as a table in the generic and SQLite dialects and as a
+            // list without parentheses in ClickHouse; the other dialects take the subquery
+            // stand-in. Each is the whole right side.
+            for (parts, expected) in [
+                (
+                    &[T("SELECT * FROM t WHERE id IN "), S("{ids}")][..],
+                    operand(InOperand::Whole),
+                ),
+                (
+                    &[
+                        T("SELECT * FROM t WHERE id NOT IN "),
+                        S("{ids}"),
+                        T(" AND a"),
+                    ],
+                    operand(InOperand::Whole),
+                ),
+                (
+                    &[T("SELECT * FROM t WHERE id IN ("), S("{ids}"), T(")")],
+                    operand(InOperand::ListItem),
+                ),
+                (
+                    &[T("SELECT * FROM t WHERE id NOT IN ( "), S("{ids}"), T(" )")],
+                    operand(InOperand::ListItem),
+                ),
+                (
+                    &[
+                        T("SELECT * FROM t WHERE id IN ("),
+                        S("{a}"),
+                        T(", "),
+                        S("{b}"),
+                        T(")"),
+                    ],
+                    none.clone(),
+                ),
+                (
+                    &[T("SELECT * FROM t WHERE id IN (SELECT "), S("{x}"), T(")")],
+                    none.clone(),
+                ),
+                (
+                    &[T("SELECT * FROM t WHERE "), S("{x}"), T(" IN (1)")],
+                    none.clone(),
+                ),
+                (
+                    &[T("SELECT position('a' IN "), S("{s}"), T(")")],
+                    none.clone(),
+                ),
+                (
+                    &[T("SELECT position('a' IN ("), S("{s}"), T("))")],
+                    none.clone(),
+                ),
+            ] {
+                assert_eq!(in_operands(parts, dialect, &[]), expected, "{dialect}");
+            }
+        }
+
+        // A parameter fills a list; PostgreSQL rejects it as the whole right side.
+        assert_eq!(
+            in_operands(
+                &[T("SELECT * FROM t WHERE id IN ("), S("{ids}"), T(")")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Value],
+            ),
+            operand(InOperand::ListItem)
+        );
+        assert!(
+            in_operands(
+                &[T("SELECT * FROM t WHERE id IN "), S("{ids}")],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Value],
+            )
+            .is_err()
+        );
+        // IN outside a predicate.
+        assert_eq!(
+            in_operands(
+                &[
+                    T("GRANT SELECT ON ALL TABLES IN SCHEMA "),
+                    S("{s:i}"),
+                    T(" TO u")
+                ],
+                SqlDialect::PostgreSql,
+                &[SlotKind::Identifier],
+            ),
+            none
+        );
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use tstring_sql::SlotKind;
+use tstring_sql::{InOperand, ParsedSql, SlotKind};
 
 use super::rules::{
     self, Finding, RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER,
@@ -20,10 +20,10 @@ const SQLALCHEMY_SOURCE_OF_TRUTH: &str = "SQLAlchemy 2.1 (https://docs.sqlalchem
 pub(super) fn lint_rules(
     path: &Path,
     template: &TemplateStringInfo,
-    statement_count: Option<usize>,
+    parsed: Option<&ParsedSql>,
     module_context: &ModuleContext,
 ) -> Vec<LintDiagnostic> {
-    rules::findings(template, statement_count, module_context)
+    rules::findings(template, parsed, module_context)
         .into_iter()
         .filter_map(|finding| match finding {
             Finding::Conversion(interpolation, conversion) => {
@@ -41,9 +41,9 @@ pub(super) fn lint_rules(
             }
             // MySQL drivers expand a tuple parameter, others reject it.
             Finding::TupleLiteral(_) => None,
-            Finding::InClause(interpolation, parenthesized) => {
+            Finding::InClause(interpolation, operand) => {
                 (!is_sql_element(interpolation, module_context))
-                    .then(|| in_clause(path, interpolation, parenthesized))
+                    .then(|| in_clause(path, interpolation, operand))
             }
             Finding::MultiStatement => Some(multi_statement(path, template)),
         })
@@ -176,15 +176,14 @@ fn dict_needs_json_wrapper(
 /// `IN ({x})` fails when `x` is a list, and `IN {x}` runs only when `x` is an element that
 /// renders its own parentheses, such as `select()` or an expanding `bindparam()`. The
 /// interpolation does not show which, and no edit fits every value.
-fn in_clause(
-    path: &Path,
-    interpolation: &InterpolationInfo,
-    parenthesized: bool,
-) -> LintDiagnostic {
-    let message = if parenthesized {
-        "SQLAlchemy binds the value as one parameter, so 'IN ({x})' fails for a list; for a list use 'IN {bindparam(\"name\", values, expanding=True)}'"
-    } else {
-        "SQLAlchemy binds a value as one parameter, so 'IN {x}' runs only when x is a SQL element that renders its own parentheses, such as select() or bindparam(\"name\", values, expanding=True)"
+fn in_clause(path: &Path, interpolation: &InterpolationInfo, operand: InOperand) -> LintDiagnostic {
+    let message = match operand {
+        InOperand::ListItem => {
+            "SQLAlchemy binds the value as one parameter, so 'IN ({x})' fails for a list; for a list use 'IN {bindparam(\"name\", values, expanding=True)}'"
+        }
+        InOperand::Whole => {
+            "SQLAlchemy binds a value as one parameter, so 'IN {x}' runs only when x is a SQL element that renders its own parentheses, such as select() or bindparam(\"name\", values, expanding=True)"
+        }
     };
     interpolation_diagnostic(
         path,
