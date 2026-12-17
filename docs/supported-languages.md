@@ -151,6 +151,13 @@ So `conn.execute(t"SELECT * FROM {table:i}")` is valid, while
 `{table}`: psycopg sends `{table}` as a parameter, which PostgreSQL rejects as a
 table name. `sql.as_string(t"CREATE TABLE users (name varchar({length}))")` is
 valid, because `as_string()` writes `{length}` as a literal.
+PostgreSQL takes a string in single quotes where its grammar takes one token,
+such as an enum label or a `LANGUAGE` name, but never as a table or other
+object name, so `sql.as_string(t"DROP TABLE {table}")`,
+`conn.execute(t"DROP TABLE {table:l}")` and `DROP TABLE 'users'` report an
+`embedded-parse-error`, while `sql.as_string(t"ALTER TYPE mood ADD VALUE {label}")`
+is valid. The `postgresql` dialect reports such names in any SQL template; the
+other dialects accept them, as SQLite does wherever it takes a name.
 
 psycopg-specific t-string checks are opt-in because the rules describe psycopg semantics, not SQL in general.
 
