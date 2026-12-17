@@ -1781,7 +1781,17 @@ Enable them with:
 library = "psycopg"
 ```
 
-When enabled, t-linter reports psycopg t-string errors for unsupported conversions, unknown format specs, composable/spec mismatches, direct `dict` parameters that need `Json` or `Jsonb`, tuple parameters, `IN ({ids})` list-parameter patterns, and multiple SQL statements in a single template.
+When enabled, psycopg templates report:
+
+| Rule | Severity | Reported for |
+|------|----------|--------------|
+| `sql-conversion-unsupported` | error | `{value!r}`: psycopg rejects conversions. The fix removes the conversion. |
+| `sql-format-spec-unknown` | error | a format spec other than `s`, `b`, `t`, `i`, `l` and `q`. |
+| `sql-composable-spec-mismatch` | error | a `psycopg.sql` object or nested t-string without the format spec it needs, such as `{sql.Identifier('users')}`. The fix writes the spec. |
+| `sql-dict-needs-json-wrapper` | error | a dict literal, which psycopg does not adapt. The fix wraps it in `Json(...)` with the name the module imports from `psycopg.types.json`, or through a module it imports on that path, such as `psycopg.types.json.Json(...)` after `import psycopg`; it is not offered when the module imports neither. |
+| `sql-tuple-parameter` | warning | a tuple literal, which psycopg sends as a composite value: a list is an array. No fix: a composite, point or range target takes the tuple. |
+| `sql-in-clause` | warning | `IN ({ids})`, which runs when `ids` is a scalar and fails when it is a list; for a list use `= ANY({ids})`. No fix: the right one depends on the value. `IN {ids}` is an `embedded-parse-error`, because PostgreSQL rejects a parameter there. |
+| `sql-multi-statement` | warning | more than one statement, which psycopg cannot prepare. |
 
 For catalog-backed parameter narrowing, configure a PostgreSQL connection and
 prepare the offline cache:
