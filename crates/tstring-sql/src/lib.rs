@@ -600,9 +600,9 @@ pub fn check_template_with_profile(
 /// unknown slot any of these, a parenthesized subquery or `NULL`, and an element slot
 /// any token an unknown slot may be or, in statements, a query or `UPDATE` head or
 /// nothing. Where the SQL is rejected, a slot whose kind allows several tokens tries its
-/// next one, each once: a slot the error points at, or any slot when it points at none, as
-/// when the parser abandons a reading that a slot broke and reports where another reading
-/// fails. A try is kept when the SQL parses farther, so the template is reported only when
+/// next one, each once: a slot the error points at, or a slot beside it when it points at
+/// none, as when the parser abandons a reading that a slot broke and reports where another
+/// reading fails. A try is kept when the SQL parses farther, so the template is reported only when
 /// the tries find no fitting tokens, with the error of the first rendering that got
 /// farthest.
 ///
@@ -1068,12 +1068,12 @@ impl<'a> RenderedSql<'a> {
     }
 
     /// The `interpolation_index` of the slot to try next, whose kind has a stand-in after
-    /// the last one `tried`: one the failure points at, or the first when it points at
-    /// none, as when the parser gave up on an earlier reading or an earlier try moved the
-    /// error past the slot. There a slot is tried as nothing only when it is one of the
-    /// `rejected` slots, which a failure has pointed at: nothing in place of another slot
-    /// would let a misspelt keyword after it, as in `= {x} ODER BY`, parse in its place and
-    /// move the error past the keyword.
+    /// the last one `tried`: one the failure points at, or, when it points at static text,
+    /// as when the parser gave up on an earlier reading or an earlier try moved the error
+    /// past the slot, one of the slots beside it. There a slot is tried as nothing only when
+    /// it is one of the `rejected` slots, which a failure has pointed at: nothing in place
+    /// of another slot would let a misspelt keyword after it, as in `= {x} ODER BY`, parse
+    /// in its place and move the error past the keyword.
     fn slot_to_try(
         &self,
         failure: &ParseFailure,
@@ -1092,7 +1092,7 @@ impl<'a> RenderedSql<'a> {
             .peekable();
         match at_failure.peek() {
             Some(_) => at_failure.find(|slot| next(slot).is_some()),
-            None => self.slots().map(|(_, slot)| slot).find(|slot| {
+            None => self.slots_beside(failure).find(|slot| {
                 next(slot).is_some_and(|stand_in| {
                     stand_in != StandIn::Nothing
                         || rejected.contains(&slot.interpolation.interpolation_index)
@@ -1100,6 +1100,18 @@ impl<'a> RenderedSql<'a> {
             }),
         }
         .map(|slot| slot.interpolation.interpolation_index)
+    }
+
+    /// The slots beside a failure in static text: the last one before it, whose stand-in
+    /// the parser read that text after, and the first one after it, which the parser looks
+    /// ahead to. Slots farther away would cost a parse of the whole template for each of
+    /// their stand-ins, so the tries for a misspelt keyword would grow with the square of
+    /// the slot count.
+    fn slots_beside(&self, failure: &ParseFailure) -> impl Iterator<Item = &Slot<'a>> {
+        let start = failure.range.map_or(usize::MAX, |(start, _)| start);
+        let before = self.slots().filter(|(piece, _)| piece.start < start).last();
+        let after = self.slots().find(|(piece, _)| start <= piece.start);
+        before.into_iter().chain(after).map(|(_, slot)| slot)
     }
 
     /// The `interpolation_index` of each slot the failure points at.
@@ -2752,6 +2764,32 @@ mod tests {
         ] {
             assert_eq!(placeholders(&[T(sql)], dialect, &[]), none, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_misspelt_keyword_after_many_interpolations_is_found_beside_them() {
+        let count = 300;
+        let names = (0..count)
+            .map(|at| format!("c{at}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let head = format!("INSERT INTO t ({names}) VALUES (");
+        let mut parts = vec![T(&head)];
+        for at in 0..count {
+            if at > 0 {
+                parts.push(T(", "));
+            }
+            parts.push(S("{v}"));
+        }
+        parts.push(T(") RETURNIG id"));
+        let error = check_template_with_slots(
+            &template(&parts),
+            SqlDialect::PostgreSql,
+            &vec![SlotKind::Element; count],
+            SqlShape::StatementOrClause,
+        )
+        .unwrap_err();
+        assert_eq!(error.message, "Expected: end of statement, found: RETURNIG");
     }
 
     #[test]
