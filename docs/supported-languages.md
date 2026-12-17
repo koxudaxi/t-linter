@@ -30,7 +30,7 @@ page: html = t"<div>{content}</div>"
 | **TOML** | `"toml"` | ✅ | ✅ | ✅ | `tstring-toml` backend |
 | **CSS** | `"css"` | ✅ | — | ✅ | Tree-sitter |
 | **JavaScript** | `"javascript"`, `"js"` | ✅ | — | ✅ | Tree-sitter |
-| **SQL** | `"sql"` | ✅ | — | ✅ | Tree-sitter |
+| **SQL** | `"sql"` | ✅ | — | ✅ | `tstring-sql` backend |
 
 - **Check** — syntax validation via `t-linter check` CLI and LSP diagnostics
 - **Format** — canonical formatting via `t-linter format` CLI and LSP formatting
@@ -38,13 +38,13 @@ page: html = t"<div>{content}</div>"
 
 ## Backend-powered vs Tree-sitter Languages
 
-For backend-powered languages (HTML, T-HTML, TDOM, JSON, YAML, TOML), t-linter splits responsibilities:
+For backend-powered languages (HTML, T-HTML, TDOM, JSON, YAML, TOML, SQL), t-linter splits responsibilities:
 
 - **Highlighting**: Tree-sitter only, for low-latency semantic tokens
 - **Validation**: Strict parsing through the dedicated Rust backends (`tstring-*` crates)
-- **Formatting**: Canonical formatting through the same Rust backends
+- **Formatting**: Canonical formatting through the same Rust backends (not yet available for SQL)
 
-For Tree-sitter-only languages (CSS, JavaScript, SQL), t-linter uses Tree-sitter for both highlighting and validation. Formatting is not yet available for these languages.
+For Tree-sitter-only languages (CSS, JavaScript), t-linter uses Tree-sitter for both highlighting and validation. Formatting is not yet available for these languages.
 
 ## Template Metadata Markers
 
@@ -108,7 +108,44 @@ config: Annotated[Template, YamlTemplate()] = t"name: {name}"
 
 ## SQL Notes
 
-SQL templates always receive Tree-sitter syntax validation when they are annotated as `"sql"`.
+SQL templates annotated as `"sql"` are always validated by the `tstring-sql`
+backend, which parses the SQL in one dialect and knows what each interpolation
+becomes in it. Parse errors point at the static text or the interpolation that
+breaks the statement, and name an interpolation as it is written, such as
+`{table}`.
+
+SQL templates without a library parse as generic SQL. Set the dialect your
+database speaks with `dialect`:
+
+```toml
+[tool.t-linter.sql]
+dialect = "mysql"
+```
+
+Supported dialects: `generic` (default), `postgresql` (or `postgres`), `mysql`,
+`sqlite`, `mssql`, `snowflake`, `bigquery`, `duckdb`, `redshift`,
+`clickhouse`, `hive`, `ansi`, `databricks`, `spark` (or `sparksql`), `oracle`,
+and `teradata`. Names are case-insensitive. An unknown name is a configuration
+error.
+
+Without a library, t-linter does not know whether an interpolation is a value or
+a name, so it accepts either wherever SQL takes one: `SELECT * FROM {table}` and
+`WHERE id = {user_id}` both parse.
+
+psycopg templates always parse as PostgreSQL, whatever `dialect` says, and each
+interpolation parses as what psycopg makes of it:
+
+| Interpolation | psycopg sends | Parses where SQL takes |
+|---------------|---------------|------------------------|
+| `{value}`, `{value:s}`, `{value:b}`, `{value:t}`, `{value:l}` | a bound parameter (`:l`: a quoted literal) | a value |
+| `{name:i}` | a quoted identifier | a name |
+| `{fragment:q}` | SQL text | anything: a template with a `:q` interpolation reports no parse error |
+
+So `conn.execute(t"SELECT * FROM {table:i}")` is valid, while
+`conn.execute(t"SELECT * FROM {table}")` reports an `embedded-parse-error` on
+`{table}`: psycopg sends `{table}` as a parameter, which PostgreSQL rejects as a
+table name.
+
 psycopg-specific t-string checks are opt-in because the rules describe psycopg semantics, not SQL in general.
 
 Enable them with:

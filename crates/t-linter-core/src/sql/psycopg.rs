@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
-use tree_sitter::Tree;
+use tstring_sql::SlotKind;
 use tstring_syntax::InterpolationTypeRequirement;
 
 use super::catalog::{CachedSqlCatalog, SqlCatalogQuery};
@@ -41,10 +41,10 @@ struct TypeMapEntry {
 pub(super) fn lint_rules(
     path: &Path,
     template: &TemplateStringInfo,
-    tree: &Tree,
+    statement_count: Option<usize>,
     module_context: &ModuleContext,
 ) -> Vec<LintDiagnostic> {
-    rules::findings(template, tree, module_context)
+    rules::findings(template, statement_count, module_context)
         .into_iter()
         .filter_map(|finding| match finding {
             Finding::Conversion(interpolation, conversion) => {
@@ -191,6 +191,17 @@ fn param_key_matches(key: &str, type_name: &str) -> bool {
         return type_name.starts_with('_');
     }
     key.split('|').any(|part| part.trim() == type_name)
+}
+
+/// psycopg sends `{x}`, `:s`, `:b` and `:t` as bound parameters and quotes `:l` as a
+/// literal, so all five are values; `:i` is a quoted name and `:q` SQL text.
+pub(super) fn slot_kind(interpolation: &crate::parser::InterpolationInfo) -> SlotKind {
+    match interpolation.format_spec.trim() {
+        "" | "s" | "b" | "t" | "l" => SlotKind::Value,
+        "i" => SlotKind::Identifier,
+        "q" => SlotKind::Fragment,
+        _ => SlotKind::Unknown,
+    }
 }
 
 /// Whether psycopg sends the interpolation to the server as a bound parameter.
@@ -520,6 +531,40 @@ cur.execute(t"SELECT * FROM {table:i} WHERE id = {value} AND extra = {fragment:q
         assert_eq!(
             requirements[3].expected_description,
             "psycopg format spec ':l'"
+        );
+    }
+
+    #[test]
+    fn slot_kinds_follow_psycopg_format_specs() {
+        let template = first_psycopg_template(
+            r#"import psycopg
+
+conn = psycopg.connect("dbname=app")
+conn.execute(t"SELECT {a}, {b:s}, {c:b}, {d:t}, {e:l}, {f:i}, {g:q}, {h:x}")
+"#,
+        );
+
+        let kinds = template
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                TemplatePart::Interpolation(interpolation) => Some(slot_kind(interpolation)),
+                TemplatePart::Static(_) => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            kinds,
+            [
+                SlotKind::Value,
+                SlotKind::Value,
+                SlotKind::Value,
+                SlotKind::Value,
+                SlotKind::Value,
+                SlotKind::Identifier,
+                SlotKind::Fragment,
+                SlotKind::Unknown,
+            ]
         );
     }
 

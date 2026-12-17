@@ -48,7 +48,10 @@ impl TemplateBackend {
                 backend_tdom::check_template(input)
             }
             (Self::Json, None) => backend_json::check_template(input),
-            (Self::Sql, None) => check_sql_template(input),
+            #[cfg(feature = "sql")]
+            (Self::Sql, None) => tstring_sql::check_template(input),
+            #[cfg(not(feature = "sql"))]
+            (Self::Sql, None) => Ok(()),
             (Self::Yaml, None) => backend_yaml::check_template(input),
             (Self::Toml, None) => backend_toml::check_template(input),
             (Self::Json, Some(profile)) => backend_json::check_template_with_profile(
@@ -166,55 +169,6 @@ fn unsupported_profile_error(backend: TemplateBackend, profile: &str) -> Backend
         "Profiles are not supported for {} templates: {profile:?}.",
         backend.name()
     ))
-}
-
-fn check_sql_template(input: &TemplateInput) -> BackendResult<()> {
-    #[cfg(feature = "sql")]
-    {
-        let source = sql_template_source(input);
-        let mut parser = tree_sitter::Parser::new();
-        parser
-            .set_language(&tree_sitter_sequel::LANGUAGE.into())
-            .map_err(|error| {
-                BackendError::parse(format!("Failed to initialize SQL parser: {error}"))
-            })?;
-        let tree = parser
-            .parse(&source, None)
-            .ok_or_else(|| BackendError::parse("Failed to parse sql template."))?;
-        if tree.root_node().has_error() {
-            return Err(BackendError::parse(
-                "Invalid sql syntax in template string.",
-            ));
-        }
-        Ok(())
-    }
-    #[cfg(not(feature = "sql"))]
-    {
-        let _ = input;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "sql")]
-fn sql_template_source(input: &TemplateInput) -> String {
-    use tstring_syntax::TemplateSegment;
-
-    let length = input
-        .segments
-        .iter()
-        .map(|segment| match segment {
-            TemplateSegment::StaticText(text) => text.len(),
-            TemplateSegment::Interpolation(_) => 1,
-        })
-        .sum();
-    let mut source = String::with_capacity(length);
-    for segment in &input.segments {
-        match segment {
-            TemplateSegment::StaticText(text) => source.push_str(text),
-            TemplateSegment::Interpolation(_) => source.push('1'),
-        }
-    }
-    source
 }
 
 impl TemplateBackend {

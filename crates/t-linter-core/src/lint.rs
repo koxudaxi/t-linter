@@ -6,7 +6,7 @@ use globset::Glob;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser, Query, QueryCursor, StreamingIterator, Tree};
 use tstring_html::{Attribute, AttributeLike, Node as HtmlNode};
-use tstring_syntax::Diagnostic;
+use tstring_syntax::{BackendError, Diagnostic};
 use tstring_tdom as backend_tdom;
 use tstring_thtml as backend_thtml;
 
@@ -536,10 +536,17 @@ fn lint_template(
             return Ok(Vec::new());
         }
     }
+    #[cfg(feature = "sql")]
+    if language == "sql" {
+        return Ok(lint_sql_template(
+            path,
+            template,
+            module_context,
+            sql_config,
+        ));
+    }
 
-    if let Some(backend) = TemplateBackend::for_language(&language)
-        && backend != TemplateBackend::Sql
-    {
+    if let Some(backend) = TemplateBackend::for_language(&language) {
         return lint_backend_template(
             path,
             source,
@@ -595,15 +602,33 @@ fn lint_template(
         }
     }
 
-    #[cfg(feature = "sql")]
-    if language == "sql"
-        && let Some(library) = crate::sql::library_for(sql_config, template)
-    {
-        diagnostics.extend(library.lint_rules(path, template, &tree, module_context));
-    }
-
     sort_and_dedup_diagnostics(&mut diagnostics);
     Ok(diagnostics)
+}
+
+/// Checks the SQL with the `tstring-sql` backend, then runs the library's rules. The
+/// rules run on SQL that does not parse too; only statement counting needs the parse.
+#[cfg(feature = "sql")]
+fn lint_sql_template(
+    path: &Path,
+    template: &TemplateStringInfo,
+    module_context: &ModuleContext,
+    sql_config: &SqlConfig,
+) -> Vec<LintDiagnostic> {
+    let library = crate::sql::library_for(sql_config, template);
+    let (mut diagnostics, statement_count) =
+        match crate::sql::check_template(sql_config, template, library) {
+            Ok(statement_count) => (Vec::new(), statement_count),
+            Err(error) => (
+                backend_error_diagnostics(path, template, "sql", error),
+                None,
+            ),
+        };
+    if let Some(library) = library {
+        diagnostics.extend(library.lint_rules(path, template, statement_count, module_context));
+    }
+    sort_and_dedup_diagnostics(&mut diagnostics);
+    diagnostics
 }
 
 fn lint_backend_template(
@@ -641,6 +666,15 @@ fn lint_backend_template(
         return Ok(diagnostics);
     };
 
+    Ok(backend_error_diagnostics(path, template, language, error))
+}
+
+fn backend_error_diagnostics(
+    path: &Path,
+    template: &TemplateStringInfo,
+    language: &str,
+    error: BackendError,
+) -> Vec<LintDiagnostic> {
     let backend_diagnostics = if error.diagnostics.is_empty() {
         vec![Diagnostic::error(
             format!("{language}.parse"),
@@ -680,7 +714,7 @@ fn lint_backend_template(
         .collect::<Vec<_>>();
 
     sort_and_dedup_diagnostics(&mut diagnostics);
-    Ok(diagnostics)
+    diagnostics
 }
 
 #[derive(Debug, Clone)]
@@ -1963,10 +1997,6 @@ fn parse_embedded(language: &str, source: &str) -> Result<Tree> {
         "json" => parser.set_language(&tree_sitter_json::LANGUAGE.into())?,
         "yaml" => parser.set_language(&tree_sitter_yaml::LANGUAGE.into())?,
         "toml" => parser.set_language(&tree_sitter_toml_ng::LANGUAGE.into())?,
-        #[cfg(feature = "sql")]
-        "sql" => parser.set_language(&tree_sitter_sequel::LANGUAGE.into())?,
-        #[cfg(not(feature = "sql"))]
-        "sql" => return Err(anyhow::anyhow!("Unsupported language: sql")),
         _ => return Err(anyhow::anyhow!("Unsupported language: {}", language)),
     }
 
@@ -2098,7 +2128,6 @@ fn placeholder_for_language(language: &str) -> &'static str {
         "json" => "\"t_linter_expr\"",
         "yaml" => "t_linter_expr",
         "toml" => "\"t_linter_expr\"",
-        "sql" => "1",
         _ => "t_linter_expr",
     }
 }

@@ -39,6 +39,25 @@ disabled by rule ignore settings.
 Changing a rule to `warning` changes the printed severity only. `check
 --error-on-issues` still exits with code `1` when any diagnostics remain.
 
+### SQL Keys
+
+SQL settings live in `[tool.t-linter.sql]`:
+
+```toml
+[tool.t-linter.sql]
+dialect = "postgresql"
+```
+
+| Key | Description |
+|-----|-------------|
+| `dialect` | SQL dialect that SQL templates without a library parse as: `generic` (default), `postgresql`, `mysql`, `sqlite`, `mssql`, `snowflake`, `bigquery`, `duckdb`, `redshift`, `clickhouse`, `hive`, `ansi`, `databricks`, `spark`, `oracle`, or `teradata`. psycopg templates always parse as PostgreSQL. An unknown dialect name is a configuration error. |
+| `library` | SQL library, such as `psycopg`, for SQL templates whose call site does not name one |
+
+See [SQL Notes](../supported-languages.md#sql-notes) for how dialects and
+libraries change SQL validation, and [SQL Catalog Cache](sql-catalog-cache.md)
+for `database-url` and `search-path`. In the LSP, the same keys can be set under
+the `sql` initialization option.
+
 ## Inline Suppression
 
 Use `# t-linter: ignore` to suppress all lint diagnostics for a line, or

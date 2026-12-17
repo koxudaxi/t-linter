@@ -912,6 +912,204 @@ multi_statement: Annotated[Template, "sql"] = t"SELECT 1; SELECT 2"
 }
 
 #[test]
+fn check_psycopg_identifier_and_fragment_slots_parse_as_sql() {
+    let dir = test_dir("psycopg-sql-slots");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+
+conn = psycopg.connect("dbname=app")
+conn.execute(t"SELECT * FROM {table:i} WHERE id = 1")
+conn.execute(t"SELECT * FROM users WHERE active {extra:q} ORDER BY id")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["templates_scanned"], 2);
+    assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_psycopg_value_slot_in_table_position_reports_the_interpolation() {
+    let dir = test_dir("psycopg-sql-value-as-table");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+
+conn = psycopg.connect("dbname=app")
+conn.execute(t"SELECT * FROM {table} WHERE id = 1")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let line = r#"conn.execute(t"SELECT * FROM {table} WHERE id = 1")"#;
+    let column = line.find("{table}").unwrap() + 1;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 1, "{stdout}");
+    let diagnostic = &json["diagnostics"][0];
+    assert_eq!(diagnostic["rule"], "embedded-parse-error");
+    assert_eq!(diagnostic["language"], "sql");
+    assert_eq!(
+        diagnostic["message"],
+        "Expected: identifier, found: {table}, which is passed as a value"
+    );
+    assert_eq!(diagnostic["start_line"], 4);
+    assert_eq!(diagnostic["start_column"], column);
+    assert_eq!(diagnostic["end_line"], 4);
+    assert_eq!(diagnostic["end_column"], column + "{table}".len());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_psycopg_multi_statement_uses_parsed_statement_count() {
+    let dir = test_dir("psycopg-sql-multi-statement");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+
+conn = psycopg.connect("dbname=app")
+conn.execute(t"SELECT 1; SELECT 2")
+conn.execute(t"-- one statement\nSELECT 1;")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 1, "{stdout}");
+    assert_eq!(json["diagnostics"][0]["rule"], "sql-multi-statement");
+    assert_eq!(json["diagnostics"][0]["start_line"], 4);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sql_dialect_config_selects_the_parser_dialect() {
+    let cases = [
+        // (pyproject [tool.t-linter.sql] body, template, parse errors)
+        ("", "SELECT `id` FROM `users` WHERE id = {user_id}", 0),
+        (
+            "dialect = \"postgresql\"\n",
+            "SELECT `id` FROM `users` WHERE id = {user_id}",
+            1,
+        ),
+        (
+            "dialect = \"postgresql\"\n",
+            "SELECT data::jsonb ->> 'name' FROM users WHERE id = {user_id}",
+            0,
+        ),
+        ("", "SELECT a DIV 2 FROM t FORCE INDEX (i)", 1),
+        (
+            "dialect = \"mysql\"\n",
+            "SELECT a DIV 2 FROM t FORCE INDEX (i)",
+            0,
+        ),
+        ("", "SELECT TOP 5 [id] FROM [users]", 1),
+        ("dialect = \"mssql\"\n", "SELECT TOP 5 [id] FROM [users]", 0),
+        ("dialect = \"MSSQL\"\n", "SELECT TOP 5 [id] FROM [users]", 0),
+    ];
+
+    for (config, template, parse_errors) in cases {
+        let dir = test_dir("sql-dialect");
+        write_file(
+            &dir.join("pyproject.toml"),
+            &format!("[tool.t-linter.sql]\n{config}"),
+        );
+        write_file(
+            &dir.join("query.py"),
+            &format!(
+                r#"from typing import Annotated
+from string.templatelib import Template
+
+user_id = 1
+query: Annotated[Template, "sql"] = t"{template}"
+"#
+            ),
+        );
+
+        let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+        assert_eq!(output.status.code(), Some(0), "{config}{template}");
+        assert_eq!(
+            json["summary"]["diagnostics"], parse_errors,
+            "{config}{template}\n{stdout}"
+        );
+        if parse_errors > 0 {
+            assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
+        }
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn check_psycopg_templates_parse_as_postgresql_whatever_the_dialect_config() {
+    let dir = test_dir("psycopg-sql-dialect");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"mysql\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+
+conn = psycopg.connect("dbname=app")
+conn.execute(t"SELECT `id` FROM users WHERE id = {user_id}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 1, "{stdout}");
+    assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_reports_invalid_sql_dialect_config() {
+    let dir = test_dir("sql-dialect-invalid");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"postgre\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+query: Annotated[Template, "sql"] = t"SELECT 1"
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py"]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr.contains("Failed to parse"), "{stderr}");
+    assert!(stderr.contains("pyproject.toml"), "{stderr}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_reports_yaml_plain_scalars_via_imported_class_annotation() {
     let dir = test_dir("yaml-imported-class");
     write_file(

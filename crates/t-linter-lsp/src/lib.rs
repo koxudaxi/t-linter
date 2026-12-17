@@ -2320,6 +2320,9 @@ fn merge_sql_config(mut base: SqlConfig, override_config: &SqlConfig) -> SqlConf
     if override_config.library.is_some() {
         base.library = override_config.library.clone();
     }
+    if override_config.dialect.is_some() {
+        base.dialect = override_config.dialect.clone();
+    }
     if override_config.database_url.is_some() {
         base.database_url = override_config.database_url.clone();
     }
@@ -3051,6 +3054,30 @@ payload: Annotated[Template, "json"] = t'{{"name": {名前}, "age": {age}}}'
         assert_eq!(config.sql.database_url.as_deref(), Some("env:DATABASE_URL"));
         assert_eq!(config.sql.search_path.as_deref(), Some("public"));
         assert_eq!(config.sql.extra_param_types, vec!["myapp.Money"]);
+    }
+
+    #[test]
+    fn sql_dialect_setting_overrides_project_config() {
+        let config = parse_initialization_config(
+            Some(serde_json::json!({"sql": {"dialect": "mysql"}})),
+            TLinterConfig::default(),
+        );
+        assert_eq!(config.sql.dialect.as_deref(), Some("mysql"));
+
+        let project = SqlConfig {
+            library: Some("psycopg".to_string()),
+            dialect: Some("postgresql".to_string()),
+            ..SqlConfig::default()
+        };
+        let merged = merge_sql_config(project.clone(), &config.sql);
+        assert_eq!(merged.dialect.as_deref(), Some("mysql"));
+        assert_eq!(merged.library.as_deref(), Some("psycopg"));
+        assert_eq!(
+            merge_sql_config(project, &SqlConfig::default())
+                .dialect
+                .as_deref(),
+            Some("postgresql")
+        );
     }
 
     #[test]
