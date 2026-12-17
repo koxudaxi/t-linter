@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -787,6 +788,247 @@ def sibling(user_id):
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(json["summary"]["templates_scanned"], 7);
     assert_eq!(lines, [3, 9, 10, 17, 18], "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// Connections and cursors are psycopg's by their annotation, by the call that makes
+/// them, also awaited, and as a pool's connections, under `with` and `async with`.
+#[test]
+fn check_psycopg_receivers_by_annotation_await_and_pool() {
+    let dir = test_dir("psycopg-receivers");
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Any, Optional
+
+import psycopg
+from psycopg import AsyncConnection, AsyncCursor, Connection, Cursor, ServerCursor
+from psycopg_pool import AsyncConnectionPool, ConnectionPool
+
+pool = ConnectionPool("dbname=app")
+apool: AsyncConnectionPool | None = None
+
+
+def annotated(conn: Connection[Any], cur: Cursor, named: ServerCursor, x):
+    conn.execute(t"SELECT {x!r}")
+    cur.execute(t"SELECT {x!r}")
+    named.execute(t"SELECT {x!r}")
+
+
+def optional(conn: Optional[psycopg.Connection] = None, x=None):
+    conn.cursor().execute(t"SELECT {x!r}")
+
+
+async def awaited(conn: "AsyncConnection", cur: AsyncCursor, x):
+    await conn.execute(t"SELECT {x!r}")
+    await cur.execute(t"SELECT {x!r}")
+    made = await psycopg.AsyncConnection.connect("dbname=app")
+    await made.execute(t"SELECT {x!r}")
+    async with await AsyncConnection.connect("dbname=app") as aconn:
+        async with aconn.cursor() as acur:
+            await acur.execute(t"SELECT {x!r}")
+
+
+async def pooled(x):
+    with pool.connection() as conn, conn.cursor() as cur:
+        cur.execute(t"SELECT {x!r}")
+    async with apool.connection() as aconn:
+        await aconn.execute(t"SELECT {x!r}")
+
+
+def unknown(conn: "sqlite3.Connection", other, x):
+    conn.execute(t"SELECT {x!r}")
+    other.execute(t"SELECT {x!r}")
+    with psycopg.connect(cursor_factory=make_factory()) as made:
+        made.execute(t"SELECT {x!r}")
+    annotated: Connection = psycopg.connect()
+    annotated = other
+    annotated.execute(t"SELECT {x!r}")
+
+
+def loosely_annotated(x):
+    conn: Any = psycopg.connect()
+    conn.execute(t"SELECT {x!r}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "sql-conversion-unsupported");
+            diagnostic["start_line"].as_u64().unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        lines,
+        [12, 13, 14, 18, 22, 23, 25, 28, 33, 35, 50],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_reads_long_chains_of_names_in_bounded_time() {
+    let dir = test_dir("sqlalchemy-name-chain");
+    let mut source = String::from("from sqlalchemy import tstring\n\nflag = True\na0 = 1\n");
+    for level in 1..=40 {
+        let previous = level - 1;
+        source.push_str(&format!(
+            "a{level} = a{previous} if flag else a{previous}\n"
+        ));
+    }
+    source.push_str("tstring(t\"SELECT * FROM users WHERE id = {a40}\")\n");
+    write_file(&dir.join("query.py"), &source);
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A `ClientCursor` writes values into the SQL as literals and runs it, as a connection
+/// or pool whose `cursor_factory` is one does, so values may stand where PostgreSQL takes
+/// a constant and the query may hold more than one statement, while a placeholder its
+/// text writes still reaches PostgreSQL.
+#[test]
+fn check_psycopg_client_cursor_writes_values_as_literals() {
+    let dir = test_dir("psycopg-client-cursor");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import ClientCursor, Cursor
+from psycopg_pool import ConnectionPool
+
+pool: ConnectionPool = ConnectionPool("", kwargs={"autocommit": True, "cursor_factory": ClientCursor})
+
+
+def client(cur: ClientCursor, ms: int):
+    cur.execute(t"SET statement_timeout = {ms}")
+    cur.execute(t"SELECT 1; SELECT {ms}")
+    cur.execute(t"SELECT * FROM users WHERE id = $1")
+    ClientCursor(psycopg.connect()).execute(t"SET statement_timeout = {ms}")
+    with psycopg.connect(cursor_factory=psycopg.ClientCursor) as conn:
+        conn.execute(t"SET statement_timeout = {ms}")
+    with pool.connection() as conn:
+        conn.cursor().execute(t"SELECT 1; SELECT {ms}")
+
+
+def server(cur: Cursor, ms: int):
+    cur.execute(t"SET statement_timeout = {ms}")
+    cur.execute(t"SELECT 1; SELECT {ms}")
+    with psycopg.connect(cursor_factory=Cursor) as conn:
+        conn.execute(t"SET statement_timeout = {ms}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        diagnostics,
+        [
+            (11, "sql-static-placeholder"),
+            (20, "sql-parameter-not-allowed"),
+            (21, "sql-multi-statement"),
+            (23, "sql-parameter-not-allowed"),
+        ],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A connection's cursors are its `cursor_factory` class, `Cursor` when it is `None`, so
+/// one whose factory t-linter does not know is no receiver, whatever its annotation says;
+/// a cursor with a name is a `ServerCursor`, which binds server-side.
+#[test]
+fn check_psycopg_cursor_factories_and_named_cursors() {
+    let dir = test_dir("psycopg-cursor-factories");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import ClientCursor, Connection
+from psycopg_pool import ConnectionPool
+
+from app import CustomCursor, make
+
+
+def factories(ms: int, name: str):
+    custom: Connection = psycopg.connect(cursor_factory=CustomCursor)
+    custom.execute(t"SET statement_timeout = {ms!r}")
+    pool: ConnectionPool = ConnectionPool("", kwargs={"cursor_factory": CustomCursor})
+    with pool.connection() as conn:
+        conn.execute(t"SET statement_timeout = {ms!r}")
+    made: Connection = make()
+    made.execute(t"SET statement_timeout = {ms!r}")
+    default = psycopg.connect(cursor_factory=None)
+    default.execute(t"SET statement_timeout = {ms!r}")
+    with ConnectionPool("", kwargs={"cursor_factory": None}).connection() as conn:
+        conn.execute(t"SET statement_timeout = {ms!r}")
+    client = psycopg.connect(cursor_factory=ClientCursor)
+    client.cursor().execute(t"SET statement_timeout = {ms!r}")
+    client.cursor("").execute(t"SET statement_timeout = {ms!r}")
+    client.cursor("report").execute(t"SET statement_timeout = {ms!r}")
+    client.cursor(name="report").execute(t"SET statement_timeout = {ms!r}")
+    client.cursor(name).execute(t"SET statement_timeout = {ms!r}")
+    default.cursor(name).execute(t"SET statement_timeout = {ms!r}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    // Each template reports its conversion where it is psycopg's, and its parameter where
+    // psycopg binds it server-side.
+    let mut lines = BTreeMap::<u64, Vec<&str>>::new();
+    for diagnostic in json["diagnostics"].as_array().unwrap() {
+        lines
+            .entry(diagnostic["start_line"].as_u64().unwrap())
+            .or_default()
+            .push(diagnostic["rule"].as_str().unwrap());
+    }
+    let server = vec!["sql-conversion-unsupported", "sql-parameter-not-allowed"];
+    let client = vec!["sql-conversion-unsupported"];
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        lines,
+        BTreeMap::from([
+            (15, server.clone()),
+            (17, server.clone()),
+            (19, server.clone()),
+            (21, client.clone()),
+            (22, client),
+            (23, server.clone()),
+            (24, server.clone()),
+            (26, server),
+        ]),
+        "{stdout}"
+    );
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -2004,8 +2246,8 @@ fn check_sqlalchemy_rules_report_expected_diagnostics() {
         &dir.join("query.py"),
         r#"from sqlalchemy import tstring
 
-name = "users"
-ids = [1, 2]
+name = str.lower("users")
+ids = sorted([2, 1])
 
 tstring(t"SELECT * FROM users WHERE name = {name!r}")
 tstring(t"SELECT * FROM {name:i}")
@@ -2121,8 +2363,8 @@ fn check_sqlalchemy_in_clause_follows_the_parse_in_every_dialect() {
         &dir.join("query.py"),
         r#"from sqlalchemy import tstring
 
-ids = [1, 2]
-name = "users"
+ids = sorted([2, 1])
+name = str.lower("users")
 
 tstring(t"SELECT * FROM users WHERE id IN {ids}")
 tstring(t"SELECT * FROM users WHERE id IN ({ids})")
@@ -2600,17 +2842,226 @@ tstring(t"SELECT * FROM users WHERE id = {user_id} {- -1}")
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(json["summary"]["diagnostics"], 4, "{stdout}");
     assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
-    // Every token a Python literal may be fails there; the error is the one it has as a
-    // name.
+    // SQLAlchemy binds a Python literal as a parameter, which fails there.
     for (diagnostic, literal) in [(1, "{'a'}"), (2, "{'a(b)'}"), (3, "{- -1}")] {
         assert_eq!(
             json["diagnostics"][diagnostic]["message"],
-            format!("Expected: end of statement, found: {literal}"),
+            format!("Expected: end of statement, found: {literal}, which is passed as a value"),
             "{stdout}"
         );
     }
 
     let _ = fs::remove_dir_all(dir);
+}
+
+/// A name the module binds only to Python values is a parameter, which sqlite3 binds, and
+/// one that may be `None` may also be `NULL`; a name bound to SQL text, or to values the
+/// module does not show, may be any element.
+#[test]
+fn check_sqlalchemy_names_bound_to_values_are_parameters() {
+    let dir = test_dir("sqlalchemy-bound-values");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"sqlite\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Literal
+from sqlalchemy import and_, column, func, literal_column, select, table, text, tstring
+
+n = 5
+m = 1
+k = 2
+ids = [1, 2]
+
+
+def typos(user_id: int, name: str | None, direction: Literal["ASC", "DESC"], table: str):
+    limit = 100 if user_id else 10
+    tstring(t"SELECT id FROM users LIMT {n}")
+    tstring(t"SELECT id FROM users WHERE id {user_id}")
+    tstring(t"INSERT INTO users (id, name) VALUES ({user_id} {name})")
+    tstring(t"SELECT id FROM users ORDER BY id {direction}")
+    tstring(t"SELECT id FROM {table}")
+    tstring(t"SELECT id FROM users LIMT {limit}")
+    tstring(t"SELECT id FROM users WHERE id IN {ids}")
+    for tbl in ("users", "orders"):
+        tstring(t"SELECT count(*) FROM {tbl}")
+    cond = and_(column("id") == 1)
+    tstring(t"SELECT id FROM users WHER {cond}")
+
+
+def quiet(user_id: int, name: str | None, where, flag: bool):
+    extra = text("AND active = 1")
+    tail = tstring(t"") if flag else 0
+    sub = select(column("id")).select_from(table("users"))
+    rn = func.row_number()
+    col = literal_column("name")
+    cond = 1
+    tstring(t"SELECT id FROM users WHERE id = {user_id} AND name IS {name} {extra}")
+    tstring(t"SELECT id FROM users WHERE id = {user_id} {tail}")
+    tstring(t"SELECT id FROM users {where} LIMIT {n}")
+    tstring(t"SELECT id FROM users WHERE id IN {sub}")
+    tstring(t"SELECT {rn} OVER (ORDER BY id), '{col}' FROM users")
+    tstring(t"SELECT id FROM users WHERE id = 1 {m}")
+    [tstring(t"SELECT id FROM users WHERE id = {cond} {cond}") for cond in [extra]]
+
+
+def rebound():
+    global m
+    m = text("AND active = 1")
+
+
+def captured(cfg):
+    match cfg:
+        case {"limit": k}:
+            tstring(t"SELECT id FROM users WHERE id = 1 {k}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "embedded-parse-error");
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["message"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (
+                12,
+                "Expected: end of statement, found: {n}, which is passed as a value"
+            ),
+            (
+                13,
+                "Expected: end of statement, found: {user_id}, which is passed as a value"
+            ),
+            (14, "Expected: ), found: {name}"),
+            (
+                15,
+                "Expected: end of statement, found: {direction}, which is passed as a value"
+            ),
+            (
+                16,
+                "Expected: identifier, found: {table}, which is passed as a value"
+            ),
+            (
+                17,
+                "Expected: end of statement, found: {limit}, which is passed as a value"
+            ),
+            (18, "Expected: (, found: {ids}, which is passed as a value"),
+            (
+                20,
+                "Expected: identifier, found: {tbl}, which is passed as a value"
+            ),
+            (22, "Expected: end of statement, found: {cond}"),
+        ],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// `text` is SQLAlchemy's until a later `def` rebinds it, and in a function the module's
+/// last binding, so its result is SQL text, then a value.
+#[test]
+fn check_sqlalchemy_calls_follow_the_active_binding() {
+    let dir = test_dir("sqlalchemy-active-binding");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import text, tstring
+
+imported = tstring(t"SELECT * FROM users WHERE id IN {text('(1, 2)')}")
+
+
+def query():
+    return tstring(t"SELECT * FROM users WHERE id IN {text('(1, 2)')}")
+
+
+def text(sql: str) -> str:
+    return sql
+
+
+local = tstring(t"SELECT * FROM users WHERE id IN {text('(1, 2)')}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "sql-in-clause");
+            diagnostic["start_line"].as_u64().unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(lines, [7, 14], "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// sqlite3 binds a value as a parameter, while drivers of other databases, such as
+/// psycopg2 and PyMySQL, may write it into the SQL as a literal of its type: a number
+/// for an int, which `WHERE id {n}` still rejects.
+#[test]
+fn check_sqlalchemy_values_parse_as_literals_outside_sqlite() {
+    for (dialect, lines) in [
+        ("sqlite", &[6, 7, 8, 9][..]),
+        ("postgresql", &[7, 8, 9]),
+        ("mysql", &[8, 9]),
+    ] {
+        let dir = test_dir("sqlalchemy-value-literals");
+        write_file(
+            &dir.join("pyproject.toml"),
+            &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+        );
+        write_file(
+            &dir.join("query.py"),
+            r#"from sqlalchemy import tstring
+
+n = 5
+label = "name"
+
+tstring(t"SELECT CAST('abc' AS VARCHAR({n}))")
+tstring(t"SELECT id AS {label} FROM users")
+tstring(t"SELECT id FROM users LIMT {n}")
+tstring(t"SELECT id FROM users WHERE id {n}")
+"#,
+        );
+
+        let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let reported = json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|diagnostic| {
+                assert_eq!(diagnostic["rule"], "embedded-parse-error");
+                diagnostic["start_line"].as_u64().unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(reported, lines, "{dialect}\n{stdout}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 #[test]
@@ -4612,6 +5063,70 @@ template: Annotated[Template, "thtml"] = t"<Button disabled='yes' />"
         .collect::<Vec<_>>();
     assert!(rules.contains(&"component-missing-prop".to_string()));
     assert!(rules.contains(&"component-prop-type-error".to_string()));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A component is the binding of its name that is active where the template is
+/// evaluated: an import until a later `def` rebinds the name, and in a function the module's
+/// last binding.
+#[test]
+fn check_tdom_component_follows_the_active_binding() {
+    let dir = test_dir("tdom-active-binding");
+    write_file(
+        &dir.join("components.py"),
+        r#"def Button(*, label: str) -> object:
+    return None
+"#,
+    );
+    write_file(
+        &dir.join("page.py"),
+        r#"from tdom import html
+from components import Button
+
+imported = html(t"<{Button} title='OK' />")
+
+
+def render():
+    return html(t"<{Button} title='OK' />")
+
+
+def Button(*, title: str) -> object:
+    return None
+
+
+local = html(t"<{Button} title='OK' />")
+broken = html(t"<{Button} label='OK' />")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "page.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let mut diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    diagnostics.sort_unstable();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (4, "component-missing-prop"),
+            (4, "component-unexpected-prop"),
+            (16, "component-missing-prop"),
+            (16, "component-unexpected-prop"),
+        ],
+        "{stdout}"
+    );
 
     let _ = fs::remove_dir_all(dir);
 }

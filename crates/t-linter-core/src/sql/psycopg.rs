@@ -45,6 +45,7 @@ pub(super) fn lint_rules(
     parsed: Option<&ParsedSql>,
     module_context: &ModuleContext,
     server_params: bool,
+    runs: bool,
 ) -> Vec<LintDiagnostic> {
     rules::findings(template, parsed)
         .into_iter()
@@ -87,7 +88,7 @@ pub(super) fn lint_rules(
                 })
                 .then(|| multi_statement(path, template)),
             // `sql.as_string()` makes SQL text that another call may bind.
-            Finding::StaticPlaceholder(placeholder) => server_params.then(|| {
+            Finding::StaticPlaceholder(placeholder) => runs.then(|| {
                 span_diagnostic(
                     path,
                     RULE_STATIC_PLACEHOLDER,

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -31,7 +31,6 @@ pub struct ModuleContext {
 
 #[derive(Debug, Clone)]
 struct ScopedImportBinding {
-    scope: ScopeKey,
     name: String,
     binding_start: usize,
     import_target: String,
@@ -138,10 +137,24 @@ struct VariableAssignment {
     key: AssignmentKey,
 }
 
+/// A psycopg pool, connection or cursor, which sends values as server parameters unless
+/// its cursors bind them client-side, as a `ClientCursor` does; `server_params` is `None`
+/// when its cursors are a class t-linter does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PsycopgReceiverKind {
-    Connection,
-    Cursor,
+    Pool { server_params: Option<bool> },
+    Connection { server_params: Option<bool> },
+    Cursor { server_params: Option<bool> },
+}
+
+impl PsycopgReceiverKind {
+    fn with_server_params(self, server_params: Option<bool>) -> Self {
+        match self {
+            Self::Pool { .. } => Self::Pool { server_params },
+            Self::Connection { .. } => Self::Connection { server_params },
+            Self::Cursor { .. } => Self::Cursor { server_params },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -901,16 +914,14 @@ impl TemplateStringParser {
                 };
 
                 if let Some(binding_node) = import_alias_node.or(import_name_node) {
-                    let scope = enclosing_scope(binding_node);
                     module_type_data
                         .scoped_import_bindings
                         .push(ScopedImportBinding {
-                            scope,
                             name: key.clone(),
                             binding_start: binding_node.start_byte(),
                             import_target: value.clone(),
                         });
-                    if matches!(scope.kind, ScopeKind::Module) {
+                    if matches!(enclosing_scope(binding_node).kind, ScopeKind::Module) {
                         module_type_data.imports.insert(key, value);
                     }
                 }
@@ -1662,10 +1673,21 @@ impl TemplateStringParser {
         scope_directives: &[ScopeDirective],
         name_bindings: &[NameBinding],
     ) -> Result<Vec<PsycopgBinding>> {
+        // A name an annotation declares holds an instance of the psycopg class it names,
+        // else what the expression assigned to it is.
         let query_str = r#"
         (assignment
             left: (identifier) @target
-            right: (_) @value)
+            type: (type)? @annotation
+            right: (_)? @value)
+
+        (typed_parameter
+            (identifier) @target
+            type: (type) @annotation)
+
+        (typed_default_parameter
+            name: (identifier) @target
+            type: (type) @annotation)
 
         (with_item) @with_item
         "#;
@@ -1679,42 +1701,61 @@ impl TemplateStringParser {
 
         while let Some(match_) = matches.next() {
             let mut target = None;
+            let mut annotation = None;
             let mut value = None;
             let mut with_item = None;
 
             for capture in match_.captures {
                 match query.capture_names()[capture.index as usize] {
                     "target" => target = Some(capture.node),
+                    "annotation" => annotation = Some(capture.node),
                     "value" => value = Some(capture.node),
                     "with_item" => with_item = Some(capture.node),
                     _ => {}
                 }
             }
 
-            if let (Some(target), Some(value)) = (target, value) {
-                candidates.push((target.start_byte(), target, value));
+            if let Some(target) = target {
+                candidates.push((target.start_byte(), target, annotation, value));
                 continue;
             }
 
             if let Some(with_item) = with_item
                 && let Some((target, value)) = with_item_binding_nodes(with_item)
             {
-                candidates.push((target.start_byte(), target, value));
+                candidates.push((target.start_byte(), target, None, Some(value)));
             }
         }
 
-        candidates.sort_by_key(|(binding_start, _, _)| *binding_start);
+        candidates.sort_by_key(|(binding_start, ..)| *binding_start);
         let mut bindings = Vec::new();
-        for (_, target, value) in candidates {
-            let Some(kind) = self.psycopg_receiver_kind_for_expression(
-                value,
-                source,
-                context,
-                &bindings,
-                scope_directives,
-                name_bindings,
-            )?
-            else {
+        for (_, target, annotation, value) in candidates {
+            let annotated = match annotation {
+                Some(annotation) => self.psycopg_receiver_kind_for_annotation(
+                    annotation,
+                    source,
+                    context,
+                    scope_directives,
+                    name_bindings,
+                )?,
+                None => None,
+            };
+            // The value says more than the annotation, such as a pool's cursor factory,
+            // also when t-linter does not know the factory's class, which leaves its
+            // receivers unread.
+            let assigned = match value {
+                Some(value) => self.psycopg_receiver_kind_for_expression(
+                    value,
+                    source,
+                    context,
+                    &bindings,
+                    scope_directives,
+                    name_bindings,
+                )?,
+                None => None,
+            };
+            let kind = assigned.or(annotated);
+            let Some(kind) = kind else {
                 continue;
             };
             bindings.push(PsycopgBinding {
@@ -1751,6 +1792,13 @@ impl TemplateStringParser {
         let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
 
         let mut processed_nodes = HashSet::new();
+        let mut bindings_by_scope = HashMap::<_, Vec<_>>::new();
+        for binding in name_bindings {
+            bindings_by_scope
+                .entry((binding.scope, binding.name.as_str()))
+                .or_default()
+                .push(binding);
+        }
 
         while let Some(match_) = matches.next() {
             let mut string_node = None;
@@ -1801,22 +1849,10 @@ impl TemplateStringParser {
                     scope_directives,
                     name_bindings,
                 )?;
-                // Each interpolation's name resolves where the template is, as a callee there.
-                for part in &mut info.parts {
-                    let TemplatePart::Interpolation(interpolation) = part else {
-                        continue;
-                    };
-                    let location = &interpolation.location;
-                    let Some(reference) = node
-                        .descendant_for_point_range(
-                            Point::new(location.start_line - 1, location.start_column - 1),
-                            Point::new(location.end_line - 1, location.end_column - 1),
-                        )
-                        .and_then(interpolation_reference)
-                    else {
-                        continue;
-                    };
-                    interpolation.import_target = self.resolve_callee_import_target(
+                // Each interpolation's name resolves where the template is, as a callee there,
+                // as does each expression a name in a SQL template may hold where it is.
+                let import_target = |expression: Node| match interpolation_reference(expression) {
+                    Some(reference) => self.resolve_callee_import_target(
                         reference.utf8_text(source.as_bytes())?,
                         Some(reference),
                         source,
@@ -1824,7 +1860,38 @@ impl TemplateStringParser {
                         assignments,
                         scope_directives,
                         name_bindings,
-                    )?;
+                    ),
+                    None => Ok(None),
+                };
+                let names = NameValues {
+                    root: tree.root_node(),
+                    source,
+                    name_bindings,
+                    bindings: &bindings_by_scope,
+                    scope_directives,
+                    import_target: &import_target,
+                    budget: Cell::new(0),
+                };
+                // Only SQL libraries read what a name holds.
+                let reads_values = info.language.as_deref() == Some("sql");
+                for part in &mut info.parts {
+                    let TemplatePart::Interpolation(interpolation) = part else {
+                        continue;
+                    };
+                    let location = &interpolation.location;
+                    let Some(expression) = node.descendant_for_point_range(
+                        Point::new(location.start_line - 1, location.start_column - 1),
+                        Point::new(location.end_line - 1, location.end_column - 1),
+                    ) else {
+                        continue;
+                    };
+                    interpolation.import_target = import_target(expression)?;
+                    if reads_values && expression.kind() == "identifier" {
+                        names.budget.set(NAME_VALUES_BUDGET);
+                        interpolation.bound_values = names
+                            .of_name(expression, &mut HashSet::new())?
+                            .filter(|values| !values.is_empty());
+                    }
                 }
                 templates.push(info);
             }
@@ -2314,6 +2381,7 @@ impl TemplateStringParser {
                     location,
                     interpolation_index,
                     import_target: None,
+                    bound_values: None,
                 },
                 format_expressions,
             }
@@ -2465,11 +2533,22 @@ impl TemplateStringParser {
             return Ok(None);
         };
 
-        match receiver_kind {
-            PsycopgReceiverKind::Connection | PsycopgReceiverKind::Cursor => {
-                Ok(Some(PSYCOPG_SQL.template_hint()))
+        Ok(match receiver_kind {
+            PsycopgReceiverKind::Connection {
+                server_params: Some(server_params),
             }
-        }
+            | PsycopgReceiverKind::Cursor {
+                server_params: Some(server_params),
+            } => Some(
+                if server_params {
+                    PSYCOPG_SQL
+                } else {
+                    PSYCOPG_CLIENT_CURSOR
+                }
+                .template_hint(),
+            ),
+            _ => None,
+        })
     }
 
     fn psycopg_execute_receiver_kind(
@@ -2510,7 +2589,14 @@ impl TemplateStringParser {
         scope_directives: &[ScopeDirective],
         name_bindings: &[NameBinding],
     ) -> Result<Option<PsycopgReceiverKind>> {
-        let expression = unwrap_parenthesized_expression(expression);
+        let mut expression = unwrap_parenthesized_expression(expression);
+        // `await AsyncConnection.connect()` is the connection the coroutine makes.
+        while expression.kind() == "await" {
+            let Some(awaited) = expression.named_child(0) else {
+                return Ok(None);
+            };
+            expression = unwrap_parenthesized_expression(awaited);
+        }
         match expression.kind() {
             "identifier" => resolve_prior_psycopg_receiver_kind(
                 expression,
@@ -2543,39 +2629,151 @@ impl TemplateStringParser {
         let Some(function_node) = call_node.child_by_field_name("function") else {
             return Ok(None);
         };
-        let function_text = function_node.utf8_text(source.as_bytes())?;
+        let target_of = |node: Node| {
+            self.resolve_callee_import_target(
+                node.utf8_text(source.as_bytes())?,
+                Some(node),
+                source,
+                context,
+                &[],
+                scope_directives,
+                name_bindings,
+            )
+        };
 
-        if let Some(target) = self.resolve_callee_import_target(
-            function_text,
-            Some(function_node),
-            source,
-            context,
-            &[],
-            scope_directives,
-            name_bindings,
-        )? && target == "psycopg.connect"
-        {
-            return Ok(Some(PsycopgReceiverKind::Connection));
+        // `connect()` makes a connection, and a class an instance of itself, such as
+        // `ClientCursor(conn)` or `ConnectionPool(conninfo)`.
+        let made = target_of(function_node)?.and_then(|target| match target.as_str() {
+            "psycopg.connect" => Some(PsycopgReceiverKind::Connection {
+                server_params: Some(true),
+            }),
+            target => match target.strip_suffix(".connect").map(psycopg_receiver_class) {
+                Some(connection @ Some(PsycopgReceiverKind::Connection { .. })) => connection,
+                Some(_) => None,
+                None => psycopg_receiver_class(target),
+            },
+        });
+        if let Some(kind) = made {
+            // The cursors of a connection or pool are the `cursor_factory` class it is
+            // given, by default, or when it is `None`, `Cursor`; a pool passes it to
+            // `connect()` in `kwargs`.
+            let Some(arguments) = call_node.child_by_field_name("arguments") else {
+                return Ok(None);
+            };
+            let mut factory = None;
+            for argument in call_arguments(arguments, source)? {
+                factory = match (kind, argument.keyword) {
+                    (PsycopgReceiverKind::Connection { .. }, Some("cursor_factory")) => {
+                        Some(argument.value)
+                    }
+                    (PsycopgReceiverKind::Pool { .. }, Some("kwargs")) => {
+                        dictionary_value(argument.value, "cursor_factory", source)?
+                    }
+                    _ => continue,
+                };
+            }
+            let Some(factory) = factory.filter(|factory| factory.kind() != "none") else {
+                return Ok(Some(kind));
+            };
+            let server_params = match target_of(factory)?
+                .as_deref()
+                .and_then(psycopg_receiver_class)
+            {
+                Some(PsycopgReceiverKind::Cursor { server_params }) => server_params,
+                _ => None,
+            };
+            return Ok(Some(kind.with_server_params(server_params)));
         }
 
-        if !matches!(attribute_name(function_node, source)?, Some("cursor")) {
-            return Ok(None);
-        }
-        let Some(object) = function_node.child_by_field_name("object") else {
+        let method = attribute_name(function_node, source)?;
+        let Some(object) = function_node
+            .child_by_field_name("object")
+            .filter(|_| matches!(method, Some("cursor" | "connection")))
+        else {
             return Ok(None);
         };
 
-        match self.psycopg_receiver_kind_for_expression(
-            object,
-            source,
-            context,
-            psycopg_bindings,
-            scope_directives,
-            name_bindings,
-        )? {
-            Some(PsycopgReceiverKind::Connection) => Ok(Some(PsycopgReceiverKind::Cursor)),
-            _ => Ok(None),
-        }
+        Ok(
+            match (
+                method,
+                self.psycopg_receiver_kind_for_expression(
+                    object,
+                    source,
+                    context,
+                    psycopg_bindings,
+                    scope_directives,
+                    name_bindings,
+                )?,
+            ) {
+                // A cursor with a name is a `ServerCursor`, which binds server-side,
+                // whatever class the connection's other cursors are.
+                (Some("cursor"), Some(PsycopgReceiverKind::Connection { server_params })) => {
+                    let name = call_node
+                        .child_by_field_name("arguments")
+                        .map(|arguments| call_arguments(arguments, source))
+                        .transpose()?
+                        .into_iter()
+                        .flatten()
+                        .find(|argument| {
+                            argument.keyword == Some("name")
+                                || (argument.keyword.is_none() && argument.position == 0)
+                        });
+                    let named = match name {
+                        Some(name) if name.value.kind() != "none" => {
+                            parse_string_literal(name.value.utf8_text(source.as_bytes())?)
+                                .map(|name| !name.is_empty())
+                        }
+                        _ => Some(false),
+                    };
+                    Some(PsycopgReceiverKind::Cursor {
+                        server_params: match named {
+                            Some(true) => Some(true),
+                            Some(false) => server_params,
+                            None => server_params.filter(|server_params| *server_params),
+                        },
+                    })
+                }
+                (Some("connection"), Some(PsycopgReceiverKind::Pool { server_params })) => {
+                    Some(PsycopgReceiverKind::Connection { server_params })
+                }
+                _ => None,
+            },
+        )
+    }
+
+    /// What a name the annotation declares holds: an instance of the psycopg class it
+    /// names, alone, with type arguments, or with `None`, resolved where the annotation is.
+    fn psycopg_receiver_kind_for_annotation(
+        &self,
+        annotation: Node,
+        source: &str,
+        context: &ModuleContext,
+        scope_directives: &[ScopeDirective],
+        name_bindings: &[NameBinding],
+    ) -> Result<Option<PsycopgReceiverKind>> {
+        let text = annotation.utf8_text(source.as_bytes())?;
+        let Some(class) = annotated_class(parse_type_expr(text)) else {
+            return Ok(None);
+        };
+        let class = class.as_string();
+        // The name as the annotation writes it; one in a string resolves through the
+        // module's imports.
+        let class_node = text.find(&class).and_then(|offset| {
+            let start = annotation.start_byte() + offset;
+            annotation.descendant_for_byte_range(start, start + class.len())
+        });
+        Ok(self
+            .resolve_callee_import_target(
+                &class,
+                class_node,
+                source,
+                context,
+                &[],
+                scope_directives,
+                name_bindings,
+            )?
+            .as_deref()
+            .and_then(psycopg_receiver_class))
     }
 
     fn infer_template_hint_from_explicit_callee_target(
@@ -2652,8 +2850,10 @@ impl TemplateStringParser {
         Ok(context.callable_signatures.get(&import_target))
     }
 
-    /// What the callee refers to through the imports in scope where it is called, with the
-    /// attributes written after its root name; a local definition refers to itself.
+    /// What the callee refers to through the binding of its root name that is active where
+    /// it is called, with the attributes written after that name: the import's target, or
+    /// for a local definition, itself. A name no scope binds there refers to the module's
+    /// import, or to a signature the module has for it.
     fn resolve_callee_import_target(
         &self,
         callee: &str,
@@ -2666,55 +2866,46 @@ impl TemplateStringParser {
     ) -> Result<Option<String>> {
         let root = root_identifier_text(callee);
         let root_identifier = callee_node.and_then(root_identifier_node);
-        let import_target = match root_identifier {
-            Some(identifier) => resolve_import_target_for_identifier(
-                identifier,
-                source,
-                scope_directives,
-                &context.scoped_import_bindings,
-            )?,
-            None => None,
-        }
-        .or_else(|| context.imports.get(root).cloned());
-
-        if callee.contains('.') {
-            let Some(import_target) = import_target else {
-                return Ok(None);
-            };
-            if root_identifier.is_none()
-                || module_reference_is_shadowed(
-                    callee_node,
-                    source,
-                    assignments,
-                    scope_directives,
-                    name_bindings,
-                )?
-            {
-                return Ok(None);
+        let active = match root_identifier {
+            Some(identifier) => {
+                active_name_binding(identifier, source, scope_directives, name_bindings)?
             }
-            let suffix = &callee[root.len()..];
-            return Ok(Some(format!("{import_target}{suffix}")));
-        }
+            None => None,
+        };
+        let import_target = match active {
+            Some(binding) if binding.kind == NameBindingKind::Import => context
+                .scoped_import_bindings
+                .iter()
+                .find(|import| {
+                    import.binding_start == binding.binding_start && import.name == binding.name
+                })
+                .map(|import| import.import_target.clone()),
+            Some(_) => None,
+            None => context.imports.get(root).cloned(),
+        };
 
         if import_target.is_some()
-            && direct_callable_reference_is_shadowed(
-                callee_node,
-                source,
-                assignments,
-                scope_directives,
-                name_bindings,
-                context.local_callable_signature_names.contains(callee),
-            )?
+            && let Some(identifier) = root_identifier
+            && reference_is_shadowed(identifier, source, assignments, scope_directives)?
         {
             return Ok(None);
         }
 
-        Ok(import_target.or_else(|| {
-            context
-                .callable_signatures
-                .contains_key(callee)
-                .then(|| callee.to_string())
-        }))
+        if callee.contains('.') {
+            let Some(import_target) = import_target.filter(|_| root_identifier.is_some()) else {
+                return Ok(None);
+            };
+            let suffix = &callee[root.len()..];
+            return Ok(Some(format!("{import_target}{suffix}")));
+        }
+
+        let refers_to_itself = match active {
+            Some(binding) if binding.kind != NameBindingKind::Import => {
+                context.local_callable_signature_names.contains(callee)
+            }
+            _ => context.callable_signatures.contains_key(callee),
+        };
+        Ok(import_target.or_else(|| refers_to_itself.then(|| callee.to_string())))
     }
 
     fn resolve_template_hint_from_type_node(
@@ -4525,6 +4716,75 @@ fn template_call_argument_for_node<'a>(
     Ok(None)
 }
 
+/// What an instance of the psycopg or psycopg_pool class `target` is.
+fn psycopg_receiver_class(target: &str) -> Option<PsycopgReceiverKind> {
+    match target {
+        "psycopg_pool.ConnectionPool"
+        | "psycopg_pool.AsyncConnectionPool"
+        | "psycopg_pool.NullConnectionPool"
+        | "psycopg_pool.AsyncNullConnectionPool" => Some(PsycopgReceiverKind::Pool {
+            server_params: Some(true),
+        }),
+        "psycopg.Connection" | "psycopg.AsyncConnection" => Some(PsycopgReceiverKind::Connection {
+            server_params: Some(true),
+        }),
+        "psycopg.Cursor"
+        | "psycopg.AsyncCursor"
+        | "psycopg.ServerCursor"
+        | "psycopg.AsyncServerCursor" => Some(PsycopgReceiverKind::Cursor {
+            server_params: Some(true),
+        }),
+        "psycopg.ClientCursor" | "psycopg.AsyncClientCursor" => Some(PsycopgReceiverKind::Cursor {
+            server_params: Some(false),
+        }),
+        _ => None,
+    }
+}
+
+/// The one class a value of `annotation` is an instance of, when the annotation allows no
+/// other value but `None`: `Connection` in `Connection[Any] | None`, `Optional[Connection]`
+/// or `"Connection"`.
+fn annotated_class(annotation: TypeExpr) -> Option<QualifiedName> {
+    let only = |members: Vec<TypeExpr>| {
+        let mut classes = members
+            .into_iter()
+            .filter(|member| *member != TypeExpr::NoneLiteral);
+        classes.next().filter(|_| classes.next().is_none())
+    };
+    match annotation {
+        TypeExpr::Name(name) => Some(name),
+        TypeExpr::StringLiteral(text) => annotated_class(parse_type_expr(&text)),
+        TypeExpr::Union(members) => annotated_class(only(members)?),
+        TypeExpr::Generic { base, args } => match canonical_special_name(&base.as_string()) {
+            Some("Optional" | "Union") => annotated_class(only(args)?),
+            Some("Annotated") => annotated_class(args.into_iter().next()?),
+            Some(_) => None,
+            None => Some(base),
+        },
+        _ => None,
+    }
+}
+
+/// The value a dictionary display gives the string key `key`, the last one when it gives
+/// it more than one.
+fn dictionary_value<'a>(dictionary: Node<'a>, key: &str, source: &str) -> Result<Option<Node<'a>>> {
+    let mut value = None;
+    if dictionary.kind() == "dictionary" {
+        let mut cursor = dictionary.walk();
+        for pair in dictionary.named_children(&mut cursor) {
+            if let (Some(pair_key), Some(pair_value)) = (
+                pair.child_by_field_name("key"),
+                pair.child_by_field_name("value"),
+            ) && parse_string_literal(pair_key.utf8_text(source.as_bytes())?).as_deref()
+                == Some(key)
+            {
+                value = Some(pair_value);
+            }
+        }
+    }
+    Ok(value)
+}
+
 fn psycopg_callee_name_could_accept_template(func_name: &str) -> bool {
     matches!(
         func_name.rsplit('.').next(),
@@ -4590,12 +4850,7 @@ fn resolve_prior_psycopg_receiver_kind(
     scope_directives: &[ScopeDirective],
     name_bindings: &[NameBinding],
 ) -> Result<Option<PsycopgReceiverKind>> {
-    let Some(binding) = resolve_prior_name_binding_for_identifier(
-        identifier,
-        source,
-        name_bindings,
-        scope_directives,
-    )?
+    let Some(binding) = active_name_binding(identifier, source, scope_directives, name_bindings)?
     else {
         return Ok(None);
     };
@@ -4610,30 +4865,6 @@ fn resolve_prior_psycopg_receiver_kind(
                 && candidate.binding_start == binding.binding_start
         })
         .map(|binding| binding.kind))
-}
-
-fn resolve_prior_name_binding_for_identifier(
-    identifier: Node,
-    source: &str,
-    bindings: &[NameBinding],
-    scope_directives: &[ScopeDirective],
-) -> Result<Option<NameBinding>> {
-    let name = identifier.utf8_text(source.as_bytes())?;
-    let scope_chain = filtered_scope_chain(identifier, name, scope_directives);
-    let use_position = identifier.start_byte();
-
-    for scope in &scope_chain {
-        if let Some(binding) = bindings.iter().rev().find(|binding| {
-            binding.name == name
-                && binding.scope.start == scope.start
-                && binding.scope.end == scope.end
-                && binding.binding_start < use_position
-        }) {
-            return Ok(Some(binding.clone()));
-        }
-    }
-
-    Ok(None)
 }
 
 fn resolve_callable_parameter<'a>(
@@ -4819,6 +5050,21 @@ fn collect_name_bindings(tree: &Tree, source: &str) -> Result<Vec<NameBinding>> 
     (assignment
         left: (_) @binding_target)
 
+    (augmented_assignment
+        left: (_) @binding_target)
+
+    (case_pattern
+        (dotted_name . (identifier) @binding_target .))
+
+    (keyword_pattern
+        (dotted_name . (identifier) @binding_target .))
+
+    (case_pattern
+        (as_pattern (identifier) @binding_target .))
+
+    (splat_pattern
+        (identifier) @binding_target)
+
     (for_statement
         left: (_) @binding_target)
 
@@ -4972,7 +5218,8 @@ fn collect_name_bindings(tree: &Tree, source: &str) -> Result<Vec<NameBinding>> 
         }
     }
 
-    bindings.sort_by_key(|binding| binding.binding_start);
+    // By name, then in source order, which `active_name_binding` reads.
+    bindings.sort_by(|a, b| (&a.name, a.binding_start).cmp(&(&b.name, b.binding_start)));
     Ok(bindings)
 }
 
@@ -5140,54 +5387,240 @@ fn resolve_assignment_for_identifier(
     Ok(None)
 }
 
-fn resolve_name_binding_for_identifier(
+/// The binding of the name `identifier` reads that is active where it is evaluated, among
+/// `bindings`, which are sorted by name and then by position: in the scope that evaluates
+/// it, the last one before it, or in a function, where any binding makes the name local,
+/// the last one when none comes before; in a scope that a function around the identifier
+/// is nested in, the last one, since the function runs after the scope has run.
+fn active_name_binding<'a>(
     identifier: Node,
     source: &str,
-    bindings: &[NameBinding],
     scope_directives: &[ScopeDirective],
-) -> Result<Option<NameBindingKind>> {
+    bindings: &'a [NameBinding],
+) -> Result<Option<&'a NameBinding>> {
     let name = identifier.utf8_text(source.as_bytes())?;
-    let scope_chain = filtered_scope_chain(identifier, name, scope_directives);
+    let first = bindings.partition_point(|binding| binding.name.as_str() < name);
+    let bindings = &bindings[first..];
+    let bindings = &bindings[..bindings.partition_point(|binding| binding.name == name)];
+    if bindings.is_empty() {
+        return Ok(None);
+    }
+    let scopes = scope_chain(identifier);
+    let resolving = filter_scope_chain(scopes.clone(), name, scope_directives);
     let use_position = identifier.start_byte();
+    let mut in_function = false;
 
-    for scope in &scope_chain {
-        if let Some(binding) = bindings.iter().rev().find(|binding| {
-            binding.name == name
-                && binding.scope.start == scope.start
-                && binding.scope.end == scope.end
-                && (scope_uses_function_like_binding_rules(scope.kind)
-                    || binding.binding_start < use_position)
-        }) {
-            return Ok(Some(binding.kind));
+    for scope in scopes {
+        if resolving.contains(&scope) {
+            let mut in_scope = bindings.iter().filter(|binding| {
+                binding.scope.start == scope.start && binding.scope.end == scope.end
+            });
+            let binding = if in_function {
+                in_scope.next_back()
+            } else {
+                let last = in_scope.clone().next_back();
+                in_scope
+                    .rfind(|binding| binding.binding_start < use_position)
+                    .or(last.filter(|_| scope_uses_function_like_binding_rules(scope.kind)))
+            };
+            if binding.is_some() {
+                return Ok(binding);
+            }
         }
+        in_function |= scope_uses_function_like_binding_rules(scope.kind);
     }
 
     Ok(None)
 }
 
-fn resolve_import_target_for_identifier(
-    identifier: Node,
-    source: &str,
-    scope_directives: &[ScopeDirective],
-    bindings: &[ScopedImportBinding],
-) -> Result<Option<String>> {
-    let name = identifier.utf8_text(source.as_bytes())?;
-    let scope_chain = filtered_scope_chain(identifier, name, scope_directives);
-    let use_position = identifier.start_byte();
+/// Reads the values bindings give names, without following calls or attributes.
+struct NameValues<'a, 'tree> {
+    root: Node<'tree>,
+    source: &'a str,
+    name_bindings: &'a [NameBinding],
+    /// The name bindings by scope and name.
+    bindings: &'a HashMap<(ScopeKey, &'a str), Vec<&'a NameBinding>>,
+    scope_directives: &'a [ScopeDirective],
+    /// What an expression calls where it is, as an interpolation's `import_target`.
+    import_target: &'a dyn Fn(Node) -> Result<Option<String>>,
+    /// The expressions left to read for the interpolation, beyond which its value is not
+    /// known, so chains of names stay cheap.
+    budget: Cell<usize>,
+}
 
-    for scope in &scope_chain {
-        if let Some(binding) = bindings.iter().rev().find(|binding| {
-            binding.name == name
-                && binding.scope.start == scope.start
-                && binding.scope.end == scope.end
-                && (scope_uses_function_like_binding_rules(scope.kind)
-                    || binding.binding_start < use_position)
-        }) {
-            return Ok(Some(binding.import_target.clone()));
+/// The expressions [`NameValues`] reads for one interpolation at most.
+const NAME_VALUES_BUDGET: usize = 256;
+
+/// Adds the values `values` does not hold yet.
+fn extend_unique(values: &mut Vec<BoundValue>, bound: Vec<BoundValue>) {
+    for value in bound {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+    }
+}
+
+/// The values an expression may evaluate to, `None` when one is not known.
+type Bound = Option<Vec<BoundValue>>;
+
+impl NameValues<'_, '_> {
+    /// The values `expression` may evaluate to: those of a name, of either branch of a
+    /// conditional expression, else the expression.
+    fn of_expression(&self, expression: Node, visiting: &mut HashSet<usize>) -> Result<Bound> {
+        let Some(budget) = self.budget.get().checked_sub(1) else {
+            return Ok(None);
+        };
+        self.budget.set(budget);
+        match expression.kind() {
+            "identifier" => self.of_name(expression, visiting),
+            "parenthesized_expression" => self.of_all([expression.named_child(0)], visiting),
+            "conditional_expression" => {
+                let branches = [expression.named_child(0), expression.named_child(2)];
+                self.of_all(branches, visiting)
+            }
+            _ => Ok(Some(vec![BoundValue::Expression {
+                expression: expression.utf8_text(self.source.as_bytes())?.to_string(),
+                import_target: (self.import_target)(expression)?,
+            }])),
         }
     }
 
-    Ok(None)
+    fn of_all<'t>(
+        &self,
+        expressions: impl IntoIterator<Item = Option<Node<'t>>>,
+        visiting: &mut HashSet<usize>,
+    ) -> Result<Bound> {
+        let mut values = Vec::new();
+        for expression in expressions {
+            let Some(bound) = expression.map_or(Ok(None), |e| self.of_expression(e, visiting))?
+            else {
+                return Ok(None);
+            };
+            extend_unique(&mut values, bound);
+        }
+        Ok(Some(values))
+    }
+
+    /// The values of every binding of the name in the scope of its active binding, wherever
+    /// the binding is in that scope. `global`, `nonlocal`, a comprehension or an `except`
+    /// clause may rebind the name elsewhere, and no scope binds a builtin.
+    fn of_name(&self, identifier: Node, visiting: &mut HashSet<usize>) -> Result<Bound> {
+        let name = identifier.utf8_text(self.source.as_bytes())?;
+        if self
+            .scope_directives
+            .iter()
+            .any(|directive| directive.name == name)
+            || comprehension_target_shadows_identifier(identifier, self.source)?
+            || except_alias_shadows_identifier(identifier, self.source)?
+        {
+            return Ok(None);
+        }
+        let Some(bindings) = active_name_binding(
+            identifier,
+            self.source,
+            self.scope_directives,
+            self.name_bindings,
+        )?
+        .and_then(|active| self.bindings.get(&(active.scope, name))) else {
+            return Ok(None);
+        };
+        let mut values = Vec::new();
+        for binding in bindings {
+            let start = binding.binding_start;
+            if binding.kind != NameBindingKind::Value || !visiting.insert(start) {
+                return Ok(None);
+            }
+            let target = self
+                .root
+                .descendant_for_byte_range(start, start + name.len());
+            let Some((target, parent)) = target.and_then(|target| Some((target, target.parent()?)))
+            else {
+                return Ok(None);
+            };
+            let bound = self.of_binding(target, parent, visiting)?;
+            visiting.remove(&start);
+            let Some(bound) = bound else {
+                return Ok(None);
+            };
+            extend_unique(&mut values, bound);
+        }
+        Ok(Some(values))
+    }
+
+    /// The values a binding gives `target`: a builtin scalar its annotation declares, the
+    /// expression assigned to it, or each item of the display a `for` loop walks.
+    fn of_binding(
+        &self,
+        target: Node,
+        parent: Node,
+        visiting: &mut HashSet<usize>,
+    ) -> Result<Bound> {
+        if let Some(annotation) = parent.child_by_field_name("type")
+            && matches!(
+                parent.kind(),
+                "assignment" | "typed_parameter" | "typed_default_parameter"
+            )
+            && let Some(scalars) = scalar_annotation(&parse_type_expr(
+                annotation.utf8_text(self.source.as_bytes())?,
+            ))
+        {
+            return Ok(Some(vec![BoundValue::Scalar(scalars)]));
+        }
+        let is_target = |field| parent.child_by_field_name(field) == Some(target);
+        match parent.kind() {
+            "assignment" if is_target("left") => {
+                self.of_all([parent.child_by_field_name("right")], visiting)
+            }
+            "named_expression" => self.of_all([parent.child_by_field_name("value")], visiting),
+            "for_statement" if is_target("left") => match parent.child_by_field_name("right") {
+                Some(items) if matches!(items.kind(), "list" | "tuple" | "set") => {
+                    let mut cursor = items.walk();
+                    let items = items
+                        .named_children(&mut cursor)
+                        .map(Some)
+                        .collect::<Vec<_>>();
+                    self.of_all(items, visiting)
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+}
+
+/// The builtin scalars `annotation` allows, when it allows no other value.
+fn scalar_annotation(annotation: &TypeExpr) -> Option<Scalars> {
+    let all = |types: &[TypeExpr]| {
+        types
+            .iter()
+            .try_fold(Scalars::default(), |scalars, member| {
+                Some(scalars | scalar_annotation(member)?)
+            })
+    };
+    match annotation {
+        TypeExpr::NoneLiteral => Some(Scalars::NONE),
+        TypeExpr::Name(name) => match canonical_special_name(&name.as_string())? {
+            "bool" | "int" | "float" => Some(Scalars::NUMBER),
+            "str" => Some(Scalars::STRING),
+            _ => None,
+        },
+        TypeExpr::Union(members) => all(members),
+        TypeExpr::Generic { base, args } => match canonical_special_name(&base.as_string())? {
+            "Optional" => all(args).map(|scalars| scalars | Scalars::NONE),
+            "Union" => all(args),
+            "Annotated" => scalar_annotation(args.first()?),
+            "Literal" => Some(args.iter().fold(Scalars::default(), |scalars, arg| {
+                scalars
+                    | match arg {
+                        TypeExpr::NoneLiteral => Scalars::NONE,
+                        TypeExpr::StringLiteral(_) => Scalars::STRING,
+                        _ => Scalars::NUMBER,
+                    }
+            })),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn assignment_key_for_node_with_directives(
@@ -5258,8 +5691,15 @@ fn filtered_scope_chain(
     name: &str,
     scope_directives: &[ScopeDirective],
 ) -> Vec<ScopeKey> {
-    let mut scopes = scope_chain(node);
+    filter_scope_chain(scope_chain(node), name, scope_directives)
+}
 
+/// The scopes of `scopes`, a node's scope chain, that resolve `name` there.
+fn filter_scope_chain(
+    mut scopes: Vec<ScopeKey>,
+    name: &str,
+    scope_directives: &[ScopeDirective],
+) -> Vec<ScopeKey> {
     loop {
         let Some((index, scope)) = scopes
             .iter()
@@ -5545,86 +5985,19 @@ fn python_discovery_output_paths(index: usize) -> Option<(PathBuf, PathBuf)> {
     None
 }
 
-fn module_reference_is_shadowed(
-    callee_node: Option<Node>,
+/// Whether a binding the name bindings do not hold, an assignment the module tracks, a
+/// comprehension target or an `except` alias, rebinds `identifier` where it is read.
+fn reference_is_shadowed(
+    identifier: Node,
     source: &str,
     assignments: &[VariableAssignment],
     scope_directives: &[ScopeDirective],
-    name_bindings: &[NameBinding],
 ) -> Result<bool> {
-    let Some(callee_node) = callee_node else {
-        return Ok(false);
-    };
-    let Some(root_identifier) = root_identifier_node(callee_node) else {
-        return Ok(false);
-    };
-
-    if resolve_assignment_for_identifier(root_identifier, source, assignments, scope_directives)?
-        .is_some()
-    {
-        return Ok(true);
-    }
-
-    if comprehension_target_shadows_identifier(root_identifier, source)? {
-        return Ok(true);
-    }
-
-    if except_alias_shadows_identifier(root_identifier, source)? {
-        return Ok(true);
-    }
-
-    Ok(matches!(
-        resolve_name_binding_for_identifier(
-            root_identifier,
-            source,
-            name_bindings,
-            scope_directives,
-        )?,
-        Some(NameBindingKind::Definition | NameBindingKind::TypeAlias | NameBindingKind::Value)
-    ))
-}
-
-fn direct_callable_reference_is_shadowed(
-    callee_node: Option<Node>,
-    source: &str,
-    assignments: &[VariableAssignment],
-    scope_directives: &[ScopeDirective],
-    name_bindings: &[NameBinding],
-    has_local_callable_signature: bool,
-) -> Result<bool> {
-    let Some(callee_node) = callee_node else {
-        return Ok(false);
-    };
-    let Some(identifier) = root_identifier_node(callee_node) else {
-        return Ok(false);
-    };
-
-    if resolve_assignment_for_identifier(identifier, source, assignments, scope_directives)?
-        .is_some()
-    {
-        return Ok(true);
-    }
-
-    if comprehension_target_shadows_identifier(identifier, source)? {
-        return Ok(true);
-    }
-
-    if except_alias_shadows_identifier(identifier, source)? {
-        return Ok(true);
-    }
-
     Ok(
-        match resolve_name_binding_for_identifier(
-            identifier,
-            source,
-            name_bindings,
-            scope_directives,
-        )? {
-            Some(NameBindingKind::Value) => true,
-            Some(NameBindingKind::TypeAlias) => true,
-            Some(NameBindingKind::Definition) => !has_local_callable_signature,
-            _ => false,
-        },
+        resolve_assignment_for_identifier(identifier, source, assignments, scope_directives)?
+            .is_some()
+            || comprehension_target_shadows_identifier(identifier, source)?
+            || except_alias_shadows_identifier(identifier, source)?,
     )
 }
 
@@ -5862,6 +6235,12 @@ const PSYCOPG_SQL_STRING: ProcessorHint = ProcessorHint {
     profile: None,
     library: Some("psycopg.sql"),
 };
+/// `execute()` of a `ClientCursor`, which writes values into the SQL as literals and runs it.
+const PSYCOPG_CLIENT_CURSOR: ProcessorHint = ProcessorHint {
+    language: "sql",
+    profile: None,
+    library: Some("psycopg.ClientCursor"),
+};
 const SQLALCHEMY_SQL: ProcessorHint = ProcessorHint {
     language: "sql",
     profile: None,
@@ -5963,6 +6342,63 @@ pub struct InterpolationInfo {
     /// `{func.count(x)}` after `from sqlalchemy import func`. The name is the callee of the
     /// call the expression starts with, else the expression when it is a name.
     pub import_target: Option<String>,
+    /// In a SQL template, what the name the interpolation is may hold: a value for each
+    /// binding of the name in the scope that resolves it, wherever the binding is there.
+    /// `None` when the expression is not a name, or a binding's value is not known, such as
+    /// an unannotated parameter's or an import's.
+    pub bound_values: Option<Vec<BoundValue>>,
+}
+
+/// A value a binding gives a name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundValue {
+    /// The expression assigned to the name, such as `10` in `n = 10`, with what it calls,
+    /// as [`InterpolationInfo::import_target`] is for an interpolation.
+    Expression {
+        expression: String,
+        import_target: Option<String>,
+    },
+    /// The builtin scalars an annotation declares, such as `user_id: int`.
+    Scalar(Scalars),
+}
+
+/// The builtin scalars a Python value may be: a number (`int`, `float` or `bool`), a string,
+/// or `None`; none of them for a value of another type, such as a list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Scalars {
+    pub number: bool,
+    pub string: bool,
+    pub none: bool,
+}
+
+impl Scalars {
+    pub const NUMBER: Self = Self {
+        number: true,
+        string: false,
+        none: false,
+    };
+    pub const STRING: Self = Self {
+        number: false,
+        string: true,
+        none: false,
+    };
+    pub const NONE: Self = Self {
+        number: false,
+        string: false,
+        none: true,
+    };
+}
+
+impl std::ops::BitOr for Scalars {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            number: self.number | other.number,
+            string: self.string | other.string,
+            none: self.none | other.none,
+        }
+    }
 }
 
 impl TemplateStringInfo {
@@ -6691,6 +7127,35 @@ mod tests {
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn scalar_annotations_allow_only_builtin_scalars_and_none() {
+        let (number, string, none) = (Scalars::NUMBER, Scalars::STRING, Scalars::NONE);
+        for (annotation, scalar) in [
+            ("int", Some(number)),
+            ("bool", Some(number)),
+            ("builtins.str", Some(string)),
+            ("str | None", Some(string | none)),
+            ("Optional[int]", Some(number | none)),
+            ("typing.Optional[int]", Some(number | none)),
+            ("Union[int, str]", Some(number | string)),
+            ("Annotated[int, 'id']", Some(number)),
+            ("Literal['ASC', 'DESC']", Some(string)),
+            ("Literal[None, 1]", Some(none | number)),
+            ("None", Some(none)),
+            ("list[int]", None),
+            ("int | list[int]", None),
+            ("UserId", None),
+            ("Any", None),
+            ("object", None),
+        ] {
+            assert_eq!(
+                scalar_annotation(&parse_type_expr(annotation)),
+                scalar,
+                "{annotation}"
+            );
+        }
+    }
+
     fn parser_test_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -6995,6 +7460,7 @@ html = t"""
                 },
                 interpolation_index: 0,
                 import_target: None,
+                bound_values: None,
             }),
             TemplatePart::Static(StaticTextSegment {
                 text: "<span>".to_string(),
@@ -7066,6 +7532,7 @@ html = t"""
                 },
                 interpolation_index: 0,
                 import_target: None,
+                bound_values: None,
             }),
             TemplatePart::Static(StaticTextSegment {
                 text: "<span>".to_string(),
@@ -7136,6 +7603,7 @@ html = t"""
                     },
                     interpolation_index: 0,
                     import_target: None,
+                    bound_values: None,
                 }),
                 TemplatePart::Static(StaticTextSegment {
                     text: String::new(),
@@ -7155,6 +7623,7 @@ html = t"""
                     },
                     interpolation_index: 1,
                     import_target: None,
+                    bound_values: None,
                 }),
             ],
             flags: TemplateStringFlags::default(),
@@ -7209,6 +7678,7 @@ html = t"""
                     },
                     interpolation_index: 0,
                     import_target: None,
+                    bound_values: None,
                 }),
             ],
             flags: TemplateStringFlags::default(),

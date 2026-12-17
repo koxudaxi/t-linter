@@ -1778,13 +1778,42 @@ An interpolation inside a string literal, a quoted identifier or a comment, such
 as `LIKE '%{name}%'`, is not reported without a library either: whether that
 works depends on what the template's processor writes there.
 
+psycopg templates are the templates passed to `sql.as_string()` or
+`sql.as_bytes()` from `psycopg`, and the query passed to `execute()` or
+`executemany()` of a psycopg connection or cursor:
+
+- a name annotated with `Connection`, `AsyncConnection`, `Cursor`,
+  `AsyncCursor`, `ServerCursor`, `AsyncServerCursor`, `ClientCursor` or
+  `AsyncClientCursor` from `psycopg`, also with type arguments or `| None`, as
+  in `conn: Connection[DictRow]`;
+- `psycopg.connect(...)`, `Connection.connect(...)`,
+  `await AsyncConnection.connect(...)` and a cursor class called with a
+  connection, such as `ClientCursor(conn)`;
+- the `cursor()` of a connection, and the `connection()` of a pool annotated
+  with or made by `ConnectionPool`, `AsyncConnectionPool`,
+  `NullConnectionPool` or `AsyncNullConnectionPool` from `psycopg_pool`;
+- a name bound to one of these by an assignment or by `with` or `async with`,
+  as in `async with pool.connection() as conn`.
+
+A connection's cursors are the class its `cursor_factory` names, also in a
+pool's `kwargs`, as in `ConnectionPool(url, kwargs={"cursor_factory": ClientCursor})`,
+and `Cursor` when it is `None` or not given; a connection whose
+`cursor_factory` is another class is not recognised, whatever its annotation
+says. A cursor with a name, as in `conn.cursor("report")`, is a
+`ServerCursor`, which binds values server-side, whatever the factory.
+A `ClientCursor` or `AsyncClientCursor` writes values into the SQL as
+literals, and sends the query with the simple query protocol, which runs every
+statement in it, except in a pipeline (`with conn.pipeline():`), where psycopg
+uses the extended protocol, which runs one statement. t-linter does not see
+whether a query runs in a pipeline.
+
 psycopg templates always parse as PostgreSQL, whatever `dialect` says, and each
 interpolation parses as what psycopg makes of it:
 
 | Interpolation | psycopg sends | Parses where SQL takes |
 |---------------|---------------|------------------------|
 | `{value}`, `{value:s}`, `{value:b}`, `{value:t}` | a bound parameter | a value |
-| `{value:l}`, or any of the above in a template passed to `sql.as_string()` or `sql.as_bytes()` | a literal written into the SQL | a number or a string, such as `varchar({length:l})` |
+| `{value:l}`, or any of the above in a template passed to `sql.as_string()` or `sql.as_bytes()` or executed by a `ClientCursor` | a literal written into the SQL | a number or a string, such as `varchar({length:l})` |
 | `{name:i}` | a quoted identifier | a name |
 | `{fragment:q}` | SQL text | anything: a template with a `:q` interpolation reports no parse error |
 
@@ -1820,11 +1849,11 @@ When enabled, psycopg templates report:
 | `sql-dict-needs-json-wrapper` | error | a dict literal, which psycopg does not adapt. The fix wraps it in `Json(...)` with the name the module imports from `psycopg.types.json`, or through a module it imports on that path, such as `psycopg.types.json.Json(...)` after `import psycopg`; it is not offered when the module imports neither. |
 | `sql-tuple-parameter` | warning | a tuple literal, which psycopg sends as a composite value: a list is an array. No fix: a composite, point or range target takes the tuple. |
 | `sql-in-clause` | warning | `IN ({ids})`, which runs when `ids` is a scalar and fails when it is a list; for a list use `= ANY({ids})`. Reported where the SQL parses with `{ids}` as the only item of an `IN` or `NOT IN` list, so not for `position('a' IN ({s}))`. No fix: the right one depends on the value. `IN {ids}` is an `embedded-parse-error`, because PostgreSQL rejects a parameter there. |
-| `sql-multi-statement` | error | more than one statement in a query with bound parameters, which PostgreSQL rejects. A query without them runs every statement, because psycopg sends it with the simple query protocol; `sql.as_string()` and `sql.as_bytes()` run nothing. |
-| `sql-parameter-not-allowed` | error | a parameter (`{value}`, `:s`, `:b`, `:t`) where PostgreSQL takes only a constant: in a statement other than `SELECT`, `VALUES`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` and the statements that run one or take expressions (`EXPLAIN`, `DECLARE`, `CREATE TABLE AS`, `EXECUTE`, `CALL`), such as `SET statement_timeout = {ms}` or `CREATE ROLE app PASSWORD {pw}`, or as the value of a typed literal, such as `INTERVAL {days} DAY` or `DATE {d}`, which is a quoted string. psycopg2 wrote the value into the SQL there. Not reported for `:l`, `sql.as_string()` and `sql.as_bytes()`, which write it into the SQL. No fix: write the value with `:l` in a statement, and cast or multiply a parameter in a typed literal, as in `{days} * INTERVAL '1 day'`. |
+| `sql-multi-statement` | error | more than one statement in a query with bound parameters, which PostgreSQL rejects. A query without them, such as every query a `ClientCursor` runs, is not reported: psycopg sends it with the simple query protocol, which runs every statement, except in a pipeline (`conn.pipeline()`), which t-linter does not see, where it uses the extended protocol and PostgreSQL rejects more than one statement. `sql.as_string()` and `sql.as_bytes()` run nothing. |
+| `sql-parameter-not-allowed` | error | a parameter (`{value}`, `:s`, `:b`, `:t`) where PostgreSQL takes only a constant: in a statement other than `SELECT`, `VALUES`, `INSERT`, `UPDATE`, `DELETE` and `MERGE` and the statements that run one or take expressions (`EXPLAIN`, `DECLARE`, `CREATE TABLE AS`, `EXECUTE`, `CALL`), such as `SET statement_timeout = {ms}` or `CREATE ROLE app PASSWORD {pw}`, or as the value of a typed literal, such as `INTERVAL {days} DAY` or `DATE {d}`, which is a quoted string. psycopg2 wrote the value into the SQL there. Not reported for `:l`, `sql.as_string()`, `sql.as_bytes()` and a `ClientCursor`, which write it into the SQL. No fix: write the value with `:l` in a statement, and cast or multiply a parameter in a typed literal, as in `{days} * INTERVAL '1 day'`. |
 | `sql-static-placeholder` | error | a bound parameter that the template's text writes, such as `WHERE id = :id` or `WHERE id = $1`: psycopg sends the text as written and makes parameters only from interpolations, so PostgreSQL rejects it, or reads the value of an interpolation that psycopg numbers `$1` too. Casts (`::jsonb`), the `?` operators, strings, comments, `PREPARE` and function bodies are not parameters. Not reported for `sql.as_string()` and `sql.as_bytes()`, whose SQL another call may bind. No fix: interpolate the value. |
-| `sql-interpolation-in-quotes` | error or warning | an interpolation inside a string literal, a quoted identifier or a comment, where PostgreSQL reads what psycopg writes as part of that token. A parameter (`{value}`, `:s`, `:b`, `:t`) is not substituted there, so `LIKE '%{name}%'` never uses the value and PostgreSQL rejects a parameter whose type it cannot tell, such as a str: an error, and a warning in a comment, where the value is meant to be unused. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()`, in a string literal is a warning: the quotes of a str end the literal, a number runs. `:i` in a quoted identifier is an error: its double quotes end the identifier. Not reported: `'{name:i}'::regclass`, `:l` and `:q` in a dollar-quoted function body, and `:l`, `:i` and `:q` in comments. No fix: joining the parts with `\|\|` breaks typed literals such as `INTERVAL '{n} days'`. |
-| `sql-interpolation-in-name` | error or warning | an interpolation glued to the letters of a name, such as `FROM logs_{day}` or `FROM {table:i}_archive`, where PostgreSQL reads what psycopg writes as part of that name. A parameter is never used there: an error. `:i` writes double quotes, which end the name, so the rest is another name, such as an alias: a warning. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()`, is a warning: the quotes of a str end the name, a number joins it. Not reported: `:q`, names joined with a dot, such as `app.{table:i}`, and an interpolation next to another one, such as `{table:i}{suffix:q}`. No fix: interpolate the whole name with `:i`. |
+| `sql-interpolation-in-quotes` | error or warning | an interpolation inside a string literal, a quoted identifier or a comment, where PostgreSQL reads what psycopg writes as part of that token. A parameter (`{value}`, `:s`, `:b`, `:t`) is not substituted there, so `LIKE '%{name}%'` never uses the value and PostgreSQL rejects a parameter whose type it cannot tell, such as a str: an error, and a warning in a comment, where the value is meant to be unused. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()` or executed by a `ClientCursor`, in a string literal is a warning: the quotes of a str end the literal, a number runs. `:i` in a quoted identifier is an error: its double quotes end the identifier. Not reported: `'{name:i}'::regclass`, `:l` and `:q` in a dollar-quoted function body, and `:l`, `:i` and `:q` in comments. No fix: joining the parts with `\|\|` breaks typed literals such as `INTERVAL '{n} days'`. |
+| `sql-interpolation-in-name` | error or warning | an interpolation glued to the letters of a name, such as `FROM logs_{day}` or `FROM {table:i}_archive`, where PostgreSQL reads what psycopg writes as part of that name. A parameter is never used there: an error. `:i` writes double quotes, which end the name, so the rest is another name, such as an alias: a warning. `:l`, or any interpolation in a template passed to `sql.as_string()` or `sql.as_bytes()` or executed by a `ClientCursor`, is a warning: the quotes of a str end the name, a number joins it. Not reported: `:q`, names joined with a dot, such as `app.{table:i}`, and an interpolation next to another one, such as `{table:i}{suffix:q}`. No fix: interpolate the whole name with `:i`. |
 
 For catalog-backed parameter narrowing, configure a PostgreSQL connection and
 prepare the offline cache:
@@ -1877,14 +1906,25 @@ it:
 |---------------|------------------|------------------------|
 | A call of `text()`, `tstring()`, `literal_column()`, `TextClause()` or `TString()` from `sqlalchemy`, `sqlalchemy.sql`, `sqlalchemy.sql.expression` or `sqlalchemy.sql.elements` | its SQL text as written | anything: a template with such an interpolation reports no parse error |
 | A call through `func`, such as `{func.count(User.id)}` | a function call | a function call, which `OVER`, `FILTER` or `WITHIN GROUP` may follow |
-| Any other call into `sqlalchemy`, such as `{column('id')}`, `{select(...)}`, `{bindparam(...)}` or `{null()}`, or a Python literal, such as `{5}`, `{'a'}` or `{None}` | the SQL the element renders, or a bound parameter | a value, a name, `NULL`, or a parenthesized subquery or list |
-| Anything else, such as `{user_id}`, `{User.id}`, `{where}` or `{build_filter()}` | a bound parameter, or the SQL of the element it holds, which may be `text()` or `tstring()` | what the row above parses as or, where the template is a statement, SQL text that starts the query or an `UPDATE`, as in `{base} WHERE ...` or `{head} SET ...`, continues it, as in `... FROM users u {joins} {where}`, or is empty |
+| A Python literal other than `None`, such as `{5}` or `{'a'}`, or a name the module binds only to such literals or to a parameter or variable annotated with `int`, `float`, `str` or `bool`, alone or through `Literal`, `Union` or `Annotated`: `{n}` after `n = 5`, `{user_id}` in `def f(user_id: int)`, `{tbl}` in `for tbl in ("users", "orders")` | a bound parameter, which drivers such as psycopg2, PostgreSQL's default, and the MySQL drivers write into the SQL as a literal | a value; with a `dialect` other than `sqlite`, whose sqlite3 binds every value, also a number for an `int`, `float` or `bool` and a string for a `str`, as in `VARCHAR({n})` or MySQL's `AS {label}` |
+| Any other call into `sqlalchemy`, such as `{column('id')}`, `{select(...)}`, `{bindparam(...)}` or `{null()}`, `{None}`, or a name the module binds only to such calls or to values that may be `None`, such as `name: str \| None` | the SQL the element renders, or a bound parameter | a value, a name, `NULL`, or a parenthesized subquery or list |
+| Anything else, such as `{User.id}`, `{where}` or `{build_filter()}`, or a name whose value the module does not show, such as an unannotated parameter or an import, or binds to SQL text or to values of different kinds | a bound parameter, or the SQL of the element it holds, which may be `text()` or `tstring()` | what the row above parses as or, where the template is a statement, SQL text that starts the query or an `UPDATE`, as in `{base} WHERE ...` or `{head} SET ...`, continues it, as in `... FROM users u {joins} {where}`, or is empty |
+
+A name holds what every binding of it in the scope that resolves it gives it,
+wherever the binding is in that scope: an assignment of an expression, a
+conditional expression's branches, an annotation, or the items of a list, tuple
+or set that a `for` loop walks. A name that `global` or `nonlocal` declares
+anywhere, or that a comprehension, an `except` clause, `with ... as`, tuple
+unpacking, augmented assignment or a `match` pattern binds, holds values the
+module does not show.
 
 So `tstring(t"SELEC * FROM {column('q')}")` reports `SELEC`, while
 `tstring(t"SELECT u.id FROM users u {joins} {where} {limit}")` is valid for
 any clauses the names hold. A misspelt keyword or a missing operator right
 before such a name, as in `LIMT {n}` or `WHERE id {user_id}`, is not reported:
-with a clause in the name, the SQL is valid.
+with a clause in the name, the SQL is valid. It is reported when the module
+shows that the name holds a value, as after `n = 5` or in
+`def f(user_id: int)`.
 
 A `tstring(...)` may be executed, embedded in another construct, such as
 `.where(tstring(...))`, `.order_by(tstring(...))` or
@@ -1910,11 +1950,11 @@ SQLAlchemy templates report:
 | `sql-format-spec-unknown` | warning | any format spec, which SQLAlchemy ignores. `{table:i}` does not make a name; interpolate a SQL element such as `column()`, `table()` or `literal_column()`. |
 | `sql-nested-template` | error | a raw nested t-string such as `{t'id = 1'}`, which SQLAlchemy binds as a value the driver rejects. When the template is passed to `tstring(...)` directly, the fix wraps the nested t-string in the same call. |
 | `sql-dict-needs-json-wrapper` | error | a dict literal. The fix writes `literal(..., JSON)` with the names the module imports from `sqlalchemy`, or as attributes of the imported `sqlalchemy` module; it is not offered when the module imports neither. |
-| `sql-in-clause` | warning | `IN ({ids})`, which fails when `ids` is a list, or `IN {ids}`, which runs only when `ids` is a SQL element that renders its own parentheses, such as `select(...)` or `bindparam('ids', ids, expanding=True)`; reported where the SQL parses with `{ids}` as the only item or the whole right side of an `IN` or `NOT IN` predicate, so not for `position('a' IN {s})`, and `{ids}` is not a call into `sqlalchemy`. No fix: the right one depends on the value. |
+| `sql-in-clause` | warning | `IN ({ids})`, which fails when `ids` is a list, or `IN {ids}`, which runs only when `ids` is a SQL element that renders its own parentheses, such as `select(...)` or `bindparam('ids', ids, expanding=True)`; reported where the SQL parses with `{ids}` as the only item or the whole right side of an `IN` or `NOT IN` predicate, so not for `position('a' IN {s})`, and `{ids}` is not a call into `sqlalchemy` or a name the module binds only to such calls. A list the module binds the name to, as after `ids = [1, 2]`, is a parameter, so `IN {ids}` is a parse error instead. No fix: the right one depends on the value. |
 | `sql-multi-statement` | error or warning | more than one statement, which SQLAlchemy sends to the driver in one call. With `dialect = "sqlite"` an error: sqlite3 executes one statement at a time. Else a warning: mysqlclient and psycopg2 run every statement, while drivers such as PyMySQL, asyncpg and sqlite3 reject them. |
 | `sql-static-placeholder` | error | a bound parameter that the template's text writes, as the dialect reads one, such as `WHERE id = :id`, `WHERE id = ?` or `WHERE id = $1`: SQLAlchemy sends the text as written and binds only interpolations, so the driver rejects it or reads another value. `@name`, a variable in MySQL and MSSQL, casts, strings and comments are not parameters. No fix: interpolate the value. |
-| `sql-interpolation-in-quotes` | error or warning | an interpolation that is not a call into `sqlalchemy` inside a string literal, a quoted identifier or a comment, such as `LIKE '%{name}%'`. SQLAlchemy binds it as a parameter, which the database does not substitute there, so the value is never used. With `dialect = "sqlite"` an error, comments included: sqlite3 rejects the parameter the SQL does not take ("Incorrect number of bindings supplied"). Else a warning: drivers that write values into the SQL, such as PyMySQL, mysqlclient and psycopg2, run it when the value is a number, and in a comment. A SQL element renders its SQL there as written and is not reported. No fix: joining the parts with `\|\|` is not concatenation in every database. |
-| `sql-interpolation-in-name` | error or warning | an interpolation that is not a call into `sqlalchemy` glued to the letters of a name, such as `FROM logs_{day}`: SQLAlchemy binds it as a parameter, which the database reads as part of that name. An error with `dialect = "sqlite"`, else a warning, as for `sql-interpolation-in-quotes`: drivers that write values into the SQL make a number part of the name. A SQL element, such as `{literal_column(day)}`, renders its SQL there and is not reported. No fix: interpolate a SQL element for the whole name, such as `table()` or `literal_column()`. |
+| `sql-interpolation-in-quotes` | error or warning | an interpolation that is not a call into `sqlalchemy`, or a name the module binds only to such calls, inside a string literal, a quoted identifier or a comment, such as `LIKE '%{name}%'`. SQLAlchemy binds it as a parameter, which the database does not substitute there, so the value is never used. With `dialect = "sqlite"` an error, comments included: sqlite3 rejects the parameter the SQL does not take ("Incorrect number of bindings supplied"). Else a warning: drivers that write values into the SQL, such as PyMySQL, mysqlclient and psycopg2, run it when the value is a number, and in a comment. A SQL element renders its SQL there as written and is not reported. No fix: joining the parts with `\|\|` is not concatenation in every database. |
+| `sql-interpolation-in-name` | error or warning | an interpolation that is not a call into `sqlalchemy`, or a name the module binds only to such calls, glued to the letters of a name, such as `FROM logs_{day}`: SQLAlchemy binds it as a parameter, which the database reads as part of that name. An error with `dialect = "sqlite"`, else a warning, as for `sql-interpolation-in-quotes`: drivers that write values into the SQL make a number part of the name. A SQL element, such as `{literal_column(day)}`, renders its SQL there and is not reported. No fix: interpolate a SQL element for the whole name, such as `table()` or `literal_column()`. |
 
 Tuple and set literals are not reported: SQLAlchemy binds them as
 they are, and whether that works depends on the driver. SQLAlchemy

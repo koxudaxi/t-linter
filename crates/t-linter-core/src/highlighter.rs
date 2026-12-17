@@ -664,6 +664,7 @@ mod tests {
                     .unwrap_or_else(|| location.clone()),
                 interpolation_index,
                 import_target: None,
+                bound_values: None,
             }));
             interpolation_index += 1;
             search_start = absolute_pos + 2;

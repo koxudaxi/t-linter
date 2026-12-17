@@ -1,4 +1,4 @@
-# expect: sql-in-clause:warning
+# expect: embedded-parse-error:error
 # runtime: raises
 import sqlalchemy as sa
 
