@@ -4,14 +4,14 @@ mod rules;
 
 use std::path::Path;
 
-use tree_sitter::Tree;
-use tstring_syntax::InterpolationTypeRequirement;
+use tstring_sql::{SlotKind, SqlDialect};
+use tstring_syntax::{BackendResult, InterpolationTypeRequirement};
 
 use self::catalog::{CachedSqlCatalog, SqlCatalogQuery};
-use crate::TemplateStringInfo;
 use crate::lint::LintDiagnostic;
 use crate::parser::{InterpolationInfo, ModuleContext};
 use crate::project_config::SqlConfig;
+use crate::{TemplatePart, TemplateStringInfo};
 
 /// The library that runs a SQL template. It decides which lint rules, interpolation type
 /// requirements and catalog parameters apply to the template.
@@ -27,15 +27,23 @@ impl SqlLibrary {
             .then_some(Self::Psycopg)
     }
 
+    /// `statement_count` is `None` when the SQL did not parse.
     pub fn lint_rules(
         self,
         path: &Path,
         template: &TemplateStringInfo,
-        tree: &Tree,
+        statement_count: Option<usize>,
         module_context: &ModuleContext,
     ) -> Vec<LintDiagnostic> {
         match self {
-            Self::Psycopg => psycopg::lint_rules(path, template, tree, module_context),
+            Self::Psycopg => psycopg::lint_rules(path, template, statement_count, module_context),
+        }
+    }
+
+    /// What the interpolation becomes in the SQL the library sends.
+    pub fn slot_kind(self, interpolation: &InterpolationInfo) -> SlotKind {
+        match self {
+            Self::Psycopg => psycopg::slot_kind(interpolation),
         }
     }
 
@@ -57,6 +65,39 @@ impl SqlLibrary {
             Self::Psycopg => psycopg::is_server_parameter(interpolation),
         }
     }
+}
+
+/// Checks the SQL the template becomes and returns its statement count, `None` when a
+/// fragment interpolation hides the statement's shape. A library decides what each
+/// interpolation becomes; without one, every interpolation may be a value or a name.
+pub fn check_template(
+    config: &SqlConfig,
+    template: &TemplateStringInfo,
+    library: Option<SqlLibrary>,
+) -> BackendResult<Option<usize>> {
+    let dialect = match library {
+        // psycopg connects to PostgreSQL only.
+        Some(SqlLibrary::Psycopg) => SqlDialect::PostgreSql,
+        None => config
+            .dialect
+            .as_deref()
+            .and_then(|name| name.parse().ok())
+            .unwrap_or_default(),
+    };
+    // The parser numbers interpolations in template order.
+    let slots = template
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            TemplatePart::Interpolation(interpolation) => {
+                Some(library.map_or(SlotKind::Unknown, |library| {
+                    library.slot_kind(interpolation)
+                }))
+            }
+            TemplatePart::Static(_) => None,
+        })
+        .collect::<Vec<_>>();
+    tstring_sql::check_template_with_slots(&template.to_template_input(), dialect, &slots)
 }
 
 /// The library the template's call site names, else the configured one.

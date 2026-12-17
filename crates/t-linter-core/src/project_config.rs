@@ -45,6 +45,9 @@ impl<'de> Deserialize<'de> for RuleSeverity {
 #[serde(default, rename_all = "kebab-case")]
 pub struct SqlConfig {
     pub library: Option<String>,
+    /// The SQL dialect of templates without a library; libraries fix their own dialect.
+    #[serde(deserialize_with = "deserialize_optional_sql_dialect")]
+    pub dialect: Option<String>,
     #[serde(alias = "databaseUrl")]
     pub database_url: Option<String>,
     #[serde(alias = "searchPath")]
@@ -132,6 +135,20 @@ pub fn find_config_root(start_dir: &Path) -> PathBuf {
     start_dir.to_path_buf()
 }
 
+fn deserialize_optional_sql_dialect<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let dialect = Option::<String>::deserialize(deserializer)?;
+    #[cfg(feature = "sql")]
+    if let Some(dialect) = &dialect {
+        dialect
+            .parse::<tstring_sql::SqlDialect>()
+            .map_err(serde::de::Error::custom)?;
+    }
+    Ok(dialect)
+}
+
 fn deserialize_optional_line_length<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -214,6 +231,37 @@ mod tests {
         let error = load_project_config(temp.path()).expect_err("invalid severity");
 
         assert!(error.to_string().contains("Failed to parse"));
+    }
+
+    #[test]
+    fn load_project_config_reads_sql_dialect() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("pyproject.toml"),
+            "[tool.t-linter.sql]\ndialect = \"mysql\"\n",
+        )
+        .expect("write pyproject");
+
+        let config = load_project_config(temp.path()).expect("load config");
+
+        assert_eq!(config.sql.dialect.as_deref(), Some("mysql"));
+        assert_eq!(config.sql.library, None);
+    }
+
+    #[cfg(feature = "sql")]
+    #[test]
+    fn load_project_config_rejects_invalid_sql_dialect() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("pyproject.toml"),
+            "[tool.t-linter.sql]\ndialect = \"postgre\"\n",
+        )
+        .expect("write pyproject");
+
+        let error = load_project_config(temp.path()).expect_err("invalid dialect");
+
+        assert!(error.to_string().contains("Failed to parse"));
+        assert!(format!("{error:#}").contains("Unsupported SQL dialect \"postgre\""));
     }
 
     #[test]

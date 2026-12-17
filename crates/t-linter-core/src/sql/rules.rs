@@ -3,8 +3,6 @@
 
 use std::path::Path;
 
-use tree_sitter::{Node, Tree};
-
 use crate::lint::{DiagnosticEdit, DiagnosticEditRange, LintDiagnostic, LintSeverity};
 use crate::parser::{InterpolationInfo, ModuleContext};
 use crate::{TemplatePart, TemplateStringInfo};
@@ -35,7 +33,7 @@ pub(super) enum Finding<'a> {
 
 pub(super) fn findings<'a>(
     template: &'a TemplateStringInfo,
-    tree: &Tree,
+    statement_count: Option<usize>,
     module_context: &ModuleContext,
 ) -> Vec<Finding<'a>> {
     let mut findings = Vec::new();
@@ -72,7 +70,7 @@ pub(super) fn findings<'a>(
         }
     }
 
-    if !tree.root_node().has_error() && statement_count(tree.root_node()) > 1 {
+    if statement_count.is_some_and(|count| count > 1) {
         findings.push(Finding::MultiStatement);
     }
 
@@ -227,17 +225,6 @@ fn static_ends_with_in(text: &str) -> bool {
 
 pub(super) fn is_identifier_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-fn statement_count(root: Node<'_>) -> usize {
-    let mut count = 0;
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
-        if child.is_named() && !child.has_error() {
-            count += 1;
-        }
-    }
-    count
 }
 
 /// A diagnostic on the interpolation; the library sets its `source_of_truth`.

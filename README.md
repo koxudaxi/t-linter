@@ -58,7 +58,7 @@ t-linter validates and formats embedded languages inside Python template strings
 | **JavaScript** | `"javascript"`, `"js"` | ✅ | — | ✅ |
 | **SQL** | `"sql"` | ✅ | — | ✅ |
 
-For HTML, T-HTML, TDOM, JSON, YAML, and TOML, t-linter uses dedicated Rust backends (`tstring-*` crates) for strict validation and canonical formatting. CSS, JavaScript, and SQL use Tree-sitter for syntax validation and highlighting.
+For HTML, T-HTML, TDOM, JSON, YAML, and TOML, t-linter uses dedicated Rust backends (`tstring-*` crates) for strict validation and canonical formatting. SQL is validated by the `tstring-sql` backend in a configurable dialect. CSS and JavaScript use Tree-sitter for syntax validation, and every language uses Tree-sitter for highlighting.
 
 ## Installation
 

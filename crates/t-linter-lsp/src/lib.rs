@@ -186,8 +186,16 @@ impl LanguageServer for TLinterLanguageServer {
     async fn initialize(&self, params: InitializeParams) -> JsonRpcResult<InitializeResult> {
         let startup_config = self.config.read().await.clone();
         *self.client_support.write().await = client_support_from_capabilities(&params.capabilities);
-        let config =
-            parse_initialization_config(params.initialization_options.clone(), startup_config);
+        let config = match parse_initialization_config(
+            params.initialization_options.clone(),
+            startup_config.clone(),
+        ) {
+            Ok(config) => config,
+            Err(error) => {
+                self.show_invalid_settings(&error).await;
+                startup_config
+            }
+        };
         *self.config.write().await = config.clone();
         let workspace_roots = workspace_roots_from_initialize_params(&params);
         *self.workspace_roots.write().await = workspace_roots.clone();
@@ -432,7 +440,13 @@ impl LanguageServer for TLinterLanguageServer {
             return;
         };
         let previous = self.config.read().await.clone();
-        let next = parse_initialization_config(Some(settings), previous.clone());
+        let next = match parse_initialization_config(Some(settings), previous.clone()) {
+            Ok(next) => next,
+            Err(error) => {
+                self.show_invalid_settings(&error).await;
+                return;
+            }
+        };
         if next == previous {
             return;
         }
@@ -729,6 +743,16 @@ enum SelectionFormatEdits {
 }
 
 impl TLinterLanguageServer {
+    /// Tells the user why the client's settings were not applied; the previous settings stay.
+    async fn show_invalid_settings(&self, error: &serde_json::Error) {
+        self.client
+            .show_message(
+                MessageType::ERROR,
+                format!("Invalid t-linter settings, keeping the previous ones: {error}"),
+            )
+            .await;
+    }
+
     fn ruff_document_lock(&self, uri: &Url) -> Arc<tokio::sync::Mutex<()>> {
         let entry = self
             .ruff_document_locks
@@ -2291,17 +2315,16 @@ impl Default for TLinterConfig {
     }
 }
 
+/// The settings `initialization_options` gives over `defaults`, or why they are invalid.
 fn parse_initialization_config(
     initialization_options: Option<serde_json::Value>,
     defaults: TLinterConfig,
-) -> TLinterConfig {
+) -> serde_json::Result<TLinterConfig> {
     let Some(value) = initialization_options else {
-        return defaults;
+        return Ok(defaults);
     };
-    let Ok(options) = serde_json::from_value::<TLinterInitializationOptions>(value) else {
-        return defaults;
-    };
-    TLinterConfig {
+    let options = serde_json::from_value::<TLinterInitializationOptions>(value)?;
+    Ok(TLinterConfig {
         enable_type_checking: options
             .enable_type_checking
             .unwrap_or(defaults.enable_type_checking),
@@ -2313,12 +2336,15 @@ fn parse_initialization_config(
         ruff_pipeline: options.ruff_pipeline.unwrap_or(defaults.ruff_pipeline),
         type_checking: options.type_checking.unwrap_or(defaults.type_checking),
         sql: merge_sql_config(defaults.sql, &options.sql.unwrap_or_default()),
-    }
+    })
 }
 
 fn merge_sql_config(mut base: SqlConfig, override_config: &SqlConfig) -> SqlConfig {
     if override_config.library.is_some() {
         base.library = override_config.library.clone();
+    }
+    if override_config.dialect.is_some() {
+        base.dialect = override_config.dialect.clone();
     }
     if override_config.database_url.is_some() {
         base.database_url = override_config.database_url.clone();
@@ -3037,7 +3063,8 @@ payload: Annotated[Template, "json"] = t'{{"name": {名前}, "age": {age}}}'
                 }
             })),
             TLinterConfig::default(),
-        );
+        )
+        .expect("valid settings");
 
         assert!(!config.enable_type_checking);
         assert!(!config.highlight_untyped_templates);
@@ -3051,6 +3078,43 @@ payload: Annotated[Template, "json"] = t'{{"name": {名前}, "age": {age}}}'
         assert_eq!(config.sql.database_url.as_deref(), Some("env:DATABASE_URL"));
         assert_eq!(config.sql.search_path.as_deref(), Some("public"));
         assert_eq!(config.sql.extra_param_types, vec!["myapp.Money"]);
+    }
+
+    #[test]
+    fn sql_dialect_setting_overrides_project_config() {
+        let config = parse_initialization_config(
+            Some(serde_json::json!({"sql": {"dialect": "mysql"}})),
+            TLinterConfig::default(),
+        )
+        .expect("valid settings");
+        assert_eq!(config.sql.dialect.as_deref(), Some("mysql"));
+
+        let error = parse_initialization_config(
+            Some(serde_json::json!({"sql": {"dialect": "postgre"}})),
+            TLinterConfig::default(),
+        )
+        .expect_err("unknown dialect");
+        assert!(
+            error
+                .to_string()
+                .contains("Unsupported SQL dialect \"postgre\""),
+            "{error}"
+        );
+
+        let project = SqlConfig {
+            library: Some("psycopg".to_string()),
+            dialect: Some("postgresql".to_string()),
+            ..SqlConfig::default()
+        };
+        let merged = merge_sql_config(project.clone(), &config.sql);
+        assert_eq!(merged.dialect.as_deref(), Some("mysql"));
+        assert_eq!(merged.library.as_deref(), Some("psycopg"));
+        assert_eq!(
+            merge_sql_config(project, &SqlConfig::default())
+                .dialect
+                .as_deref(),
+            Some("postgresql")
+        );
     }
 
     #[test]
@@ -3070,7 +3134,8 @@ payload: Annotated[Template, "json"] = t'{{"name": {名前}, "age": {age}}}'
                 "enableTypeChecking": false
             })),
             defaults,
-        );
+        )
+        .expect("valid settings");
 
         assert!(!config.enable_type_checking);
         assert!(config.ruff_pipeline.enabled);

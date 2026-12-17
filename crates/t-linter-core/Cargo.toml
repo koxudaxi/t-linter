@@ -32,13 +32,14 @@ tstring-syntax.workspace = true
 tstring-html.workspace = true
 tstring-thtml.workspace = true
 tstring-tdom.workspace = true
+tstring-sql = { path = "../tstring-sql", optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true
 
 [features]
 default = ["sql"]
-sql = ["tree-sitter-sequel"]
+sql = ["tree-sitter-sequel", "tstring-sql"]
 
 [dependencies.tree-sitter-sequel]
 version = "0.3.11"
