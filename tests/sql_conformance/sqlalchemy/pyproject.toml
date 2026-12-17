@@ -1,0 +1,2 @@
+[tool.t-linter.sql]
+dialect = "sqlite"

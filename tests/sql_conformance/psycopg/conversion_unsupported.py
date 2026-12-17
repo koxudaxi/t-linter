@@ -1,4 +1,5 @@
-# expect: sql-conversion-unsupported
+# expect: sql-conversion-unsupported:error
+# runtime: raises
 from typing import Annotated
 from string.templatelib import Template
 

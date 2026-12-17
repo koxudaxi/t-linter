@@ -5840,6 +5840,11 @@ const PSYCOPG_SQL: ProcessorHint = ProcessorHint {
     profile: None,
     library: Some("psycopg"),
 };
+const SQLALCHEMY_SQL: ProcessorHint = ProcessorHint {
+    language: "sql",
+    profile: None,
+    library: Some("sqlalchemy"),
+};
 const TDOM_HTML: ProcessorHint = ProcessorHint {
     language: "tdom",
     profile: None,
@@ -5856,6 +5861,13 @@ const TDOM_SVG: ProcessorHint = ProcessorHint {
 fn template_processor(target: &str) -> Option<ProcessorHint> {
     match target {
         "psycopg.sql.as_string" | "psycopg.sql.as_bytes" => Some(PSYCOPG_SQL),
+        "sqlalchemy.tstring"
+        | "sqlalchemy.TString"
+        | "sqlalchemy.sql.tstring"
+        | "sqlalchemy.sql.TString"
+        | "sqlalchemy.sql.expression.tstring"
+        | "sqlalchemy.sql.expression.TString"
+        | "sqlalchemy.sql.elements.TString" => Some(SQLALCHEMY_SQL),
         "tdom.html" | "tdom.processor.html" => Some(TDOM_HTML),
         "tdom.svg" | "tdom.processor.svg" => Some(TDOM_SVG),
         _ => None,

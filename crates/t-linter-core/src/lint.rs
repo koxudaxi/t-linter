@@ -617,7 +617,7 @@ fn lint_sql_template(
 ) -> Vec<LintDiagnostic> {
     let library = crate::sql::library_for(sql_config, template);
     let (mut diagnostics, statement_count) =
-        match crate::sql::check_template(sql_config, template, library) {
+        match crate::sql::check_template(sql_config, template, library, module_context) {
             Ok(statement_count) => (Vec::new(), statement_count),
             Err(error) => (
                 backend_error_diagnostics(path, template, "sql", error),

@@ -1,4 +1,5 @@
 # expect:
+# runtime: runs
 from typing import Annotated
 from string.templatelib import Template
 

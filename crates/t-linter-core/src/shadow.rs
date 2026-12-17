@@ -1434,6 +1434,16 @@ query: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id = {user_id}"
         assert!(synthesize(source).is_none());
     }
 
+    #[cfg(feature = "sql")]
+    #[test]
+    fn sqlalchemy_sql_has_no_shadow_requirements() {
+        let source = r#"from sqlalchemy import tstring
+
+stmt = tstring(t"SELECT * FROM users WHERE id = {user_id} AND name = {name:s}")
+"#;
+        assert!(synthesize(source).is_none());
+    }
+
     #[test]
     fn salt_avoids_existing_prefix() {
         let source = r#"from typing import Annotated

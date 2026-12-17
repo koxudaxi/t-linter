@@ -1112,6 +1112,365 @@ query: Annotated[Template, "sql"] = t"SELECT 1"
 }
 
 #[test]
+fn check_sqlalchemy_tstring_is_detected_through_each_import_form() {
+    let dir = test_dir("sqlalchemy-detection");
+    write_file(
+        &dir.join("query.py"),
+        r#"import sqlalchemy as sa
+import sqlalchemy.sql.expression as expr
+from sqlalchemy import TString, text
+from sqlalchemy import tstring as ts
+from sqlalchemy.orm import Session
+from sqlalchemy.sql import TString as SqlTString, tstring as sql_tstring
+from sqlalchemy.sql.elements import TString as ElementsTString
+
+engine = sa.create_engine("sqlite://")
+with engine.connect() as conn, Session(engine) as session:
+    conn.execute(sa.tstring(t"SELEC 1"))
+    session.execute(ts(t"SELEC 1"))
+    sa.TString(t"SELEC 1")
+    TString(t"SELEC 1")
+    sql_tstring(t"SELEC 1")
+    SqlTString(t"SELEC 1")
+    expr.tstring(t"SELEC 1")
+    expr.TString(t"SELEC 1")
+    ElementsTString(t"SELEC 1")
+    conn.execute(text(t"SELEC 1"))
+    conn.execute(sa.text(t"SELEC 1"))
+    session.execute(t"SELEC 1")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let lines = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(diagnostic["rule"], "embedded-parse-error");
+            assert_eq!(diagnostic["language"], "sql");
+            diagnostic["start_line"].as_u64().unwrap()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(lines, (11..=19).collect::<Vec<_>>(), "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_rules_report_expected_diagnostics() {
+    let dir = test_dir("sqlalchemy-rules");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import tstring
+
+name = "users"
+ids = [1, 2]
+
+tstring(t"SELECT * FROM users WHERE name = {name!r}")
+tstring(t"SELECT * FROM {name:i}")
+tstring(t"SELECT * FROM users WHERE id = {name:>10}")
+tstring(t"SELECT * FROM users WHERE {t'id = 1'}")
+tstring(t"SELECT * FROM users WHERE data = { {'a': 1} }")
+tstring(t"SELECT * FROM users WHERE id IN ({ids})")
+tstring(t"SELECT * FROM users WHERE id IN {ids}")
+tstring(t"SELECT * FROM users WHERE id IN ({sorted(ids)})")
+tstring(t"SELECT 1; SELECT 2")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            assert_eq!(
+                diagnostic["source_of_truth"],
+                "SQLAlchemy 2.1 (https://docs.sqlalchemy.org/en/21/changelog/migration_21.html#template-string-t-string-support-for-python-3-14)"
+            );
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+                diagnostic["suggested_edits"].as_array().unwrap().len(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let message = |line: u64| {
+        json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|diagnostic| diagnostic["start_line"] == line)
+            .unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (6, "sql-conversion-unsupported", "warning", 1),
+            (7, "sql-format-spec-unknown", "warning", 0),
+            (8, "sql-format-spec-unknown", "warning", 0),
+            (9, "sql-nested-template", "error", 1),
+            (10, "sql-dict-needs-json-wrapper", "error", 0),
+            (11, "sql-in-clause", "warning", 0),
+            (12, "sql-in-clause", "warning", 0),
+            (13, "sql-in-clause", "warning", 0),
+            (14, "sql-multi-statement", "error", 0),
+        ],
+        "{stdout}"
+    );
+    assert!(message(6).contains("SQLAlchemy ignores the conversion '!r'"));
+    assert!(message(7).contains("column(), table() or literal_column()"));
+    assert!(message(8).contains("remove ':>10'"));
+    assert!(message(11).contains("'IN ({x})' fails for a list"));
+    assert!(message(12).contains("runs only when x is a SQL element"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_fix_applies_sqlalchemy_suggested_edits() {
+    let dir = test_dir("sqlalchemy-fix");
+    let path = dir.join("query.py");
+    write_file(
+        &path,
+        r#"import sqlalchemy as sa
+
+name = "users"
+
+sa.tstring(t"SELECT * FROM users WHERE name = {name!r} OR name = { name !r} OR name = {'!r'!r}")
+sa.tstring(t"SELECT * FROM users WHERE {t'id = 1'}")
+sa.tstring(t"SELECT * FROM users WHERE data = { {'a': 1} }")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--fix", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let fixed = fs::read_to_string(&path).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
+    assert_eq!(
+        fixed,
+        r#"import sqlalchemy as sa
+
+name = "users"
+
+sa.tstring(t"SELECT * FROM users WHERE name = {name} OR name = { name } OR name = {'!r'}")
+sa.tstring(t"SELECT * FROM users WHERE {sa.tstring(t'id = 1')}")
+sa.tstring(t"SELECT * FROM users WHERE data = { sa.literal({'a': 1}, sa.JSON) }")
+"#
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_nested_template_has_no_fix_without_a_tstring_call() {
+    let dir = test_dir("sqlalchemy-nested-template-config");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\nlibrary = \"SQLAlchemy\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+query: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE {t'id = 1'}"
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 1, "{stdout}");
+    assert_eq!(json["diagnostics"][0]["rule"], "sql-nested-template");
+    assert_eq!(
+        json["diagnostics"][0]["suggested_edits"],
+        serde_json::json!([])
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_sql_elements_and_values_are_not_reported() {
+    let dir = test_dir("sqlalchemy-ok");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import JSON, bindparam, column, literal, select, table, text, tstring
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+class Base(DeclarativeBase):
+    pass
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str]
+
+ids = [1, 2]
+data = {"a": 1}
+user_id = 1
+
+tstring(t"SELECT * FROM users WHERE id = {user_id}")
+tstring(t"SELECT * FROM users WHERE id IN {bindparam('ids', ids, expanding=True)}")
+tstring(t"SELECT * FROM users WHERE {column('id').in_(ids)}")
+tstring(t"SELECT * FROM users WHERE id IN ({select(column('id')).where(column('id') > 1)})")
+tstring(t"SELECT {User.id}, {User.name} FROM {User} WHERE {User.id} = {user_id}")
+tstring(t"SELECT * FROM {table('users')} WHERE data = {literal(data, JSON)}")
+tstring(t"SELECT * FROM users WHERE {tstring(t'id = {user_id}')}")
+tstring(t"SELECT * FROM users WHERE (id, name) = {(1, 'a')}")
+tstring(t"SELECT 1 {text('UNION ALL')} SELECT 2")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["templates_scanned"], 10);
+    assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_tstring_parses_as_a_statement_or_a_clause() {
+    let dir = test_dir("sqlalchemy-clauses");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import column, select, table, tstring
+
+user_id = 1
+query = select(column("a")).select_from(table("t"))
+query.where(tstring(t"a = {user_id} AND b IS NOT NULL"))
+query.order_by(tstring(t"created_at DESC, id"))
+select(column("id")).select_from(tstring(t"users u JOIN orders o ON o.user_id = u.id"))
+tstring(t"SELEC * FROM users WHERE id = {user_id}")
+tstring(t"a = = {user_id}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["templates_scanned"], 5);
+    assert_eq!(json["summary"]["diagnostics"], 2, "{stdout}");
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic["rule"] == "embedded-parse-error")
+    );
+    assert_eq!(
+        diagnostics[0]["message"],
+        "Expected: an SQL statement, found: SELEC"
+    );
+    assert_eq!(diagnostics[1]["start_line"], 9);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_plain_interpolation_cannot_supply_sql() {
+    let dir = test_dir("sqlalchemy-plain-slot");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import tstring
+
+tstring(t"SELECT 1 {union_all} SELECT 2")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json["summary"]["diagnostics"], 1, "{stdout}");
+    assert_eq!(json["diagnostics"][0]["rule"], "embedded-parse-error");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_templates_parse_in_the_configured_dialect() {
+    for (config, parse_errors) in [("", 1), ("dialect = \"mysql\"\n", 0)] {
+        let dir = test_dir("sqlalchemy-dialect");
+        write_file(
+            &dir.join("pyproject.toml"),
+            &format!("[tool.t-linter.sql]\n{config}"),
+        );
+        write_file(
+            &dir.join("query.py"),
+            r#"from sqlalchemy import tstring
+
+tstring(t"SELECT a DIV 2 FROM t FORCE INDEX (i) WHERE id = {user_id}")
+"#,
+        );
+
+        let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            json["summary"]["diagnostics"], parse_errors,
+            "{config}\n{stdout}"
+        );
+
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn sql_prepare_skips_sqlalchemy_templates() {
+    let dir = test_dir("sqlalchemy-sql-prepare");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\nlibrary = \"sqlalchemy\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+from sqlalchemy import tstring
+
+query: Annotated[Template, "sql"] = t"SELECT 1"
+tstring(t"SELECT * FROM users WHERE id = {user_id}")
+"#,
+    );
+
+    let output = run_check(&dir, &["sql", "prepare", "."]);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.contains("0 SQL templates"), "{stderr}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_reports_yaml_plain_scalars_via_imported_class_annotation() {
     let dir = test_dir("yaml-imported-class");
     write_file(
