@@ -727,6 +727,11 @@ pub fn check_template_with_slots(
                 }));
             }
         }
+    } else if grammar == Grammar::Statements
+        && sql.fails_at_statement_kind(parser_dialect.as_ref(), &failure)
+    {
+        // `sqlparser` lacks the statement, and no grammar of the database is at hand.
+        return Ok(None);
     }
     Err(sql.error(failure))
 }
@@ -1328,6 +1333,76 @@ impl<'a> RenderedSql<'a> {
             .ok()?
             .into_iter()
             .find(|token| !matches!(token, Token::Whitespace(_)))
+    }
+
+    /// Whether `failure` is at the keyword that names the statement's kind, a kind that
+    /// `sqlparser` knows in another dialect but not in this one: the statement's first
+    /// word, such as `LISTEN`, or the object type after `CREATE`, `ALTER` or `DROP` and
+    /// `OR REPLACE`, `TEMPORARY` or `UNIQUE`, such as MySQL's `CREATE FUNCTION`. Another
+    /// dialect knows the kind when it parses past the keyword. A misspelt word, or a
+    /// clause's keyword such as `WHERE`, starts no statement in any dialect.
+    fn fails_at_statement_kind(&self, dialect: &dyn Dialect, failure: &ParseFailure) -> bool {
+        let Some((failure_start, _)) = failure.range else {
+            return false;
+        };
+        let Ok(tokens) = Tokenizer::new(dialect, &self.text).tokenize_with_location() else {
+            return false;
+        };
+        let read = tokens
+            .iter()
+            .filter(|token| !matches!(token.token, Token::Whitespace(_)))
+            .map(|token| (&token.token, self.span_range(token.span)))
+            .take_while(|(_, (start, _))| *start <= failure_start)
+            .collect::<Vec<_>>();
+        let statement = match read
+            .iter()
+            .rposition(|(token, _)| matches!(token, Token::SemiColon))
+        {
+            Some(semicolon) => &read[semicolon + 1..],
+            None => &read[..],
+        };
+        let keyword = |token: &Token| match token {
+            Token::Word(word) if word.quote_style.is_none() => Some(word.keyword),
+            _ => None,
+        };
+        let Some(((kind, (start, _)), before)) = statement.split_last() else {
+            return false;
+        };
+        if *start != failure_start || matches!(keyword(kind), None | Some(Keyword::NoKeyword)) {
+            return false;
+        }
+        let at_kind = match before.split_first() {
+            None => true,
+            Some(((first, _), modifiers)) => {
+                matches!(
+                    keyword(first),
+                    Some(Keyword::CREATE | Keyword::ALTER | Keyword::DROP)
+                ) && modifiers.iter().all(|(token, _)| {
+                    matches!(
+                        keyword(token),
+                        Some(
+                            Keyword::OR
+                                | Keyword::REPLACE
+                                | Keyword::TEMP
+                                | Keyword::TEMPORARY
+                                | Keyword::UNIQUE
+                        )
+                    )
+                })
+            }
+        };
+        at_kind
+            && SqlDialect::ALL
+                .into_iter()
+                .filter(|other| *other != self.dialect)
+                .any(|other| {
+                    match self.parse(other.parser_dialect().as_ref(), Grammar::Statements) {
+                        Ok(_) => true,
+                        Err(other_failure) => other_failure
+                            .range
+                            .is_some_and(|(other_start, _)| other_start > failure_start),
+                    }
+                })
     }
 
     /// The word of the static text that `failure`, `sqlparser`'s in `grammar`, is at, or
@@ -3433,7 +3508,11 @@ mod tests {
                 Ok(Some(count)),
                 "{sql}"
             );
-            assert!(check(&[T(sql)], SqlDialect::Generic, &[]).is_err(), "{sql}");
+            // `sqlparser` alone does not parse it.
+            assert!(
+                !matches!(check(&[T(sql)], SqlDialect::Generic, &[]), Ok(Some(_))),
+                "{sql}"
+            );
         }
 
         // The tries choose stand-ins by SQLite's errors: a negative PRAGMA value is a number.
@@ -3613,6 +3692,43 @@ mod tests {
     }
 
     #[test]
+    fn statements_sqlparser_lacks_are_not_checked_without_a_database_grammar() {
+        // Kinds of statement `sqlparser` knows in another dialect.
+        for (sql, dialect) in [
+            (
+                "CREATE FUNCTION IF NOT EXISTS f (d DATE) RETURNS BOOLEAN DETERMINISTIC RETURN (SELECT 1)",
+                SqlDialect::MySql,
+            ),
+            ("LISTEN jobs", SqlDialect::Generic),
+            ("SELECT 1; NOTIFY jobs", SqlDialect::Generic),
+        ] {
+            assert_eq!(check(&[T(sql)], dialect, &[]), Ok(None), "{sql}");
+        }
+        // Misspelt words and clauses start no statement in any dialect, a failure past the
+        // statement's kind is reported, as is a kind no dialect knows, and a database's
+        // grammar judges its own statements.
+        for (sql, dialect) in [
+            ("SELEC 1", SqlDialect::Generic),
+            ("LISTN jobs", SqlDialect::Generic),
+            (
+                "CREATE FUNCTON f () RETURNS INT RETURN 1",
+                SqlDialect::MySql,
+            ),
+            ("WHERE x = 1", SqlDialect::Generic),
+            ("SELECT * FROM t WHERE", SqlDialect::MySql),
+            ("CREATE TABLE t (id INT DEFUALT 0)", SqlDialect::Generic),
+            ("PRAGMA journal_mode=WAL", SqlDialect::Generic),
+            (
+                "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM t",
+                SqlDialect::MySql,
+            ),
+            ("PRAGMA journal_mode=", SqlDialect::Sqlite),
+        ] {
+            assert!(check(&[T(sql)], dialect, &[]).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
     fn postgresql_grammar_judges_sql_that_sqlparser_rejects() {
         for sql in [
             "CREATE DATABASE app OWNER app_user TEMPLATE template0 ENCODING 'UTF8'",
@@ -3633,7 +3749,11 @@ mod tests {
                 Ok(Some(1)),
                 "{sql}"
             );
-            assert!(check(&[T(sql)], SqlDialect::Generic, &[]).is_err(), "{sql}");
+            // `sqlparser` alone does not parse it.
+            assert!(
+                !matches!(check(&[T(sql)], SqlDialect::Generic, &[]), Ok(Some(_))),
+                "{sql}"
+            );
         }
         assert_eq!(
             check(

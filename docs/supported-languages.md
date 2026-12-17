@@ -166,11 +166,17 @@ name but that is close to one of its keywords, t-linter reports a
 `SELEC` in `GRANT SELEC ON ...` as a privilege name and rejects it when the
 statement runs. The word is one edit from the keyword (a letter added, removed,
 changed, or two letters swapped), or two in a word of six letters or more, and
-`sqlparser` reads past it with the keyword in its place, so a name such as
-`PRAGMA table_info(form)` are not reported. SQL that only the database's grammar takes reports no
+`sqlparser` reads past it with the keyword in its place, so names such as
+`form` in `PRAGMA table_info(form)` are not reported. SQL that only the database's grammar takes reports no
 `sql-in-clause`, `sql-static-placeholder` or `sql-parameter-not-allowed`
 findings, which come from `sqlparser`'s parse. Other dialects use `sqlparser`
-alone.
+alone, and SQL is not checked when `sqlparser` knows its kind of statement in
+another dialect but not in this one: it stops at the statement's first word,
+such as PostgreSQL's `LISTEN` with no dialect set, or at the object type after
+`CREATE`, `ALTER` or `DROP`, such as MySQL's `CREATE FUNCTION`, and another
+dialect parses past it. A misspelt word or a clause such as `WHERE x = 1`
+starts no statement in any dialect, so `SELEC 1` is still reported, as is a
+kind of statement no dialect knows, such as MySQL's `CREATE EVENT`.
 
 Without a library, t-linter does not know whether an interpolation is a
 parameter, a literal, a name or a parenthesized subquery, so it accepts any of

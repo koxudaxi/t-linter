@@ -3115,6 +3115,42 @@ tstring(t"SELECT id FROM users WHERE id {n}")
 }
 
 #[test]
+fn check_skips_statements_sqlparser_lacks_in_dialects_without_a_database_grammar() {
+    let dir = test_dir("sql-unknown-statement");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"mysql\"\n",
+    );
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import tstring
+
+tstring(t"CREATE FUNCTION IF NOT EXISTS f (d DATE) RETURNS BOOLEAN DETERMINISTIC RETURN (SELECT 1)")
+tstring(t"CREATE FUNCTON IF NOT EXISTS f (d DATE) RETURNS BOOLEAN DETERMINISTIC RETURN (SELECT 1)")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let reported = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(reported, [(4, "embedded-parse-error")], "{stdout}");
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_sqlalchemy_templates_parse_in_the_configured_dialect() {
     for (config, parse_errors) in [
         ("", 1),
