@@ -158,8 +158,11 @@ impl SqlDialect {
             Self::Sqlite => Some(ExactGrammar {
                 database: "SQLite",
                 parse: parse_sqlite,
+                // The guard of SQLite's lexer, as the lookup takes words of two bytes or more.
                 is_keyword: |word| {
-                    sqlite3_parser::dialect::keyword_token(word.as_bytes()).is_some()
+                    word.len() >= 2
+                        && word.is_ascii()
+                        && sqlite3_parser::dialect::keyword_token(word.as_bytes()).is_some()
                 },
             }),
             Self::PostgreSql => Some(ExactGrammar {
@@ -652,7 +655,7 @@ enum StandIn {
 /// the error is the farthest one it has as a clause its first token starts, else the one
 /// it has as statements. `sqlparser` lacks parts of some databases' grammars, such as
 /// SQLite's `PRAGMA` values, so before an error is reported, the same tries run with the
-/// database's own grammar where one is at hand ([`SqlDialect::exact_grammar`]), in the
+/// database's own grammar where one is at hand (`SqlDialect::exact_grammar`), in the
 /// grammars that parse statements: the SQL is valid when it accepts a rendering, and the
 /// parse shows its statement count, enclosing tokens and a misspelt keyword only.
 ///
@@ -1111,7 +1114,8 @@ impl<'a> RenderedSql<'a> {
     ) -> Result<Option<ParsedSql>, ParseFailure> {
         let (host, tail) = match grammar {
             Grammar::After(host) => (format!("{} ", host.sql()), String::new()),
-            Grammar::Before(tail) => (String::new(), format!(" {}", tail.sql())),
+            // On a new line, past a line comment that ends the template.
+            Grammar::Before(tail) => (String::new(), format!("\n{}", tail.sql())),
             _ => (String::new(), String::new()),
         };
         let sql = format!("{host}{}{tail}", self.text);
@@ -3447,6 +3451,7 @@ mod tests {
         for parts in [
             &[T("WHERE interval > "), S("{n}")][..],
             &[T("WITH j AS (SELECT interval FROM jobs)")][..],
+            &[T("WITH j AS (SELECT interval FROM jobs) -- the jobs")][..],
         ] {
             assert_eq!(
                 clause(parts, SqlDialect::Sqlite, &[SlotKind::Element]),
@@ -3579,6 +3584,7 @@ mod tests {
                 SqlDialect::Sqlite,
                 &[][..],
             ),
+            (&[T("PRAGMA cache_size=x")], SqlDialect::Sqlite, &[]),
             (&[T("PRAGMA table_info(form)")], SqlDialect::Sqlite, &[]),
             (&[T("PRAGMA table_info(selected)")], SqlDialect::Sqlite, &[]),
             (&[T("PRAGMA secure_delete = FAST")], SqlDialect::Sqlite, &[]),

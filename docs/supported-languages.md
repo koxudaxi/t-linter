@@ -141,15 +141,20 @@ some databases' grammars. With `dialect = "sqlite"` and with `postgresql`
 (psycopg templates included), SQL that `sqlparser` rejects is also parsed with
 the database's own grammar: SQLite's (the `sqlite3-parser` crate) or the
 PostgreSQL server's (the `pg_query` crate). It is valid when the database takes
-it, with every interpolation as one of the tokens it may become, so
+it, with every interpolation as one of the tokens it may become (up to 256
+combinations of them; PostgreSQL gives no error position, so in a statement with
+more, only the last interpolation is tried again and valid SQL may still be
+reported), so
 `PRAGMA journal_mode=WAL`, `PRAGMA cache_size=-64000`,
 `PRAGMA table_info(users)`, `CREATE TRIGGER IF NOT EXISTS ...`, fts5's
 `UNINDEXED` and a column named `interval` are valid in SQLite, and
 `CREATE DATABASE ... OWNER ...`, `CREATE USER ... WITH PASSWORD '...'`,
 `DROP DATABASE ... WITH (FORCE)`, `DROP OWNED BY ...`, `REINDEX ...` and
-`COMMENT ON FUNCTION f(text) IS '...'` in PostgreSQL. A psycopg value must fit
-where PostgreSQL takes an expression, so `CREATE USER {name:i} WITH PASSWORD {pw}`
-still reports an `embedded-parse-error`: write `{pw:l}`. A SQLAlchemy clause
+`COMMENT ON FUNCTION f(text) IS '...'` in PostgreSQL. A value psycopg sends as a
+parameter must fit where PostgreSQL takes an expression, so
+`conn.execute(t"CREATE USER {name:i} WITH PASSWORD {pw}")` still reports an
+`embedded-parse-error`: write `{pw:l}`. `sql.as_string()` writes `{pw}` as a
+literal, so the same template is valid there. A SQLAlchemy clause
 is judged after the query it continues, such as `WHERE ...` after
 `SELECT ... FROM ...`; a bare list of expressions, `ORDER BY` items or `FROM`
 items is not. Errors in SQL that the database also rejects are still
