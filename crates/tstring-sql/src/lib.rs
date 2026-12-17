@@ -307,6 +307,21 @@ pub struct ParsedSql {
     /// `PREPARE` and the body of `CREATE FUNCTION` do, nor `@name`, which is a variable in
     /// MySQL and MSSQL.
     pub static_placeholders: Vec<StaticPlaceholder>,
+    /// The interpolations whose stand-in is a bound parameter where PostgreSQL takes a
+    /// constant, by `interpolation_index`.
+    pub constant_positions: BTreeMap<usize, ConstantPosition>,
+}
+
+/// Where a bound parameter stands that PostgreSQL takes only a constant in.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ConstantPosition {
+    /// A statement that takes no parameters: one other than `SELECT`, `VALUES`, `INSERT`,
+    /// `UPDATE`, `DELETE` and `MERGE`, and than `EXPLAIN`, `DECLARE`, `CREATE TABLE AS`
+    /// and `CALL`, which run one or take expressions, such as `SET` or `CREATE ROLE`.
+    Statement,
+    /// The value of a typed literal, such as `INTERVAL {x} DAY` or `DATE {x}`, which is a
+    /// quoted string.
+    TypedLiteral,
 }
 
 /// A bound parameter that a template's static text writes.
@@ -989,13 +1004,16 @@ impl<'a> RenderedSql<'a> {
             in_operands: BTreeMap::new(),
             string_identifiers: Vec::new(),
             static_placeholders: Vec::new(),
+            constant_positions: BTreeMap::new(),
             statements_with_own_parameters: 0,
+            statements_take_parameters: Vec::new(),
         };
         let _ = ast.visit(&mut walk);
         let parsed = ParsedSql {
             statement_count,
             in_operands: walk.in_operands,
             static_placeholders: walk.static_placeholders,
+            constant_positions: walk.constant_positions,
             ..ParsedSql::default()
         };
         (parsed, walk.string_identifiers)
@@ -1317,8 +1335,26 @@ struct AstWalk<'s, 'a> {
     in_operands: BTreeMap<usize, InOperand>,
     string_identifiers: Vec<Span>,
     static_placeholders: Vec<StaticPlaceholder>,
+    constant_positions: BTreeMap<usize, ConstantPosition>,
     /// How many statements around the node name their own parameters.
     statements_with_own_parameters: usize,
+    /// Whether PostgreSQL takes parameters in each statement around the node, innermost
+    /// last.
+    statements_take_parameters: Vec<bool>,
+}
+
+impl AstWalk<'_, '_> {
+    /// The interpolation whose stand-in is `value`, a placeholder.
+    fn parameter_stand_in(&self, value: &ValueWithSpan) -> Option<usize> {
+        let Value::Placeholder(_) = value.value else {
+            return None;
+        };
+        let (start, end) = self.sql.span_range(value.span);
+        self.sql
+            .slots()
+            .find(|(piece, _)| piece.start <= start && end <= piece.end)
+            .map(|(_, slot)| slot.interpolation.interpolation_index)
+    }
 }
 
 impl Visitor for AstWalk<'_, '_> {
@@ -1328,6 +1364,8 @@ impl Visitor for AstWalk<'_, '_> {
         if names_own_parameters(statement) {
             self.statements_with_own_parameters += 1;
         }
+        self.statements_take_parameters
+            .push(takes_parameters(statement));
         ControlFlow::Continue(())
     }
 
@@ -1335,25 +1373,29 @@ impl Visitor for AstWalk<'_, '_> {
         if names_own_parameters(statement) {
             self.statements_with_own_parameters -= 1;
         }
+        self.statements_take_parameters.pop();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_value(&mut self, value: &ValueWithSpan) -> ControlFlow<Self::Break> {
-        if let Value::Placeholder(text) = &value.value
-            && !text.starts_with('@')
-            && self.statements_with_own_parameters == 0
-        {
-            let (start, end) = self.sql.span_range(value.span);
-            if !self
-                .sql
-                .slots()
-                .any(|(piece, _)| piece.start <= start && end <= piece.end)
-            {
+        let Value::Placeholder(text) = &value.value else {
+            return ControlFlow::Continue(());
+        };
+        match self.parameter_stand_in(value) {
+            Some(index) => {
+                if self.statements_take_parameters.last() == Some(&false) {
+                    self.constant_positions
+                        .insert(index, ConstantPosition::Statement);
+                }
+            }
+            None if !text.starts_with('@') && self.statements_with_own_parameters == 0 => {
+                let (start, end) = self.sql.span_range(value.span);
                 self.static_placeholders.push(StaticPlaceholder {
                     text: text.clone(),
                     span: self.sql.source_span(start, end),
                 });
             }
+            None => {}
         }
         ControlFlow::Continue(())
     }
@@ -1361,6 +1403,20 @@ impl Visitor for AstWalk<'_, '_> {
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
         self.in_operands
             .extend(self.sql.in_operand(expr, self.token_spans));
+        let typed_literal_value = match expr {
+            Expr::Interval(interval) => match interval.value.as_ref() {
+                Expr::Value(value) => Some(value),
+                _ => None,
+            },
+            Expr::TypedString(typed) => Some(&typed.value),
+            _ => None,
+        };
+        if let Some(index) = typed_literal_value.and_then(|value| self.parameter_stand_in(value)) {
+            // In a statement that takes no parameters, the statement is the position.
+            self.constant_positions
+                .entry(index)
+                .or_insert(ConstantPosition::TypedLiteral);
+        }
         ControlFlow::Continue(())
     }
 
@@ -1395,6 +1451,25 @@ fn names_own_parameters(statement: &Statement) -> bool {
             | Statement::CreateFunction(_)
             | Statement::CreateProcedure { .. }
     )
+}
+
+/// Whether PostgreSQL takes bound parameters in the statement, as its parse analysis does
+/// for the statements it plans, and for `EXPLAIN`, `DECLARE`, `CREATE TABLE AS` and
+/// `CALL`, which plan one or take expressions; its other statements, such as `SET`,
+/// `CREATE ROLE` or `CREATE VIEW`, reject them.
+fn takes_parameters(statement: &Statement) -> bool {
+    match statement {
+        Statement::Query(_)
+        | Statement::Insert(_)
+        | Statement::Update(_)
+        | Statement::Delete(_)
+        | Statement::Merge(_)
+        | Statement::Explain { .. }
+        | Statement::Declare { .. }
+        | Statement::Call(_) => true,
+        Statement::CreateTable(table) => table.query.is_some(),
+        _ => false,
+    }
 }
 
 fn next_token(token_index: usize) -> SourcePosition {
@@ -2677,6 +2752,77 @@ mod tests {
         ] {
             assert_eq!(placeholders(&[T(sql)], dialect, &[]), none, "{sql}");
         }
+    }
+
+    #[test]
+    fn parameters_where_postgresql_takes_a_constant_are_found() {
+        let positions = |sql: &str, slots: &[SlotKind]| {
+            let mut parts = Vec::new();
+            for (at, text) in sql.split("{x}").enumerate() {
+                if at > 0 {
+                    parts.push(S("{x}"));
+                }
+                parts.push(T(text));
+            }
+            check_template_with_slots(
+                &template(&parts),
+                SqlDialect::PostgreSql,
+                slots,
+                SqlShape::Statement,
+            )
+            .map(|parsed| parsed.map(|parsed| parsed.constant_positions.into_iter().collect()))
+        };
+        let value = [SlotKind::Value];
+        let at = |position| Ok(Some(vec![(0, position)]));
+        let none = Ok(Some(Vec::new()));
+        for sql in [
+            "SET statement_timeout = {x}",
+            "SET LOCAL app.tenant_id = {x}",
+            "CREATE ROLE app LOGIN PASSWORD {x}",
+            "CREATE TABLE t (a int DEFAULT {x})",
+            "CREATE VIEW v AS SELECT * FROM t WHERE a = {x}",
+            "COPY (SELECT * FROM t WHERE a = {x}) TO STDOUT",
+            "SET search_path = {x}; SELECT 1",
+            "SET x = 1; SET y = {x}",
+        ] {
+            assert_eq!(
+                positions(sql, &value),
+                at(ConstantPosition::Statement),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT * FROM t WHERE ts > now() - INTERVAL {x} DAY",
+            "SELECT * FROM t WHERE d = DATE {x}",
+            "SELECT TIMESTAMP {x}",
+        ] {
+            assert_eq!(
+                positions(sql, &value),
+                at(ConstantPosition::TypedLiteral),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT * FROM t WHERE a = {x}",
+            "INSERT INTO t VALUES ({x}) RETURNING id",
+            "UPDATE t SET a = {x}",
+            "DELETE FROM t WHERE a = {x}",
+            "VALUES ({x})",
+            "WITH c AS (SELECT {x}) SELECT * FROM c",
+            "EXPLAIN SELECT * FROM t WHERE a = {x}",
+            "CREATE TABLE t2 AS SELECT * FROM t WHERE a = {x}",
+            "CALL p({x})",
+            "SET x = 1; SELECT {x}",
+            "SELECT * FROM t WHERE ts > now() - {x} * INTERVAL '1 day'",
+            "SELECT CAST({x} AS date)",
+        ] {
+            assert_eq!(positions(sql, &value), none, "{sql}");
+        }
+        // A literal is a constant.
+        assert_eq!(
+            positions("SET statement_timeout = {x}", &[SlotKind::Literal]),
+            none
+        );
     }
 
     #[test]

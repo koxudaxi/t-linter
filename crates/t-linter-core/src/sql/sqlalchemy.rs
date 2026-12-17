@@ -43,6 +43,8 @@ pub(super) fn lint_rules(
             }
             // MySQL drivers expand a tuple parameter, others reject it.
             Finding::TupleLiteral(_) => None,
+            // psycopg2, PostgreSQL's default driver, writes values into the SQL.
+            Finding::ConstantPosition(..) => None,
             Finding::InClause(interpolation, operand) => {
                 (!is_sql_element(interpolation, module_context))
                     .then(|| in_clause(path, interpolation, operand))

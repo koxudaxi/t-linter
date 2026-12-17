@@ -1326,6 +1326,64 @@ tstring(t"SELECT * FROM logs_{literal_column(day)}")
 }
 
 #[test]
+fn check_psycopg_parameters_where_postgresql_takes_a_constant_are_reported() {
+    let dir = test_dir("psycopg-constant-positions");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import sql
+
+ms, tenant, name, pw, days, d = 5000, "t", "app", "pw", 7, "2024-01-01"
+conn = psycopg.connect("")
+conn.execute(t"SET statement_timeout = {ms}")
+conn.execute(t"SET LOCAL app.tenant_id = {tenant}")
+conn.execute(t"CREATE ROLE {name:i} LOGIN PASSWORD {pw}")
+conn.execute(t"SELECT * FROM t WHERE ts > CURRENT_DATE - INTERVAL {days} DAY")
+conn.execute(t"SELECT * FROM t WHERE d = DATE {d}")
+conn.execute(t"SET statement_timeout = {ms:l}")
+conn.execute(t"SELECT * FROM t WHERE ts > CURRENT_DATE - {days} * INTERVAL '1 day'")
+conn.execute(t"EXPLAIN SELECT * FROM t WHERE d = {d}")
+sql.as_string(t"SET statement_timeout = {ms}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["start_column"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap(),
+                diagnostic["severity"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        diagnostics,
+        [
+            (6, 41, "sql-parameter-not-allowed", "error"),
+            (7, 43, "sql-parameter-not-allowed", "error"),
+            (8, 53, "sql-parameter-not-allowed", "error"),
+            (9, 68, "sql-parameter-not-allowed", "error"),
+            (10, 48, "sql-parameter-not-allowed", "error"),
+        ],
+        "{stdout}"
+    );
+    let message = |at: usize| json["diagnostics"][at]["message"].as_str().unwrap();
+    assert!(message(0).contains("write the value into the SQL with ':l'"));
+    assert!(message(3).contains("{x} * INTERVAL '1 day'"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_psycopg_multi_statement_is_an_error_only_with_bound_parameters() {
     let dir = test_dir("psycopg-sql-multi-statement");
     write_file(

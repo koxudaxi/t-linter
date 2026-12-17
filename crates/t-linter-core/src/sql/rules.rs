@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use tree_sitter::Parser;
-use tstring_sql::{EnclosingToken, InOperand, ParsedSql, StaticPlaceholder};
+use tstring_sql::{ConstantPosition, EnclosingToken, InOperand, ParsedSql, StaticPlaceholder};
 use tstring_syntax::SourceSpan;
 
 use crate::lint::{DiagnosticEdit, DiagnosticEditRange, LintDiagnostic, LintSeverity};
@@ -20,6 +20,7 @@ pub(super) const RULE_INTERPOLATION_IN_NAME: &str = "sql-interpolation-in-name";
 pub(super) const RULE_INTERPOLATION_IN_QUOTES: &str = "sql-interpolation-in-quotes";
 pub(super) const RULE_MULTI_STATEMENT: &str = "sql-multi-statement";
 pub(super) const RULE_NESTED_TEMPLATE: &str = "sql-nested-template";
+pub(super) const RULE_PARAMETER_NOT_ALLOWED: &str = "sql-parameter-not-allowed";
 pub(super) const RULE_STATIC_PLACEHOLDER: &str = "sql-static-placeholder";
 pub(super) const RULE_TUPLE_PARAMETER: &str = "sql-tuple-parameter";
 
@@ -38,6 +39,9 @@ pub(super) enum Finding<'a> {
     /// `'%{x}%'` or `logs_{x}`: inside a string literal, a quoted identifier or a comment,
     /// or glued to a name.
     InToken(&'a InterpolationInfo, EnclosingToken),
+    /// `SET x = {x}` or `INTERVAL {x} DAY`, where the parse shows a bound parameter that
+    /// PostgreSQL takes only a constant in.
+    ConstantPosition(&'a InterpolationInfo, ConstantPosition),
     /// More than one statement in a template that parses.
     MultiStatement,
     /// `:id` in the template's static text, which no interpolation binds.
@@ -91,6 +95,14 @@ pub(super) fn findings<'a>(
                 .get(&interpolation.interpolation_index)
         }) {
             findings.push(Finding::InToken(interpolation, *token));
+        }
+
+        if let Some(position) = parsed.and_then(|parsed| {
+            parsed
+                .constant_positions
+                .get(&interpolation.interpolation_index)
+        }) {
+            findings.push(Finding::ConstantPosition(interpolation, *position));
         }
     }
 
