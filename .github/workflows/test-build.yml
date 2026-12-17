@@ -34,7 +34,18 @@ jobs:
 
     - name: Run Rust tests
       run: cargo test --workspace
-    
+
+  build-wheel:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+
+    # Also puts ~/.local/bin on PATH, where pip installs the t-linter script.
+    - name: Set up uv
+      uses: astral-sh/setup-uv@v7
+
     - name: Build wheel
       uses: PyO3/maturin-action@v1
       with:
