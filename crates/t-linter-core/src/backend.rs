@@ -48,9 +48,7 @@ impl TemplateBackend {
                 backend_tdom::check_template(input)
             }
             (Self::Json, None) => backend_json::check_template(input),
-            #[cfg(feature = "sql")]
-            (Self::Sql, None) => tstring_sql::check_template(input),
-            #[cfg(not(feature = "sql"))]
+            // The sql module lints SQL templates with the library that runs them.
             (Self::Sql, None) => Ok(()),
             (Self::Yaml, None) => backend_yaml::check_template(input),
             (Self::Toml, None) => backend_toml::check_template(input),
@@ -298,17 +296,5 @@ mod tests {
                 .expect("requirements")
                 .is_empty()
         );
-    }
-
-    #[test]
-    fn sql_backend_parses_templates_with_numeric_placeholders() {
-        let input = TemplateInput::from_segments(vec![
-            TemplateSegment::StaticText("SELECT * FROM users WHERE id = ".to_string()),
-            interpolation(0, "user_id"),
-        ]);
-
-        TemplateBackend::Sql
-            .check_template(&input, None)
-            .expect("sql template parses");
     }
 }

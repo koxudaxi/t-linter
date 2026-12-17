@@ -53,10 +53,6 @@ pub enum SqlDialect {
     Teradata,
 }
 
-/// The tstring backend contract calls a backend's language variant its profile; a SQL
-/// template's profile is its dialect.
-pub type SqlProfile = SqlDialect;
-
 impl SqlDialect {
     pub const ALL: [Self; 16] = [
         Self::Generic,
@@ -574,21 +570,6 @@ enum StandIn {
     Update,
     /// Nothing, for SQL text that is empty or that the statement goes on with.
     Nothing,
-}
-
-/// Checks `template` as generic SQL whose interpolations may be values, names or
-/// subqueries.
-pub fn check_template(template: &TemplateInput) -> BackendResult<()> {
-    check_template_with_profile(template, SqlProfile::default())
-}
-
-/// Checks `template` as SQL in the `profile` dialect whose interpolations may be values,
-/// names or subqueries.
-pub fn check_template_with_profile(
-    template: &TemplateInput,
-    profile: SqlProfile,
-) -> BackendResult<()> {
-    check_template_with_slots(template, profile, &[], SqlShape::Statement).map(|_| ())
 }
 
 /// Checks the SQL `template` becomes in `dialect` when each interpolation is the kind at
@@ -3017,23 +2998,27 @@ mod tests {
     }
 
     #[test]
-    fn plain_check_is_generic_sql_with_unknown_slots() {
+    fn slots_past_the_kinds_given_are_unknown() {
+        let parses = |parts: &[Part<'_>], dialect| {
+            check_template_with_slots(&template(parts), dialect, &[], SqlShape::Statement)
+                .map(|parsed| parsed.is_some())
+        };
         assert_eq!(
-            check_template(&template(&[
-                T("SELECT * FROM "),
-                S("{table}"),
-                T(" WHERE id = "),
-                S("{id}")
-            ])),
-            Ok(())
-        );
-        assert!(check_template(&template(&[T("SELECT * FROM")])).is_err());
-        assert_eq!(
-            check_template_with_profile(
-                &template(&[T("SELECT TOP 5 [id] FROM [users]")]),
-                SqlDialect::MsSql
+            parses(
+                &[
+                    T("SELECT * FROM "),
+                    S("{table}"),
+                    T(" WHERE id = "),
+                    S("{id}")
+                ],
+                SqlDialect::Generic
             ),
-            Ok(())
+            Ok(true)
+        );
+        assert!(parses(&[T("SELECT * FROM")], SqlDialect::Generic).is_err());
+        assert_eq!(
+            parses(&[T("SELECT TOP 5 [id] FROM [users]")], SqlDialect::MsSql),
+            Ok(true)
         );
     }
 
