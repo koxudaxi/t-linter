@@ -18,6 +18,12 @@ type html = Annotated[Template, "html"]
 page: html = t"<div>{content}</div>"
 ```
 
+Callee inference, and the SQL elements and tdom components that interpolations
+name, follow Python's scoping of imports. An import in a function body applies
+in that function and the functions nested in it, an import in a class body
+applies in the class body only, and a module-level import applies everywhere
+unless a function binds the same name itself, for example as a parameter.
+
 ## Supported Languages
 
 | Language | Annotation | Check | Format | Highlight | Engine |

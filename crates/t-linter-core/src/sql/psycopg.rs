@@ -46,7 +46,7 @@ pub(super) fn lint_rules(
     module_context: &ModuleContext,
     server_params: bool,
 ) -> Vec<LintDiagnostic> {
-    rules::findings(template, parsed, module_context)
+    rules::findings(template, parsed)
         .into_iter()
         .filter_map(|finding| match finding {
             Finding::Conversion(interpolation, conversion) => {

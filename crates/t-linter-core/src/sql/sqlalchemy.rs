@@ -25,7 +25,7 @@ pub(super) fn lint_rules(
     parsed: Option<&ParsedSql>,
     module_context: &ModuleContext,
 ) -> Vec<LintDiagnostic> {
-    rules::findings(template, parsed, module_context)
+    rules::findings(template, parsed)
         .into_iter()
         .filter_map(|finding| match finding {
             Finding::Conversion(interpolation, conversion) => {
@@ -46,12 +46,11 @@ pub(super) fn lint_rules(
             // psycopg2, PostgreSQL's default driver, writes values into the SQL.
             Finding::ConstantPosition(..) => None,
             Finding::InClause(interpolation, operand) => {
-                (!is_sql_element(interpolation, module_context))
-                    .then(|| in_clause(path, interpolation, operand))
+                (!is_sql_element(interpolation)).then(|| in_clause(path, interpolation, operand))
             }
             // A SQL element renders its SQL there as written.
             Finding::InToken(interpolation, token) => {
-                (!is_sql_element(interpolation, module_context))
+                (!is_sql_element(interpolation))
                     .then(|| interpolation_in_token(path, dialect, interpolation, token))
             }
             Finding::MultiStatement => Some(multi_statement(path, dialect, template)),
@@ -79,11 +78,8 @@ pub(super) fn lint_rules(
 /// subquery or list, and a Python literal binds as a value. A name, an attribute or another
 /// call may hold any element, such as the `text()` or `tstring()` clauses a statement is
 /// composed from.
-pub(super) fn slot_kind(
-    interpolation: &InterpolationInfo,
-    module_context: &ModuleContext,
-) -> SlotKind {
-    let target = match rules::resolve_expression_target(&interpolation.expression, module_context) {
+pub(super) fn slot_kind(interpolation: &InterpolationInfo) -> SlotKind {
+    let target = match rules::resolve_expression_target(interpolation) {
         Some(target) if rules::is_within(&target, "sqlalchemy") => target,
         // A nested template, such as `{t'AND ...'}`, is SQL text.
         Some(target) if target == "string.templatelib.Template" => return SlotKind::Element,
@@ -149,8 +145,8 @@ fn runs_on_sqlite3_only(dialect: SqlDialect) -> bool {
 
 /// Whether the interpolation calls into SQLAlchemy, so is a SQL element rather than a value
 /// that SQLAlchemy binds.
-fn is_sql_element(interpolation: &InterpolationInfo, module_context: &ModuleContext) -> bool {
-    rules::resolve_expression_target(&interpolation.expression, module_context)
+fn is_sql_element(interpolation: &InterpolationInfo) -> bool {
+    rules::resolve_expression_target(interpolation)
         .is_some_and(|target| rules::is_within(&target, "sqlalchemy"))
 }
 

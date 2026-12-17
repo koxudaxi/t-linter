@@ -617,14 +617,14 @@ fn lint_sql_template(
     sql_config: &SqlConfig,
 ) -> Vec<LintDiagnostic> {
     let library = crate::sql::library_for(sql_config, template);
-    let (mut diagnostics, parsed) =
-        match crate::sql::check_template(sql_config, template, library, module_context) {
-            Ok(parsed) => (Vec::new(), parsed),
-            Err(error) => (
-                backend_error_diagnostics(path, template, "sql", error),
-                None,
-            ),
-        };
+    let (mut diagnostics, parsed) = match crate::sql::check_template(sql_config, template, library)
+    {
+        Ok(parsed) => (Vec::new(), parsed),
+        Err(error) => (
+            backend_error_diagnostics(path, template, "sql", error),
+            None,
+        ),
+    };
     if let Some(library) = library {
         diagnostics.extend(library.lint_rules(
             path,
@@ -2579,7 +2579,7 @@ fn lint_tdom_component_signature(
     diagnostics: &mut Vec<LintDiagnostic>,
 ) {
     let Some(signature) =
-        resolve_component_signature(module_context, &component.start_tag.expression)
+        resolve_component_signature(module_context, template, &component.start_tag.expression)
     else {
         // Be conservative for opaque or instance-callable targets: keep syntax,
         // check, format, and highlighting support, but skip prop diagnostics.
