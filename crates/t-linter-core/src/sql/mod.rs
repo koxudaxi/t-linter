@@ -94,11 +94,11 @@ impl SqlLibrary {
         }
     }
 
-    /// What the interpolation becomes in the SQL the library sends.
-    pub fn slot_kind(self, interpolation: &InterpolationInfo) -> SlotKind {
+    /// What the interpolation becomes in the SQL the library sends in `dialect`.
+    pub fn slot_kind(self, interpolation: &InterpolationInfo, dialect: SqlDialect) -> SlotKind {
         match self {
             Self::Psycopg { server_params, .. } => psycopg::slot_kind(interpolation, server_params),
-            Self::SqlAlchemy => sqlalchemy::slot_kind(interpolation),
+            Self::SqlAlchemy => sqlalchemy::slot_kind(interpolation, dialect),
         }
     }
 
@@ -147,7 +147,7 @@ pub fn check_template(
         .filter_map(|part| match part {
             TemplatePart::Interpolation(interpolation) => {
                 Some(library.map_or(SlotKind::Unknown, |library| {
-                    library.slot_kind(interpolation)
+                    library.slot_kind(interpolation, dialect)
                 }))
             }
             TemplatePart::Static(_) => None,

@@ -138,16 +138,17 @@ struct VariableAssignment {
 }
 
 /// A psycopg pool, connection or cursor, which sends values as server parameters unless
-/// its cursors bind them client-side, as a `ClientCursor` does.
+/// its cursors bind them client-side, as a `ClientCursor` does; `server_params` is `None`
+/// when its cursors are a class t-linter does not know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PsycopgReceiverKind {
-    Pool { server_params: bool },
-    Connection { server_params: bool },
-    Cursor { server_params: bool },
+    Pool { server_params: Option<bool> },
+    Connection { server_params: Option<bool> },
+    Cursor { server_params: Option<bool> },
 }
 
 impl PsycopgReceiverKind {
-    fn with_server_params(self, server_params: bool) -> Self {
+    fn with_server_params(self, server_params: Option<bool>) -> Self {
         match self {
             Self::Pool { .. } => Self::Pool { server_params },
             Self::Connection { .. } => Self::Connection { server_params },
@@ -1739,7 +1740,9 @@ impl TemplateStringParser {
                 )?,
                 None => None,
             };
-            // The value says more than the annotation, such as a pool's cursor factory.
+            // The value says more than the annotation, such as a pool's cursor factory,
+            // also when t-linter does not know the factory's class, which leaves its
+            // receivers unread.
             let assigned = match value {
                 Some(value) => self.psycopg_receiver_kind_for_expression(
                     value,
@@ -2531,8 +2534,12 @@ impl TemplateStringParser {
         };
 
         Ok(match receiver_kind {
-            PsycopgReceiverKind::Connection { server_params }
-            | PsycopgReceiverKind::Cursor { server_params } => Some(
+            PsycopgReceiverKind::Connection {
+                server_params: Some(server_params),
+            }
+            | PsycopgReceiverKind::Cursor {
+                server_params: Some(server_params),
+            } => Some(
                 if server_params {
                     PSYCOPG_SQL
                 } else {
@@ -2540,7 +2547,7 @@ impl TemplateStringParser {
                 }
                 .template_hint(),
             ),
-            PsycopgReceiverKind::Pool { .. } => None,
+            _ => None,
         })
     }
 
@@ -2638,7 +2645,7 @@ impl TemplateStringParser {
         // `ClientCursor(conn)` or `ConnectionPool(conninfo)`.
         let made = target_of(function_node)?.and_then(|target| match target.as_str() {
             "psycopg.connect" => Some(PsycopgReceiverKind::Connection {
-                server_params: true,
+                server_params: Some(true),
             }),
             target => match target.strip_suffix(".connect").map(psycopg_receiver_class) {
                 Some(connection @ Some(PsycopgReceiverKind::Connection { .. })) => connection,
@@ -2648,7 +2655,8 @@ impl TemplateStringParser {
         });
         if let Some(kind) = made {
             // The cursors of a connection or pool are the `cursor_factory` class it is
-            // given, by default `Cursor`; a pool passes it to `connect()` in `kwargs`.
+            // given, by default, or when it is `None`, `Cursor`; a pool passes it to
+            // `connect()` in `kwargs`.
             let Some(arguments) = call_node.child_by_field_name("arguments") else {
                 return Ok(None);
             };
@@ -2664,20 +2672,17 @@ impl TemplateStringParser {
                     _ => continue,
                 };
             }
-            let Some(factory) = factory else {
+            let Some(factory) = factory.filter(|factory| factory.kind() != "none") else {
                 return Ok(Some(kind));
             };
-            return Ok(
-                match target_of(factory)?
-                    .as_deref()
-                    .and_then(psycopg_receiver_class)
-                {
-                    Some(PsycopgReceiverKind::Cursor { server_params }) => {
-                        Some(kind.with_server_params(server_params))
-                    }
-                    _ => None,
-                },
-            );
+            let server_params = match target_of(factory)?
+                .as_deref()
+                .and_then(psycopg_receiver_class)
+            {
+                Some(PsycopgReceiverKind::Cursor { server_params }) => server_params,
+                _ => None,
+            };
+            return Ok(Some(kind.with_server_params(server_params)));
         }
 
         let method = attribute_name(function_node, source)?;
@@ -2700,8 +2705,33 @@ impl TemplateStringParser {
                     name_bindings,
                 )?,
             ) {
+                // A cursor with a name is a `ServerCursor`, which binds server-side,
+                // whatever class the connection's other cursors are.
                 (Some("cursor"), Some(PsycopgReceiverKind::Connection { server_params })) => {
-                    Some(PsycopgReceiverKind::Cursor { server_params })
+                    let name = call_node
+                        .child_by_field_name("arguments")
+                        .map(|arguments| call_arguments(arguments, source))
+                        .transpose()?
+                        .into_iter()
+                        .flatten()
+                        .find(|argument| {
+                            argument.keyword == Some("name")
+                                || (argument.keyword.is_none() && argument.position == 0)
+                        });
+                    let named = match name {
+                        Some(name) if name.value.kind() != "none" => {
+                            parse_string_literal(name.value.utf8_text(source.as_bytes())?)
+                                .map(|name| !name.is_empty())
+                        }
+                        _ => Some(false),
+                    };
+                    Some(PsycopgReceiverKind::Cursor {
+                        server_params: match named {
+                            Some(true) => Some(true),
+                            Some(false) => server_params,
+                            None => server_params.filter(|server_params| *server_params),
+                        },
+                    })
                 }
                 (Some("connection"), Some(PsycopgReceiverKind::Pool { server_params })) => {
                     Some(PsycopgReceiverKind::Connection { server_params })
@@ -4693,19 +4723,19 @@ fn psycopg_receiver_class(target: &str) -> Option<PsycopgReceiverKind> {
         | "psycopg_pool.AsyncConnectionPool"
         | "psycopg_pool.NullConnectionPool"
         | "psycopg_pool.AsyncNullConnectionPool" => Some(PsycopgReceiverKind::Pool {
-            server_params: true,
+            server_params: Some(true),
         }),
         "psycopg.Connection" | "psycopg.AsyncConnection" => Some(PsycopgReceiverKind::Connection {
-            server_params: true,
+            server_params: Some(true),
         }),
         "psycopg.Cursor"
         | "psycopg.AsyncCursor"
         | "psycopg.ServerCursor"
         | "psycopg.AsyncServerCursor" => Some(PsycopgReceiverKind::Cursor {
-            server_params: true,
+            server_params: Some(true),
         }),
         "psycopg.ClientCursor" | "psycopg.AsyncClientCursor" => Some(PsycopgReceiverKind::Cursor {
-            server_params: false,
+            server_params: Some(false),
         }),
         _ => None,
     }
@@ -5530,11 +5560,11 @@ impl NameValues<'_, '_> {
                 parent.kind(),
                 "assignment" | "typed_parameter" | "typed_default_parameter"
             )
-            && let Some(optional) = scalar_annotation(&parse_type_expr(
+            && let Some(scalars) = scalar_annotation(&parse_type_expr(
                 annotation.utf8_text(self.source.as_bytes())?,
             ))
         {
-            return Ok(Some(vec![BoundValue::Scalar { optional }]));
+            return Ok(Some(vec![BoundValue::Scalar(scalars)]));
         }
         let is_target = |field| parent.child_by_field_name(field) == Some(target);
         match parent.kind() {
@@ -5558,27 +5588,35 @@ impl NameValues<'_, '_> {
     }
 }
 
-/// Whether every value `annotation` allows is a builtin scalar or `None`: `Some(true)` when
-/// `None` is one of them.
-fn scalar_annotation(annotation: &TypeExpr) -> Option<bool> {
+/// The builtin scalars `annotation` allows, when it allows no other value.
+fn scalar_annotation(annotation: &TypeExpr) -> Option<Scalars> {
     let all = |types: &[TypeExpr]| {
-        types.iter().try_fold(false, |optional, member| {
-            Some(optional | scalar_annotation(member)?)
-        })
+        types
+            .iter()
+            .try_fold(Scalars::default(), |scalars, member| {
+                Some(scalars | scalar_annotation(member)?)
+            })
     };
     match annotation {
-        TypeExpr::NoneLiteral => Some(true),
-        TypeExpr::Name(name) => matches!(
-            canonical_special_name(&name.as_string())?,
-            "bool" | "int" | "float" | "str"
-        )
-        .then_some(false),
+        TypeExpr::NoneLiteral => Some(Scalars::NONE),
+        TypeExpr::Name(name) => match canonical_special_name(&name.as_string())? {
+            "bool" | "int" | "float" => Some(Scalars::NUMBER),
+            "str" => Some(Scalars::STRING),
+            _ => None,
+        },
         TypeExpr::Union(members) => all(members),
         TypeExpr::Generic { base, args } => match canonical_special_name(&base.as_string())? {
-            "Optional" => all(args).map(|_| true),
+            "Optional" => all(args).map(|scalars| scalars | Scalars::NONE),
             "Union" => all(args),
             "Annotated" => scalar_annotation(args.first()?),
-            "Literal" => Some(args.contains(&TypeExpr::NoneLiteral)),
+            "Literal" => Some(args.iter().fold(Scalars::default(), |scalars, arg| {
+                scalars
+                    | match arg {
+                        TypeExpr::NoneLiteral => Scalars::NONE,
+                        TypeExpr::StringLiteral(_) => Scalars::STRING,
+                        _ => Scalars::NUMBER,
+                    }
+            })),
             _ => None,
         },
         _ => None,
@@ -6320,9 +6358,47 @@ pub enum BoundValue {
         expression: String,
         import_target: Option<String>,
     },
-    /// A builtin scalar the annotation declares, such as `user_id: int`; `optional` when
-    /// it also allows `None`.
-    Scalar { optional: bool },
+    /// The builtin scalars an annotation declares, such as `user_id: int`.
+    Scalar(Scalars),
+}
+
+/// The builtin scalars a Python value may be: a number (`int`, `float` or `bool`), a string,
+/// or `None`; none of them for a value of another type, such as a list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Scalars {
+    pub number: bool,
+    pub string: bool,
+    pub none: bool,
+}
+
+impl Scalars {
+    pub const NUMBER: Self = Self {
+        number: true,
+        string: false,
+        none: false,
+    };
+    pub const STRING: Self = Self {
+        number: false,
+        string: true,
+        none: false,
+    };
+    pub const NONE: Self = Self {
+        number: false,
+        string: false,
+        none: true,
+    };
+}
+
+impl std::ops::BitOr for Scalars {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self {
+            number: self.number | other.number,
+            string: self.string | other.string,
+            none: self.none | other.none,
+        }
+    }
 }
 
 impl TemplateStringInfo {
@@ -7053,17 +7129,19 @@ mod tests {
 
     #[test]
     fn scalar_annotations_allow_only_builtin_scalars_and_none() {
+        let (number, string, none) = (Scalars::NUMBER, Scalars::STRING, Scalars::NONE);
         for (annotation, scalar) in [
-            ("int", Some(false)),
-            ("builtins.str", Some(false)),
-            ("str | None", Some(true)),
-            ("Optional[int]", Some(true)),
-            ("typing.Optional[int]", Some(true)),
-            ("Union[int, str]", Some(false)),
-            ("Annotated[int, 'id']", Some(false)),
-            ("Literal['ASC', 'DESC']", Some(false)),
-            ("Literal[None, 1]", Some(true)),
-            ("None", Some(true)),
+            ("int", Some(number)),
+            ("bool", Some(number)),
+            ("builtins.str", Some(string)),
+            ("str | None", Some(string | none)),
+            ("Optional[int]", Some(number | none)),
+            ("typing.Optional[int]", Some(number | none)),
+            ("Union[int, str]", Some(number | string)),
+            ("Annotated[int, 'id']", Some(number)),
+            ("Literal['ASC', 'DESC']", Some(string)),
+            ("Literal[None, 1]", Some(none | number)),
+            ("None", Some(none)),
             ("list[int]", None),
             ("int | list[int]", None),
             ("UserId", None),

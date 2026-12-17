@@ -193,6 +193,11 @@ pub enum SlotKind {
     Value,
     /// A literal written into the SQL, such as a number or a quoted string.
     Literal,
+    /// A number, a string, or either, that the driver binds as a parameter or writes into
+    /// the SQL as a literal.
+    ValueOrNumber,
+    ValueOrString,
+    ValueOrLiteral,
     /// A name, such as a table or a column.
     Identifier,
     /// SQL text of any shape, such as a whole clause.
@@ -218,6 +223,9 @@ impl SlotKind {
         match self {
             Self::Value => &[StandIn::Parameter],
             Self::Literal => &[StandIn::Number, StandIn::String],
+            Self::ValueOrNumber => &[StandIn::Parameter, StandIn::Number],
+            Self::ValueOrString => &[StandIn::Parameter, StandIn::String],
+            Self::ValueOrLiteral => &[StandIn::Parameter, StandIn::Number, StandIn::String],
             Self::Identifier | Self::Fragment => &[StandIn::Name],
             Self::Call => &[StandIn::Call],
             Self::Element => &[
@@ -1200,7 +1208,10 @@ impl<'a> RenderedSql<'a> {
             && source == slot.source()
         {
             match slot.kind {
-                SlotKind::Value => message.push_str(", which is passed as a value"),
+                SlotKind::Value
+                | SlotKind::ValueOrNumber
+                | SlotKind::ValueOrString
+                | SlotKind::ValueOrLiteral => message.push_str(", which is passed as a value"),
                 SlotKind::Literal => message.push_str(", which is passed as a literal"),
                 SlotKind::Identifier => message.push_str(", which is passed as an identifier"),
                 SlotKind::Fragment | SlotKind::Call | SlotKind::Element | SlotKind::Unknown => {}

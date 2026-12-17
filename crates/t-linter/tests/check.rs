@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -955,6 +956,77 @@ def server(cur: Cursor, ms: int):
             (21, "sql-multi-statement"),
             (23, "sql-parameter-not-allowed"),
         ],
+        "{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+/// A connection's cursors are its `cursor_factory` class, `Cursor` when it is `None`, so
+/// one whose factory t-linter does not know is no receiver, whatever its annotation says;
+/// a cursor with a name is a `ServerCursor`, which binds server-side.
+#[test]
+fn check_psycopg_cursor_factories_and_named_cursors() {
+    let dir = test_dir("psycopg-cursor-factories");
+    write_file(
+        &dir.join("query.py"),
+        r#"import psycopg
+from psycopg import ClientCursor, Connection
+from psycopg_pool import ConnectionPool
+
+from app import CustomCursor, make
+
+
+def factories(ms: int, name: str):
+    custom: Connection = psycopg.connect(cursor_factory=CustomCursor)
+    custom.execute(t"SET statement_timeout = {ms!r}")
+    pool: ConnectionPool = ConnectionPool("", kwargs={"cursor_factory": CustomCursor})
+    with pool.connection() as conn:
+        conn.execute(t"SET statement_timeout = {ms!r}")
+    made: Connection = make()
+    made.execute(t"SET statement_timeout = {ms!r}")
+    default = psycopg.connect(cursor_factory=None)
+    default.execute(t"SET statement_timeout = {ms!r}")
+    with ConnectionPool("", kwargs={"cursor_factory": None}).connection() as conn:
+        conn.execute(t"SET statement_timeout = {ms!r}")
+    client = psycopg.connect(cursor_factory=ClientCursor)
+    client.cursor().execute(t"SET statement_timeout = {ms!r}")
+    client.cursor("").execute(t"SET statement_timeout = {ms!r}")
+    client.cursor("report").execute(t"SET statement_timeout = {ms!r}")
+    client.cursor(name="report").execute(t"SET statement_timeout = {ms!r}")
+    client.cursor(name).execute(t"SET statement_timeout = {ms!r}")
+    default.cursor(name).execute(t"SET statement_timeout = {ms!r}")
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    // Each template reports its conversion where it is psycopg's, and its parameter where
+    // psycopg binds it server-side.
+    let mut lines = BTreeMap::<u64, Vec<&str>>::new();
+    for diagnostic in json["diagnostics"].as_array().unwrap() {
+        lines
+            .entry(diagnostic["start_line"].as_u64().unwrap())
+            .or_default()
+            .push(diagnostic["rule"].as_str().unwrap());
+    }
+    let server = vec!["sql-conversion-unsupported", "sql-parameter-not-allowed"];
+    let client = vec!["sql-conversion-unsupported"];
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        lines,
+        BTreeMap::from([
+            (15, server.clone()),
+            (17, server.clone()),
+            (19, server.clone()),
+            (21, client.clone()),
+            (22, client),
+            (23, server.clone()),
+            (24, server.clone()),
+            (26, server),
+        ]),
         "{stdout}"
     );
 
@@ -2782,12 +2854,16 @@ tstring(t"SELECT * FROM users WHERE id = {user_id} {- -1}")
     let _ = fs::remove_dir_all(dir);
 }
 
-/// A name the module binds only to Python values is a parameter, and one that may be
-/// `None` may also be `NULL`; a name bound to SQL text, or to values the module does not
-/// show, may be any element.
+/// A name the module binds only to Python values is a parameter, which sqlite3 binds, and
+/// one that may be `None` may also be `NULL`; a name bound to SQL text, or to values the
+/// module does not show, may be any element.
 #[test]
 fn check_sqlalchemy_names_bound_to_values_are_parameters() {
     let dir = test_dir("sqlalchemy-bound-values");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"sqlite\"\n",
+    );
     write_file(
         &dir.join("query.py"),
         r#"from typing import Literal
@@ -2937,6 +3013,55 @@ local = tstring(t"SELECT * FROM users WHERE id IN {text('(1, 2)')}")
     assert_eq!(lines, [7, 14], "{stdout}");
 
     let _ = fs::remove_dir_all(dir);
+}
+
+/// sqlite3 binds a value as a parameter, while drivers of other databases, such as
+/// psycopg2 and PyMySQL, may write it into the SQL as a literal of its type: a number
+/// for an int, which `WHERE id {n}` still rejects.
+#[test]
+fn check_sqlalchemy_values_parse_as_literals_outside_sqlite() {
+    for (dialect, lines) in [
+        ("sqlite", &[6, 7, 8, 9][..]),
+        ("postgresql", &[7, 8, 9]),
+        ("mysql", &[8, 9]),
+    ] {
+        let dir = test_dir("sqlalchemy-value-literals");
+        write_file(
+            &dir.join("pyproject.toml"),
+            &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+        );
+        write_file(
+            &dir.join("query.py"),
+            r#"from sqlalchemy import tstring
+
+n = 5
+label = "name"
+
+tstring(t"SELECT CAST('abc' AS VARCHAR({n}))")
+tstring(t"SELECT id AS {label} FROM users")
+tstring(t"SELECT id FROM users LIMT {n}")
+tstring(t"SELECT id FROM users WHERE id {n}")
+"#,
+        );
+
+        let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let reported = json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|diagnostic| {
+                assert_eq!(diagnostic["rule"], "embedded-parse-error");
+                diagnostic["start_line"].as_u64().unwrap()
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(reported, lines, "{dialect}\n{stdout}");
+
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 #[test]
