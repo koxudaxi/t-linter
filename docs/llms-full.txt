@@ -1520,6 +1520,11 @@ component-missing-prop = "warning"
 "tests/**" = ["component-unexpected-prop"]
 ```
 
+A `pyproject.toml` that t-linter cannot read, such as one with an unknown SQL
+dialect, is an error: the CLI prints the reason and exits with code `2`, and the
+LSP shows the reason and publishes no diagnostics for the project's files until
+it is fixed.
+
 ### Supported Keys
 
 | Key | Description |
@@ -1763,14 +1768,15 @@ interpolation parses as what psycopg makes of it:
 | Interpolation | psycopg sends | Parses where SQL takes |
 |---------------|---------------|------------------------|
 | `{value}`, `{value:s}`, `{value:b}`, `{value:t}` | a bound parameter | a value |
-| `{value:l}` | a literal written into the SQL | a number or a string, such as `varchar({length:l})` |
+| `{value:l}`, or any of the above in a template passed to `sql.as_string()` or `sql.as_bytes()` | a literal written into the SQL | a number or a string, such as `varchar({length:l})` |
 | `{name:i}` | a quoted identifier | a name |
 | `{fragment:q}` | SQL text | anything: a template with a `:q` interpolation reports no parse error |
 
 So `conn.execute(t"SELECT * FROM {table:i}")` is valid, while
 `conn.execute(t"SELECT * FROM {table}")` reports an `embedded-parse-error` on
 `{table}`: psycopg sends `{table}` as a parameter, which PostgreSQL rejects as a
-table name.
+table name. `sql.as_string(t"CREATE TABLE users (name varchar({length}))")` is
+valid, because `as_string()` writes `{length}` as a literal.
 
 psycopg-specific t-string checks are opt-in because the rules describe psycopg semantics, not SQL in general.
 
@@ -1791,7 +1797,7 @@ When enabled, psycopg templates report:
 | `sql-dict-needs-json-wrapper` | error | a dict literal, which psycopg does not adapt. The fix wraps it in `Json(...)` with the name the module imports from `psycopg.types.json`, or through a module it imports on that path, such as `psycopg.types.json.Json(...)` after `import psycopg`; it is not offered when the module imports neither. |
 | `sql-tuple-parameter` | warning | a tuple literal, which psycopg sends as a composite value: a list is an array. No fix: a composite, point or range target takes the tuple. |
 | `sql-in-clause` | warning | `IN ({ids})`, which runs when `ids` is a scalar and fails when it is a list; for a list use `= ANY({ids})`. Reported where the SQL parses with `{ids}` as the only item of an `IN` or `NOT IN` list, so not for `position('a' IN ({s}))`. No fix: the right one depends on the value. `IN {ids}` is an `embedded-parse-error`, because PostgreSQL rejects a parameter there. |
-| `sql-multi-statement` | warning | more than one statement, which psycopg cannot prepare. |
+| `sql-multi-statement` | error | more than one statement in a query with bound parameters, which PostgreSQL rejects. A query without them runs every statement, because psycopg sends it with the simple query protocol; `sql.as_string()` and `sql.as_bytes()` run nothing. |
 
 For catalog-backed parameter narrowing, configure a PostgreSQL connection and
 prepare the offline cache:
