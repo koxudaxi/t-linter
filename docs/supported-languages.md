@@ -136,6 +136,20 @@ error. The `postgresql` dialect also takes `DO` blocks, such as
 `DO $$ ... $$` and `DO LANGUAGE plpgsql $$ ... $$`; an interpolation in the
 block is inside its string.
 
+Each dialect's syntax is that of the `sqlparser` crate, which lacks parts of
+some databases' grammars. With `dialect = "sqlite"`, SQL that `sqlparser`
+rejects is also parsed with SQLite's own grammar (the `sqlite3-parser` crate),
+and is valid when SQLite takes it, with every interpolation as one of the tokens
+it may become: so `PRAGMA journal_mode=WAL`, `PRAGMA cache_size=-64000`,
+`PRAGMA table_info(users)`, `CREATE TRIGGER IF NOT EXISTS ...`, fts5's
+`UNINDEXED` and a column named `interval` are valid. A SQLAlchemy clause is
+judged after the query it continues, such as `WHERE ...` after
+`SELECT ... FROM ...`; a bare list of expressions, `ORDER BY` items or `FROM`
+items is not. Errors in SQL that SQLite also rejects are still `sqlparser`'s.
+SQL that only SQLite's grammar takes reports no `sql-in-clause` or
+`sql-static-placeholder` findings, which come from `sqlparser`'s parse. Other
+dialects use `sqlparser` alone.
+
 Without a library, t-linter does not know whether an interpolation is a
 parameter, a literal, a name or a parenthesized subquery, so it accepts any of
 them wherever SQL takes one: `SELECT * FROM {table}`, `WHERE id = {user_id}`,
