@@ -3,6 +3,9 @@
 
 use std::path::Path;
 
+use tree_sitter::Parser;
+use tstring_sql::{InOperand, ParsedSql};
+
 use crate::lint::{DiagnosticEdit, DiagnosticEditRange, LintDiagnostic, LintSeverity};
 use crate::parser::{InterpolationInfo, ModuleContext};
 use crate::{TemplatePart, TemplateStringInfo};
@@ -26,20 +29,21 @@ pub(super) enum Finding<'a> {
     ExpressionTarget(&'a InterpolationInfo, String),
     DictLiteral(&'a InterpolationInfo),
     TupleLiteral(&'a InterpolationInfo),
-    /// `IN ({x})`, which is parenthesized, or `IN {x}`.
-    InClause(&'a InterpolationInfo, bool),
+    /// `IN ({x})` or `IN {x}`, where the parse shows an `IN` predicate.
+    InClause(&'a InterpolationInfo, InOperand),
     /// More than one statement in a template that parses.
     MultiStatement,
 }
 
+/// `parsed` is `None` when the SQL did not parse.
 pub(super) fn findings<'a>(
     template: &'a TemplateStringInfo,
-    statement_count: Option<usize>,
+    parsed: Option<&ParsedSql>,
     module_context: &ModuleContext,
 ) -> Vec<Finding<'a>> {
     let mut findings = Vec::new();
 
-    for (index, part) in template.parts.iter().enumerate() {
+    for part in &template.parts {
         let TemplatePart::Interpolation(interpolation) = part else {
             continue;
         };
@@ -57,20 +61,23 @@ pub(super) fn findings<'a>(
             findings.push(Finding::ExpressionTarget(interpolation, target));
         }
 
-        if is_dict_literal(&interpolation.expression) {
-            findings.push(Finding::DictLiteral(interpolation));
+        // A set is not a dict: JSON cannot encode it, so the dict fixes would fail.
+        match display_kind(&interpolation.expression) {
+            Some("dictionary" | "dictionary_comprehension") => {
+                findings.push(Finding::DictLiteral(interpolation));
+            }
+            Some("tuple") => findings.push(Finding::TupleLiteral(interpolation)),
+            _ => {}
         }
 
-        if is_tuple_literal(&interpolation.expression) {
-            findings.push(Finding::TupleLiteral(interpolation));
-        }
-
-        if let Some(parenthesized) = in_clause_form(&template.parts, index) {
-            findings.push(Finding::InClause(interpolation, parenthesized));
+        if let Some(operand) =
+            parsed.and_then(|parsed| parsed.in_operands.get(&interpolation.interpolation_index))
+        {
+            findings.push(Finding::InClause(interpolation, *operand));
         }
     }
 
-    if statement_count.is_some_and(|count| count > 1) {
+    if parsed.is_some_and(|parsed| parsed.statement_count > 1) {
         findings.push(Finding::MultiStatement);
     }
 
@@ -149,57 +156,26 @@ fn is_nested_template_literal(expression: &str) -> bool {
     false
 }
 
-fn is_dict_literal(expression: &str) -> bool {
+/// The kind Python's grammar gives the expression when it is a display or comprehension in
+/// braces or parentheses, such as `dictionary`, `set` or `tuple`.
+fn display_kind(expression: &str) -> Option<&'static str> {
     let expression = expression.trim();
-    expression.starts_with('{') && expression.ends_with('}')
-}
-
-fn is_tuple_literal(expression: &str) -> bool {
-    let expression = expression.trim();
-    expression.starts_with('(') && expression.ends_with(')') && expression.contains(',')
-}
-
-/// `Some(true)` for `IN ({x})` and `Some(false)` for `IN {x}`, from the static parts
-/// around the interpolation.
-fn in_clause_form(parts: &[TemplatePart], interpolation_index: usize) -> Option<bool> {
-    let previous = static_text(parts[..interpolation_index].iter().rev())?;
-    let next = static_text(parts[interpolation_index + 1..].iter()).unwrap_or_default();
-    if static_ends_with_in_open_paren(previous) && next.trim_start().starts_with(')') {
-        return Some(true);
+    if !expression.starts_with(['{', '(']) {
+        return None;
     }
-    static_ends_with_in(previous).then_some(false)
-}
-
-fn static_text<'a>(mut parts: impl Iterator<Item = &'a TemplatePart>) -> Option<&'a str> {
-    parts.find_map(|part| match part {
-        TemplatePart::Static(part) => Some(part.text.as_str()),
-        TemplatePart::Interpolation(_) => None,
-    })
-}
-
-fn static_ends_with_in_open_paren(text: &str) -> bool {
-    let trimmed = text.trim_end();
-    let Some(before_paren) = trimmed.strip_suffix('(').map(str::trim_end) else {
-        return false;
-    };
-    static_ends_with_in(before_paren)
-}
-
-fn static_ends_with_in(text: &str) -> bool {
-    let trimmed = text.trim_end();
-    let mut end = trimmed.len();
-    while end > 0 && is_identifier_byte(trimmed.as_bytes()[end - 1]) {
-        end -= 1;
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(expression, None)?;
+    let statement = tree.root_node().named_child(0)?;
+    let mut node = statement.named_child(0)?;
+    // Grouping parentheses do not change the value, as in `((1, 2))`.
+    while node.kind() == "parenthesized_expression" && node.named_child_count() == 1 {
+        node = node.named_child(0)?;
     }
-    let word = &trimmed[end..];
-    if !word.eq_ignore_ascii_case("in") {
-        return false;
-    }
-    end == 0 || !is_identifier_byte(trimmed.as_bytes()[end - 1])
-}
-
-fn is_identifier_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
+    (statement.kind() == "expression_statement" && statement.named_child_count() == 1)
+        .then_some(node.kind())
 }
 
 /// A diagnostic on the interpolation; the library sets its `source_of_truth`.
@@ -331,16 +307,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_in_clause_context() {
-        assert!(static_ends_with_in_open_paren("WHERE id IN ("));
-        assert!(static_ends_with_in("WHERE id in "));
-        assert!(!static_ends_with_in("WHERE pin "));
-    }
-
-    #[test]
-    fn classifies_static_literals() {
-        assert!(is_dict_literal("{'a': 1}"));
-        assert!(is_tuple_literal("(1, 2)"));
-        assert!(!is_tuple_literal("(value)"));
+    fn classifies_displays_by_their_grammar() {
+        for (expression, kind) in [
+            ("{'a': 1}", Some("dictionary")),
+            ("{}", Some("dictionary")),
+            (" {**base, 'a': 1} ", Some("dictionary")),
+            ("{key: 1 for key in keys}", Some("dictionary_comprehension")),
+            ("{1, 2}", Some("set")),
+            ("{key for key in keys}", Some("set_comprehension")),
+            ("{'a': 1} | extra", Some("binary_operator")),
+            ("(1, 2)", Some("tuple")),
+            ("((1, 2))", Some("tuple")),
+            ("(value)", Some("identifier")),
+            ("(f(a, b))", Some("call")),
+            ("[1, 2]", None),
+            ("value", None),
+        ] {
+            assert_eq!(display_kind(expression), kind, "{expression}");
+        }
     }
 }

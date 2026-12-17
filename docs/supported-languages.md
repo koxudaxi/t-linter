@@ -166,7 +166,7 @@ When enabled, psycopg templates report:
 | `sql-composable-spec-mismatch` | error | a `psycopg.sql` object or nested t-string without the format spec it needs, such as `{sql.Identifier('users')}`. The fix writes the spec. |
 | `sql-dict-needs-json-wrapper` | error | a dict literal, which psycopg does not adapt. The fix wraps it in `Json(...)` with the name the module imports from `psycopg.types.json`, or through a module it imports on that path, such as `psycopg.types.json.Json(...)` after `import psycopg`; it is not offered when the module imports neither. |
 | `sql-tuple-parameter` | warning | a tuple literal, which psycopg sends as a composite value: a list is an array. No fix: a composite, point or range target takes the tuple. |
-| `sql-in-clause` | warning | `IN ({ids})`, which runs when `ids` is a scalar and fails when it is a list; for a list use `= ANY({ids})`. No fix: the right one depends on the value. `IN {ids}` is an `embedded-parse-error`, because PostgreSQL rejects a parameter there. |
+| `sql-in-clause` | warning | `IN ({ids})`, which runs when `ids` is a scalar and fails when it is a list; for a list use `= ANY({ids})`. Reported where the SQL parses with `{ids}` as the only item of an `IN` or `NOT IN` list, so not for `position('a' IN ({s}))`. No fix: the right one depends on the value. `IN {ids}` is an `embedded-parse-error`, because PostgreSQL rejects a parameter there. |
 | `sql-multi-statement` | warning | more than one statement, which psycopg cannot prepare. |
 
 For catalog-backed parameter narrowing, configure a PostgreSQL connection and
@@ -235,12 +235,12 @@ SQLAlchemy templates report:
 | `sql-format-spec-unknown` | warning | any format spec, which SQLAlchemy ignores. `{table:i}` does not make a name; interpolate a SQL element such as `column()`, `table()` or `literal_column()`. |
 | `sql-nested-template` | error | a raw nested t-string such as `{t'id = 1'}`, which SQLAlchemy binds as a value the driver rejects. When the template is passed to `tstring(...)` directly, the fix wraps the nested t-string in the same call. |
 | `sql-dict-needs-json-wrapper` | error | a dict literal. The fix writes `literal(..., JSON)` with the names the module imports from `sqlalchemy`, or as attributes of the imported `sqlalchemy` module; it is not offered when the module imports neither. |
-| `sql-in-clause` | warning | `IN ({ids})`, which fails when `ids` is a list, or `IN {ids}`, which runs only when `ids` is a SQL element that renders its own parentheses, such as `select(...)` or `bindparam('ids', ids, expanding=True)`; reported where `{ids}` is not a call into `sqlalchemy`. No fix: the right one depends on the value. |
+| `sql-in-clause` | warning | `IN ({ids})`, which fails when `ids` is a list, or `IN {ids}`, which runs only when `ids` is a SQL element that renders its own parentheses, such as `select(...)` or `bindparam('ids', ids, expanding=True)`; reported where the SQL parses with `{ids}` as the only item or the whole right side of an `IN` or `NOT IN` predicate, so not for `position('a' IN {s})`, and `{ids}` is not a call into `sqlalchemy`. No fix: the right one depends on the value. |
 | `sql-multi-statement` | error | more than one statement: SQLAlchemy executes one at a time. |
 
-Tuples are not reported, because MySQL drivers expand a tuple
-parameter and other drivers reject it. SQLAlchemy templates get no
-interpolation type checks and no SQL catalog cache.
+Tuple and set literals are not reported: SQLAlchemy binds them as
+they are, and whether that works depends on the driver. SQLAlchemy
+templates get no interpolation type checks and no SQL catalog cache.
 
 ## HTML Notes
 

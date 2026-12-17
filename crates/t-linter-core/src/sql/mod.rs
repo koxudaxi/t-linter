@@ -5,7 +5,7 @@ mod sqlalchemy;
 
 use std::path::Path;
 
-use tstring_sql::{SlotKind, SqlDialect, SqlShape};
+use tstring_sql::{ParsedSql, SlotKind, SqlDialect, SqlShape};
 use tstring_syntax::{BackendResult, InterpolationTypeRequirement};
 
 use self::catalog::{CachedSqlCatalog, SqlCatalogQuery};
@@ -53,19 +53,17 @@ impl SqlLibrary {
         }
     }
 
-    /// `statement_count` is `None` when the SQL did not parse.
+    /// `parsed` is `None` when the SQL did not parse.
     pub fn lint_rules(
         self,
         path: &Path,
         template: &TemplateStringInfo,
-        statement_count: Option<usize>,
+        parsed: Option<&ParsedSql>,
         module_context: &ModuleContext,
     ) -> Vec<LintDiagnostic> {
         match self {
-            Self::Psycopg => psycopg::lint_rules(path, template, statement_count, module_context),
-            Self::SqlAlchemy => {
-                sqlalchemy::lint_rules(path, template, statement_count, module_context)
-            }
+            Self::Psycopg => psycopg::lint_rules(path, template, parsed, module_context),
+            Self::SqlAlchemy => sqlalchemy::lint_rules(path, template, parsed, module_context),
         }
     }
 
@@ -105,7 +103,7 @@ impl SqlLibrary {
     }
 }
 
-/// Checks the SQL the template becomes and returns its statement count, `None` when a
+/// Checks the SQL the template becomes and returns what its parse shows, `None` when a
 /// fragment interpolation hides the statement's shape. A library decides what each
 /// interpolation becomes; without one, every interpolation may be a value or a name.
 pub fn check_template(
@@ -113,7 +111,7 @@ pub fn check_template(
     template: &TemplateStringInfo,
     library: Option<SqlLibrary>,
     module_context: &ModuleContext,
-) -> BackendResult<Option<usize>> {
+) -> BackendResult<Option<ParsedSql>> {
     let dialect = library
         .and_then(SqlLibrary::dialect)
         .or_else(|| config.dialect.as_deref().and_then(|name| name.parse().ok()))

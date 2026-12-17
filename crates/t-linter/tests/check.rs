@@ -922,9 +922,12 @@ fn check_fix_applies_psycopg_edits_only_to_code_that_always_fails() {
     let unchanged = r#"in_scalar: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN ({user_id}) AND active"
 not_in: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id NOT IN ({user_id})"
 tuple_param: Annotated[Template, "sql"] = t"INSERT INTO places (location) VALUES ({(1, 2)})"
+tuple_grouped: Annotated[Template, "sql"] = t"INSERT INTO places (location) VALUES ({((1, 2))})"
 in_value: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN {ids} AND active"
 in_value_at_end: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN {ids}"
 position: Annotated[Template, "sql"] = t"SELECT position('a' IN {name})"
+position_parenthesized: Annotated[Template, "sql"] = t"SELECT position('a' IN ({name}))"
+set_param: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id = ANY({ {1, 2} })"
 "#;
     let header = r#"from typing import Annotated
 from string.templatelib import Template
@@ -978,8 +981,9 @@ dict_param: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE data = { pg
             (11, "sql-in-clause", "warning", 0),
             (12, "sql-in-clause", "warning", 0),
             (13, "sql-tuple-parameter", "warning", 0),
-            (14, "embedded-parse-error", "error", 0),
+            (14, "sql-tuple-parameter", "warning", 0),
             (15, "embedded-parse-error", "error", 0),
+            (16, "embedded-parse-error", "error", 0),
         ],
         "{stdout}"
     );
@@ -1319,6 +1323,7 @@ tstring(t"SELECT * FROM users WHERE id IN ({ids})")
 tstring(t"SELECT * FROM users WHERE id IN {ids}")
 tstring(t"SELECT * FROM users WHERE id IN ({sorted(ids)})")
 tstring(t"SELECT 1; SELECT 2")
+tstring(t"SELECT * FROM users WHERE id NOT IN {ids} AND active")
 "#,
     );
 
@@ -1367,6 +1372,7 @@ tstring(t"SELECT 1; SELECT 2")
             (12, "sql-in-clause", "warning", 0),
             (13, "sql-in-clause", "warning", 0),
             (14, "sql-multi-statement", "error", 0),
+            (15, "sql-in-clause", "warning", 0),
         ],
         "{stdout}"
     );
@@ -1375,6 +1381,63 @@ tstring(t"SELECT 1; SELECT 2")
     assert!(message(8).contains("remove ':>10'"));
     assert!(message(11).contains("'IN ({x})' fails for a list"));
     assert!(message(12).contains("runs only when x is a SQL element"));
+    assert!(message(15).contains("runs only when x is a SQL element"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sqlalchemy_in_clause_follows_the_parse_in_every_dialect() {
+    let dir = test_dir("sqlalchemy-in-dialects");
+    write_file(
+        &dir.join("query.py"),
+        r#"from sqlalchemy import tstring
+
+ids = [1, 2]
+name = "users"
+
+tstring(t"SELECT * FROM users WHERE id IN {ids}")
+tstring(t"SELECT * FROM users WHERE id IN ({ids})")
+tstring(t"SELECT position('a' IN {name}), position('a' IN ({name}))")
+"#,
+    );
+
+    // After IN, a name parses as a table in the generic and SQLite dialects and as a list
+    // without parentheses in ClickHouse; the other dialects take a subquery there.
+    for dialect in ["generic", "sqlite", "postgresql", "mysql", "clickhouse"] {
+        write_file(
+            &dir.join("pyproject.toml"),
+            &format!("[tool.t-linter.sql]\ndialect = \"{dialect}\"\n"),
+        );
+        let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let diagnostics = json["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|diagnostic| {
+                (
+                    diagnostic["start_line"].as_u64().unwrap(),
+                    diagnostic["rule"].as_str().unwrap(),
+                    diagnostic["message"].as_str().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(diagnostics.len(), 2, "{dialect}: {stdout}");
+        assert_eq!(diagnostics[0].0, 6, "{dialect}: {stdout}");
+        assert_eq!(diagnostics[0].1, "sql-in-clause");
+        assert!(
+            diagnostics[0]
+                .2
+                .contains("runs only when x is a SQL element")
+        );
+        assert_eq!(diagnostics[1].0, 7, "{dialect}: {stdout}");
+        assert_eq!(diagnostics[1].1, "sql-in-clause");
+        assert!(diagnostics[1].2.contains("'IN ({x})' fails for a list"));
+    }
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -1477,6 +1540,8 @@ tstring(t"SELECT * FROM {table('users')} WHERE data = {literal(data, JSON)}")
 tstring(t"SELECT * FROM users WHERE {tstring(t'id = {user_id}')}")
 tstring(t"SELECT * FROM users WHERE (id, name) = {(1, 'a')}")
 tstring(t"SELECT 1 {text('UNION ALL')} SELECT 2")
+tstring(t"SELECT position('a' IN {User.name}), position('a' IN ({User.name}))")
+tstring(t"SELECT * FROM users WHERE id = ANY({ {1, 2} })")
 "#,
     );
 
@@ -1485,7 +1550,7 @@ tstring(t"SELECT 1 {text('UNION ALL')} SELECT 2")
     let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(json["summary"]["templates_scanned"], 10);
+    assert_eq!(json["summary"]["templates_scanned"], 12);
     assert_eq!(json["summary"]["diagnostics"], 0, "{stdout}");
 
     let _ = fs::remove_dir_all(dir);

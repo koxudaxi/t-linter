@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
-use tstring_sql::SlotKind;
+use tstring_sql::{InOperand, ParsedSql, SlotKind};
 use tstring_syntax::InterpolationTypeRequirement;
 
 use super::catalog::{CachedSqlCatalog, SqlCatalogQuery};
@@ -41,10 +41,10 @@ struct TypeMapEntry {
 pub(super) fn lint_rules(
     path: &Path,
     template: &TemplateStringInfo,
-    statement_count: Option<usize>,
+    parsed: Option<&ParsedSql>,
     module_context: &ModuleContext,
 ) -> Vec<LintDiagnostic> {
-    rules::findings(template, statement_count, module_context)
+    rules::findings(template, parsed, module_context)
         .into_iter()
         .filter_map(|finding| match finding {
             Finding::Conversion(interpolation, conversion) => {
@@ -63,7 +63,7 @@ pub(super) fn lint_rules(
                 is_plain_parameter(interpolation).then(|| tuple_parameter(path, interpolation))
             }
             // PostgreSQL rejects `IN {x}` for any parameter, which the SQL parse reports.
-            Finding::InClause(interpolation, parenthesized) => (parenthesized
+            Finding::InClause(interpolation, operand) => (operand == InOperand::ListItem
                 && is_plain_parameter(interpolation))
             .then(|| in_clause(path, interpolation)),
             Finding::MultiStatement => Some(multi_statement(path, template)),
