@@ -65,7 +65,7 @@ pub(super) fn findings<'a>(
         }
 
         // A set is not a dict: JSON cannot encode it, so the dict fixes would fail.
-        match display_kind(&interpolation.expression) {
+        match expression_kind(&interpolation.expression) {
             Some("dictionary" | "dictionary_comprehension") => {
                 findings.push(Finding::DictLiteral(interpolation));
             }
@@ -177,18 +177,14 @@ fn is_nested_template_literal(expression: &str) -> bool {
     false
 }
 
-/// The kind Python's grammar gives the expression when it is a display or comprehension in
-/// braces or parentheses, such as `dictionary`, `set` or `tuple`.
-fn display_kind(expression: &str) -> Option<&'static str> {
-    let expression = expression.trim();
-    if !expression.starts_with(['{', '(']) {
-        return None;
-    }
+/// The kind Python's grammar gives the expression inside any grouping parentheses, such as
+/// `dictionary`, `tuple`, `integer` or `identifier`.
+pub(super) fn expression_kind(expression: &str) -> Option<&'static str> {
     let mut parser = Parser::new();
     parser
         .set_language(&tree_sitter_python::LANGUAGE.into())
         .ok()?;
-    let tree = parser.parse(expression, None)?;
+    let tree = parser.parse(expression.trim(), None)?;
     let statement = tree.root_node().named_child(0)?;
     let mut node = statement.named_child(0)?;
     // Grouping parentheses do not change the value, as in `((1, 2))`.
@@ -341,10 +337,11 @@ mod tests {
             ("((1, 2))", Some("tuple")),
             ("(value)", Some("identifier")),
             ("(f(a, b))", Some("call")),
-            ("[1, 2]", None),
-            ("value", None),
+            ("[1, 2]", Some("list")),
+            ("value", Some("identifier")),
+            ("-1", Some("unary_operator")),
         ] {
-            assert_eq!(display_kind(expression), kind, "{expression}");
+            assert_eq!(expression_kind(expression), kind, "{expression}");
         }
     }
 }

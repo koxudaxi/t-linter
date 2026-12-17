@@ -1,4 +1,4 @@
-# expect: sql-composable-spec-mismatch:error
+# expect: sql-composable-spec-mismatch:error, embedded-parse-error:error
 # runtime: raises
 from typing import Annotated
 from string.templatelib import Template

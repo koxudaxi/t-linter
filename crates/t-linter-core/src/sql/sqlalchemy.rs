@@ -60,17 +60,68 @@ pub(super) fn lint_rules(
         .collect()
 }
 
-/// A SQL element may render as any SQL; any other interpolation is a value, or an element
-/// that renders as a name, such as a mapped attribute.
+/// An element made from SQL text renders as that text and a `func` call as a call; any
+/// other SQLAlchemy element renders as one value, name, `FROM` item, or parenthesized
+/// subquery or list, and a Python literal binds as a value. A name, an attribute or another
+/// call may hold any element, such as the `text()` or `tstring()` clauses a statement is
+/// composed from.
 pub(super) fn slot_kind(
     interpolation: &InterpolationInfo,
     module_context: &ModuleContext,
 ) -> SlotKind {
-    if is_sql_element(interpolation, module_context) {
+    let target = match rules::resolve_expression_target(&interpolation.expression, module_context) {
+        Some(target) if rules::is_within(&target, "sqlalchemy") => target,
+        // Another call, or a nested template such as `{t'AND ...'}`.
+        Some(_) => return SlotKind::Element,
+        None if is_python_literal(&interpolation.expression) => return SlotKind::Unknown,
+        None => return SlotKind::Element,
+    };
+    let (module, name) = target.rsplit_once('.').unwrap_or_default();
+    if matches!(
+        module,
+        "sqlalchemy" | "sqlalchemy.sql" | "sqlalchemy.sql.expression" | "sqlalchemy.sql.elements"
+    ) && matches!(
+        name,
+        "text" | "TextClause" | "tstring" | "TString" | "literal_column"
+    ) {
         SlotKind::Fragment
+    } else if [
+        "sqlalchemy.func",
+        "sqlalchemy.sql.func",
+        "sqlalchemy.sql.expression.func",
+        "sqlalchemy.sql.functions",
+    ]
+    .iter()
+    .any(|module| rules::is_within(&target, module))
+    {
+        SlotKind::Call
     } else {
         SlotKind::Unknown
     }
+}
+
+/// Whether the expression is a Python literal, which SQLAlchemy binds as a value: a signed
+/// number, a string, a display or comprehension, `True`, `False` or `None`.
+fn is_python_literal(expression: &str) -> bool {
+    matches!(
+        rules::expression_kind(expression.trim().trim_start_matches(['-', '+'])),
+        Some(
+            "integer"
+                | "float"
+                | "string"
+                | "concatenated_string"
+                | "list"
+                | "list_comprehension"
+                | "dictionary"
+                | "dictionary_comprehension"
+                | "set"
+                | "set_comprehension"
+                | "tuple"
+                | "true"
+                | "false"
+                | "none"
+        )
+    )
 }
 
 /// Whether the interpolation calls into SQLAlchemy, so is a SQL element rather than a value
@@ -255,4 +306,34 @@ fn multi_statement(path: &Path, template: &TemplateStringInfo) -> LintDiagnostic
         Some("single SQL statement"),
         Some("multiple SQL statements"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_python_literal;
+
+    #[test]
+    fn python_literals_follow_the_grammar() {
+        for (expression, literal) in [
+            ("1", true),
+            ("-1.5", true),
+            ("'a'", true),
+            ("rb'a'", true),
+            ("f'{x}'", true),
+            ("'a' 'b'", true),
+            ("[1, 2]", true),
+            ("{'a': 1}", true),
+            ("(1, 2)", true),
+            ("((1, 2))", true),
+            ("None", true),
+            ("x", false),
+            ("-x", false),
+            ("(x)", false),
+            ("users.c.id", false),
+            ("f(x)", false),
+            ("1 + x", false),
+        ] {
+            assert_eq!(is_python_literal(expression), literal, "{expression}");
+        }
+    }
 }
