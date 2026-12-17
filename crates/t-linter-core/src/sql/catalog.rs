@@ -106,9 +106,7 @@ pub fn catalog_query_for_template(
     {
         return None;
     }
-    if !super::psycopg::is_enabled(config, template) {
-        return None;
-    }
+    let library = super::library_for(config, template)?;
 
     let mut sql = String::with_capacity(template.content.len());
     let mut parameter_interpolation_indices = Vec::new();
@@ -116,8 +114,7 @@ pub fn catalog_query_for_template(
         match part {
             TemplatePart::Static(part) => sql.push_str(&part.text),
             TemplatePart::Interpolation(interpolation) => {
-                let spec = interpolation.format_spec.trim();
-                if !matches!(spec, "" | "s" | "b" | "t") {
+                if !library.is_server_parameter(interpolation) {
                     return None;
                 }
                 parameter_interpolation_indices.push(interpolation.interpolation_index);

@@ -596,14 +596,10 @@ fn lint_template(
     }
 
     #[cfg(feature = "sql")]
-    if language == "sql" && crate::sql::psycopg::is_enabled(sql_config, template) {
-        diagnostics.extend(crate::sql::psycopg::lint_rules(
-            path,
-            template,
-            &tree,
-            sql_config,
-            module_context,
-        ));
+    if language == "sql"
+        && let Some(library) = crate::sql::library_for(sql_config, template)
+    {
+        diagnostics.extend(library.lint_rules(path, template, &tree, module_context));
     }
 
     sort_and_dedup_diagnostics(&mut diagnostics);

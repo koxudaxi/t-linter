@@ -2410,9 +2410,10 @@ impl TemplateStringParser {
                 scope_directives,
                 name_bindings,
             )?
-            && let Some(hint) = psycopg_template_processor_hint(&target)
+            && let Some(processor) = template_processor(&target)
+            && processor.library == PSYCOPG_SQL.library
         {
-            return Ok(Some(hint));
+            return Ok(Some(processor.template_hint()));
         }
 
         if !psycopg_execute_query_argument_matches(argument) {
@@ -2436,7 +2437,7 @@ impl TemplateStringParser {
 
         match receiver_kind {
             PsycopgReceiverKind::Connection | PsycopgReceiverKind::Cursor => {
-                Ok(Some(psycopg_sql_template_hint()))
+                Ok(Some(PSYCOPG_SQL.template_hint()))
             }
         }
     }
@@ -2581,10 +2582,9 @@ impl TemplateStringParser {
     ) -> Result<Option<TemplateHint>> {
         self.walk_import_target(target, false, &mut VisitedSymbols::new(), &mut |step, _| {
             Ok(match step {
-                ImportTargetStep::Target(target) => break_on_some(
-                    psycopg_template_processor_hint(target)
-                        .or_else(|| tdom_template_processor_hint(target)),
-                ),
+                ImportTargetStep::Target(target) => {
+                    break_on_some(template_processor(target).map(ProcessorHint::template_hint))
+                }
                 ImportTargetStep::Symbol { .. } => ControlFlow::Continue(()),
             })
         })
@@ -4543,22 +4543,6 @@ fn psycopg_execute_query_argument_matches(argument: CallArgument<'_>) -> bool {
     }
 }
 
-fn psycopg_sql_template_hint() -> TemplateHint {
-    TemplateHint {
-        language: "sql".to_string(),
-        profile: None,
-        library: Some("psycopg".to_string()),
-        detection: LanguageDetection::CalleeInference,
-    }
-}
-
-fn psycopg_template_processor_hint(target: &str) -> Option<TemplateHint> {
-    match target {
-        "psycopg.sql.as_string" | "psycopg.sql.as_bytes" => Some(psycopg_sql_template_hint()),
-        _ => None,
-    }
-}
-
 fn with_item_binding_nodes(with_item: Node) -> Option<(Node, Node)> {
     let value = with_item.child_by_field_name("value")?;
     if value.kind() != "as_pattern" {
@@ -5813,44 +5797,67 @@ fn resolve_local_module_path(search_root: &Path, module_name: &str) -> Option<Pa
 }
 
 fn should_resolve_imported_signatures(import_path: &str) -> bool {
-    !matches!(
-        import_path,
-        "typing"
-            | "typing_extensions"
-            | "string.templatelib"
-            | "templatelib"
-            | "string.templatelib.Template"
-            | "templatelib.Template"
-            | "tdom"
-            | "tdom.html"
-            | "tdom.svg"
-            | "tdom.processor"
-            | "tdom.processor.html"
-            | "tdom.processor.svg"
-            | "typing.Annotated"
-            | "typing_extensions.Annotated"
-            | "psycopg"
-            | "psycopg.sql"
-            | "psycopg.connect"
-            | "psycopg.sql.as_string"
-            | "psycopg.sql.as_bytes"
-    )
+    template_processor(import_path).is_none()
+        && !matches!(
+            import_path,
+            "typing"
+                | "typing_extensions"
+                | "string.templatelib"
+                | "templatelib"
+                | "string.templatelib.Template"
+                | "templatelib.Template"
+                | "tdom"
+                | "tdom.processor"
+                | "typing.Annotated"
+                | "typing_extensions.Annotated"
+                | "psycopg"
+                | "psycopg.sql"
+                | "psycopg.connect"
+        )
 }
 
-fn tdom_template_processor_hint(target: &str) -> Option<TemplateHint> {
+/// What a template processor fixes about the template it receives.
+#[derive(Debug, Clone, Copy)]
+struct ProcessorHint {
+    language: &'static str,
+    profile: Option<&'static str>,
+    library: Option<&'static str>,
+}
+
+impl ProcessorHint {
+    fn template_hint(self) -> TemplateHint {
+        TemplateHint {
+            language: self.language.to_string(),
+            profile: self.profile.map(str::to_string),
+            library: self.library.map(str::to_string),
+            detection: LanguageDetection::CalleeInference,
+        }
+    }
+}
+
+const PSYCOPG_SQL: ProcessorHint = ProcessorHint {
+    language: "sql",
+    profile: None,
+    library: Some("psycopg"),
+};
+const TDOM_HTML: ProcessorHint = ProcessorHint {
+    language: "tdom",
+    profile: None,
+    library: None,
+};
+const TDOM_SVG: ProcessorHint = ProcessorHint {
+    language: "tdom",
+    profile: Some("svg"),
+    library: None,
+};
+
+/// The callables, by import target, that receive a template and so fix its language,
+/// profile and library.
+fn template_processor(target: &str) -> Option<ProcessorHint> {
     match target {
-        "tdom.html" | "tdom.processor.html" => Some(TemplateHint {
-            language: "tdom".to_string(),
-            profile: None,
-            library: None,
-            detection: LanguageDetection::CalleeInference,
-        }),
-        "tdom.svg" | "tdom.processor.svg" => Some(TemplateHint {
-            language: "tdom".to_string(),
-            profile: Some("svg".to_string()),
-            library: None,
-            detection: LanguageDetection::CalleeInference,
-        }),
+        "psycopg.sql.as_string" | "psycopg.sql.as_bytes" => Some(PSYCOPG_SQL),
+        "tdom.html" | "tdom.processor.html" => Some(TDOM_HTML),
+        "tdom.svg" | "tdom.processor.svg" => Some(TDOM_SVG),
         _ => None,
     }
 }

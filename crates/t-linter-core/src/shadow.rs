@@ -294,7 +294,7 @@ fn type_requirements_by_template(
             match (backend, template.profile.as_deref()) {
                 #[cfg(feature = "sql")]
                 (TemplateBackend::Sql, _) => {
-                    if crate::sql::psycopg::is_enabled(sql_config, template) {
+                    if let Some(library) = crate::sql::library_for(sql_config, template) {
                         let catalog = crate::sql::catalog::cached_catalog_for_template(
                             &project_config.root,
                             template,
@@ -303,14 +303,11 @@ fn type_requirements_by_template(
                         .ok()
                         .flatten();
                         TemplateTypeRequirements {
-                            requirements:
-                                crate::sql::psycopg::interpolation_type_requirements_with_catalog(
-                                    template,
-                                    sql_config,
-                                    catalog
-                                        .as_ref()
-                                        .map(|(query, entry)| (query, entry)),
-                                ),
+                            requirements: library.interpolation_type_requirements(
+                                template,
+                                sql_config,
+                                catalog.as_ref().map(|(query, entry)| (query, entry)),
+                            ),
                             type_imports: Vec::new(),
                             allow_format_specs: true,
                         }
