@@ -169,7 +169,11 @@ fn display_kind(expression: &str) -> Option<&'static str> {
         .ok()?;
     let tree = parser.parse(expression, None)?;
     let statement = tree.root_node().named_child(0)?;
-    let node = statement.named_child(0)?;
+    let mut node = statement.named_child(0)?;
+    // Grouping parentheses do not change the value, as in `((1, 2))`.
+    while node.kind() == "parenthesized_expression" && node.named_child_count() == 1 {
+        node = node.named_child(0)?;
+    }
     (statement.kind() == "expression_statement" && statement.named_child_count() == 1)
         .then_some(node.kind())
 }
@@ -313,8 +317,9 @@ mod tests {
             ("{key for key in keys}", Some("set_comprehension")),
             ("{'a': 1} | extra", Some("binary_operator")),
             ("(1, 2)", Some("tuple")),
-            ("(value)", Some("parenthesized_expression")),
-            ("(f(a, b))", Some("parenthesized_expression")),
+            ("((1, 2))", Some("tuple")),
+            ("(value)", Some("identifier")),
+            ("(f(a, b))", Some("call")),
             ("[1, 2]", None),
             ("value", None),
         ] {

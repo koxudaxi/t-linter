@@ -922,6 +922,7 @@ fn check_fix_applies_psycopg_edits_only_to_code_that_always_fails() {
     let unchanged = r#"in_scalar: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN ({user_id}) AND active"
 not_in: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id NOT IN ({user_id})"
 tuple_param: Annotated[Template, "sql"] = t"INSERT INTO places (location) VALUES ({(1, 2)})"
+tuple_grouped: Annotated[Template, "sql"] = t"INSERT INTO places (location) VALUES ({((1, 2))})"
 in_value: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN {ids} AND active"
 in_value_at_end: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE id IN {ids}"
 position: Annotated[Template, "sql"] = t"SELECT position('a' IN {name})"
@@ -980,8 +981,9 @@ dict_param: Annotated[Template, "sql"] = t"SELECT * FROM users WHERE data = { pg
             (11, "sql-in-clause", "warning", 0),
             (12, "sql-in-clause", "warning", 0),
             (13, "sql-tuple-parameter", "warning", 0),
-            (14, "embedded-parse-error", "error", 0),
+            (14, "sql-tuple-parameter", "warning", 0),
             (15, "embedded-parse-error", "error", 0),
+            (16, "embedded-parse-error", "error", 0),
         ],
         "{stdout}"
     );

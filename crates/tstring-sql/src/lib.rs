@@ -554,7 +554,7 @@ impl<'a> RenderedSql<'a> {
             return None;
         };
         let span = match target {
-            InTarget::List(items) if items.len() == 1 => items[0].span(),
+            InTarget::List(items) if items.len() == 1 && is_stand_in(&items[0]) => items[0].span(),
             InTarget::Subquery(query) => query.span(),
             InTarget::Table { name, args: None } => name.span(),
             _ => return None,
@@ -763,6 +763,16 @@ impl<'a> RenderedSql<'a> {
                 offset: 0,
             },
         }
+    }
+}
+
+/// Whether `expr` is one stand-in, in grouping parentheses or not. `sqlparser` gives an
+/// operator or a cast the span of its operand, so the span alone does not show it.
+fn is_stand_in(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_stand_in(inner),
+        Expr::Identifier(_) | Expr::Value(_) | Expr::Subquery(_) => true,
+        _ => false,
     }
 }
 
@@ -1395,6 +1405,18 @@ mod tests {
                 ),
                 (
                     &[T("SELECT position('a' IN "), S("{s}"), T(")")],
+                    none.clone(),
+                ),
+                (
+                    &[T("SELECT * FROM t WHERE id IN (-"), S("{x}"), T(")")],
+                    none.clone(),
+                ),
+                (
+                    &[
+                        T("SELECT * FROM t WHERE id IN (CAST("),
+                        S("{x}"),
+                        T(" AS INTEGER))"),
+                    ],
                     none.clone(),
                 ),
                 (
