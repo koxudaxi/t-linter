@@ -1223,9 +1223,9 @@ tstring(t"SELECT 1; SELECT 2")
             (7, "sql-format-spec-unknown", "warning", 0),
             (8, "sql-format-spec-unknown", "warning", 0),
             (9, "sql-nested-template", "error", 1),
-            (10, "sql-dict-needs-json-wrapper", "error", 1),
-            (11, "sql-in-clause", "warning", 3),
-            (12, "sql-in-clause", "error", 1),
+            (10, "sql-dict-needs-json-wrapper", "error", 0),
+            (11, "sql-in-clause", "warning", 0),
+            (12, "sql-in-clause", "warning", 0),
             (13, "sql-in-clause", "warning", 0),
             (14, "sql-multi-statement", "error", 0),
         ],
@@ -1234,6 +1234,8 @@ tstring(t"SELECT 1; SELECT 2")
     assert!(message(6).contains("SQLAlchemy ignores the conversion '!r'"));
     assert!(message(7).contains("column(), table() or literal_column()"));
     assert!(message(8).contains("remove ':>10'"));
+    assert!(message(11).contains("'IN ({x})' fails for a list"));
+    assert!(message(12).contains("runs only when x is a SQL element"));
 
     let _ = fs::remove_dir_all(dir);
 }
@@ -1245,16 +1247,12 @@ fn check_fix_applies_sqlalchemy_suggested_edits() {
     write_file(
         &path,
         r#"import sqlalchemy as sa
-from sqlalchemy import JSON, bindparam, literal
 
 name = "users"
-ids = [1, 2]
 
-sa.tstring(t"SELECT * FROM users WHERE name = {name!r}")
+sa.tstring(t"SELECT * FROM users WHERE name = {name!r} OR name = { name !r} OR name = {'!r'!r}")
 sa.tstring(t"SELECT * FROM users WHERE {t'id = 1'}")
 sa.tstring(t"SELECT * FROM users WHERE data = { {'a': 1} }")
-sa.tstring(t"SELECT * FROM users WHERE id IN ({ids}) AND id IN({ids})")
-sa.tstring(t'SELECT * FROM users WHERE id IN {ids}')
 "#,
     );
 
@@ -1268,16 +1266,12 @@ sa.tstring(t'SELECT * FROM users WHERE id IN {ids}')
     assert_eq!(
         fixed,
         r#"import sqlalchemy as sa
-from sqlalchemy import JSON, bindparam, literal
 
 name = "users"
-ids = [1, 2]
 
-sa.tstring(t"SELECT * FROM users WHERE name = {name}")
+sa.tstring(t"SELECT * FROM users WHERE name = {name} OR name = { name } OR name = {'!r'}")
 sa.tstring(t"SELECT * FROM users WHERE {sa.tstring(t'id = 1')}")
-sa.tstring(t"SELECT * FROM users WHERE data = { literal({'a': 1}, JSON) }")
-sa.tstring(t"SELECT * FROM users WHERE id IN {bindparam('ids', ids, expanding=True)} AND id IN {bindparam('ids', ids, expanding=True)}")
-sa.tstring(t'SELECT * FROM users WHERE id IN {bindparam("ids", ids, expanding=True)}')
+sa.tstring(t"SELECT * FROM users WHERE data = { sa.literal({'a': 1}, sa.JSON) }")
 "#
     );
 

@@ -9,8 +9,7 @@ use tstring_sql::SlotKind;
 use super::rules::{
     self, Finding, IndexedPart, PartRef, RULE_CONVERSION_UNSUPPORTED, RULE_DICT_NEEDS_JSON_WRAPPER,
     RULE_FORMAT_SPEC_UNKNOWN, RULE_IN_CLAUSE, RULE_MULTI_STATEMENT, RULE_NESTED_TEMPLATE,
-    content_subrange, interpolation_diagnostic, is_identifier_byte, location_range,
-    remove_conversion_edit, template_diagnostic,
+    interpolation_diagnostic, location_range, remove_conversion_edit, template_diagnostic,
 };
 use crate::TemplateStringInfo;
 use crate::lint::{DiagnosticEdit, LintDiagnostic, LintSeverity};
@@ -38,13 +37,13 @@ pub(super) fn lint_rules(
                 .then(|| nested_template(path, template, interpolation)),
             // A dict literal is a plain value.
             Finding::DictLiteral(interpolation) => {
-                Some(dict_needs_json_wrapper(path, interpolation))
+                Some(dict_needs_json_wrapper(path, interpolation, module_context))
             }
             // MySQL drivers expand a tuple parameter, others reject it.
             Finding::TupleLiteral(_) => None,
-            Finding::InClause(interpolation, previous, next) => {
+            Finding::InClause(interpolation, previous, _) => {
                 (!is_sql_element(interpolation, module_context))
-                    .then(|| in_clause(path, template, previous, interpolation, next))
+                    .then(|| in_clause(path, previous, interpolation))
             }
             Finding::MultiStatement => Some(multi_statement(path, template)),
         })
@@ -71,13 +70,37 @@ pub(super) fn slot_kind(
 /// Whether the interpolation calls into SQLAlchemy, so is a SQL element rather than a value
 /// that SQLAlchemy binds.
 fn is_sql_element(interpolation: &InterpolationInfo, module_context: &ModuleContext) -> bool {
-    rules::resolve_expression_target(&interpolation.expression, module_context).is_some_and(
-        |target| {
-            target
-                .strip_prefix("sqlalchemy")
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-        },
-    )
+    rules::resolve_expression_target(&interpolation.expression, module_context)
+        .is_some_and(|target| is_in_sqlalchemy(&target))
+}
+
+fn is_in_sqlalchemy(target: &str) -> bool {
+    target
+        .strip_prefix("sqlalchemy")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// How the module can write SQLAlchemy's `name`: the name it imports from SQLAlchemy,
+/// else the name as an attribute of the `sqlalchemy` module it imports.
+fn sqlalchemy_name(name: &str, module_context: &ModuleContext) -> Option<String> {
+    let imports = &module_context.imports;
+    let imported = imports
+        .iter()
+        .filter(|(_, target)| {
+            is_in_sqlalchemy(target)
+                && target
+                    .rsplit_once('.')
+                    .is_some_and(|(_, last)| last == name)
+        })
+        .map(|(local, _)| local.clone())
+        .min();
+    imported.or_else(|| {
+        imports
+            .iter()
+            .filter(|(_, target)| *target == "sqlalchemy")
+            .map(|(local, _)| format!("{local}.{name}"))
+            .min()
+    })
 }
 
 fn conversion_ignored(
@@ -152,7 +175,20 @@ fn nested_template(
     )
 }
 
-fn dict_needs_json_wrapper(path: &Path, interpolation: &InterpolationInfo) -> LintDiagnostic {
+fn dict_needs_json_wrapper(
+    path: &Path,
+    interpolation: &InterpolationInfo,
+    module_context: &ModuleContext,
+) -> LintDiagnostic {
+    // The fix writes names the module has imported.
+    let suggested_edits = sqlalchemy_name("literal", module_context)
+        .zip(sqlalchemy_name("JSON", module_context))
+        .map(|(literal, json)| DiagnosticEdit {
+            range: location_range(&interpolation.location),
+            new_text: format!("{literal}({}, {json})", interpolation.expression),
+        })
+        .into_iter()
+        .collect();
     interpolation_diagnostic(
         path,
         RULE_DICT_NEEDS_JSON_WRAPPER,
@@ -161,98 +197,34 @@ fn dict_needs_json_wrapper(path: &Path, interpolation: &InterpolationInfo) -> Li
         interpolation,
         Some("sqlalchemy.literal(..., sqlalchemy.JSON)"),
         Some("dict"),
-        vec![DiagnosticEdit {
-            range: location_range(&interpolation.location),
-            new_text: format!("literal({}, JSON)", interpolation.expression),
-        }],
+        suggested_edits,
     )
 }
 
-/// `IN {x}` always fails, since SQLAlchemy binds one parameter where IN needs a list;
-/// `IN ({x})` fails only when `x` is a list, so it is a warning.
+/// SQLAlchemy binds a value as one parameter and renders a SQL element as it is, so
+/// `IN ({x})` fails when `x` is a list, and `IN {x}` runs only when `x` is an element that
+/// renders its own parentheses, such as `select()` or an expanding `bindparam()`. The
+/// interpolation does not show which, and no edit fits every value.
 fn in_clause(
     path: &Path,
-    template: &TemplateStringInfo,
     previous: IndexedPart<'_>,
     interpolation: &InterpolationInfo,
-    next: Option<IndexedPart<'_>>,
 ) -> LintDiagnostic {
-    // The parentheses around `{x}` as ranges of the template content.
-    let parentheses = match (previous.part, next) {
-        (
-            PartRef::Static(previous_text),
-            Some(IndexedPart {
-                part: PartRef::Static(next_text),
-                content_start,
-            }),
-        ) => previous_text
-            .trim_end()
-            .strip_suffix('(')
-            .zip(next_text.trim_start().strip_prefix(')'))
-            .map(|(before_paren, _)| {
-                let open = previous.content_start + before_paren.len();
-                let close = content_start + next_text.len() - next_text.trim_start().len();
-                (
-                    (open, previous.content_start + previous_text.len()),
-                    before_paren.ends_with(char::is_whitespace),
-                    close,
-                )
-            }),
-        _ => None,
-    };
-    let expression = interpolation.expression.trim();
-    // The expression names the bind parameter only when it is a plain name.
-    let suggested_edits = if is_identifier(expression) {
-        let quote = if template.string_start.contains('"') {
-            '\''
-        } else {
-            '"'
-        };
-        let mut edits = vec![DiagnosticEdit {
-            range: location_range(&interpolation.location),
-            new_text: format!(
-                "bindparam({quote}{expression}{quote}, {expression}, expanding=True)"
-            ),
-        }];
-        // The expanding parameter renders its own parentheses.
-        if let Some(((open, open_end), spaced, close)) = parentheses {
-            edits.push(DiagnosticEdit {
-                range: content_subrange(template, open, open_end),
-                new_text: if spaced {
-                    String::new()
-                } else {
-                    " ".to_string()
-                },
-            });
-            edits.push(DiagnosticEdit {
-                range: content_subrange(template, close, close + 1),
-                new_text: String::new(),
-            });
-        }
-        edits
+    let message = if matches!(previous.part, PartRef::Static(text) if text.trim_end().ends_with('('))
+    {
+        "SQLAlchemy binds the value as one parameter, so 'IN ({x})' fails for a list; for a list use 'IN {bindparam(\"name\", values, expanding=True)}'"
     } else {
-        Vec::new()
-    };
-    let (severity, message) = if parentheses.is_some() {
-        (
-            LintSeverity::Warning,
-            "SQLAlchemy binds the value as one parameter, so 'IN ({x})' fails for a list; use 'IN {bindparam(\"name\", values, expanding=True)}' for a list",
-        )
-    } else {
-        (
-            LintSeverity::Error,
-            "SQLAlchemy binds the value as one parameter, which IN cannot expand into a list; use 'IN {bindparam(\"name\", values, expanding=True)}'",
-        )
+        "SQLAlchemy binds a value as one parameter, so 'IN {x}' runs only when x is a SQL element that renders its own parentheses, such as select() or bindparam(\"name\", values, expanding=True)"
     };
     interpolation_diagnostic(
         path,
         RULE_IN_CLAUSE,
-        severity,
+        LintSeverity::Warning,
         message,
         interpolation,
         Some("bindparam(..., expanding=True)"),
         None,
-        suggested_edits,
+        Vec::new(),
     )
 }
 
@@ -266,12 +238,4 @@ fn multi_statement(path: &Path, template: &TemplateStringInfo) -> LintDiagnostic
         Some("single SQL statement"),
         Some("multiple SQL statements"),
     )
-}
-
-fn is_identifier(expression: &str) -> bool {
-    expression
-        .bytes()
-        .next()
-        .is_some_and(|first| !first.is_ascii_digit())
-        && expression.bytes().all(is_identifier_byte)
 }

@@ -108,14 +108,11 @@ impl SqlLibrary {
 /// Checks the SQL the template becomes and returns its statement count, `None` when a
 /// fragment interpolation hides the statement's shape. A library decides what each
 /// interpolation becomes; without one, every interpolation may be a value or a name.
-/// A template `embedded` in an interpolation of another SQL template, such as
-/// `tstring(t"SELECT 1 WHERE {tstring(t'a = 1')}")`, may be a clause of that SQL.
 pub fn check_template(
     config: &SqlConfig,
     template: &TemplateStringInfo,
     library: Option<SqlLibrary>,
     module_context: &ModuleContext,
-    embedded: bool,
 ) -> BackendResult<Option<usize>> {
     let dialect = library
         .and_then(SqlLibrary::dialect)
@@ -134,11 +131,7 @@ pub fn check_template(
             TemplatePart::Static(_) => None,
         })
         .collect::<Vec<_>>();
-    let shape = if embedded {
-        SqlShape::StatementOrClause
-    } else {
-        library.map_or(SqlShape::Statement, SqlLibrary::shape)
-    };
+    let shape = library.map_or(SqlShape::Statement, SqlLibrary::shape);
     tstring_sql::check_template_with_slots(&template.to_template_input(), dialect, &slots, shape)
 }
 

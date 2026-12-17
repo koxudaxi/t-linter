@@ -178,7 +178,8 @@ pub enum SlotKind {
     Identifier,
     /// SQL text of any shape, such as a whole clause.
     Fragment,
-    /// Not known: a parameter, a literal or a name.
+    /// Not known: a parameter, a literal, a name, or a parenthesized subquery or list,
+    /// such as an element a query builder renders.
     #[default]
     Unknown,
 }
@@ -196,6 +197,7 @@ impl SlotKind {
                 StandIn::Parameter,
                 StandIn::Number,
                 StandIn::String,
+                StandIn::Subquery,
             ],
         }
     }
@@ -241,15 +243,18 @@ enum StandIn {
     Parameter,
     Number,
     String,
+    /// Fits where SQL takes a parenthesized subquery or list, such as after `IN`.
+    Subquery,
 }
 
-/// Checks `template` as generic SQL whose interpolations may be values or names.
+/// Checks `template` as generic SQL whose interpolations may be values, names or
+/// subqueries.
 pub fn check_template(template: &TemplateInput) -> BackendResult<()> {
     check_template_with_profile(template, SqlProfile::default())
 }
 
-/// Checks `template` as SQL in the `profile` dialect whose interpolations may be values or
-/// names.
+/// Checks `template` as SQL in the `profile` dialect whose interpolations may be values,
+/// names or subqueries.
 pub fn check_template_with_profile(
     template: &TemplateInput,
     profile: SqlProfile,
@@ -262,7 +267,8 @@ pub fn check_template_with_profile(
 /// [`SlotKind::Unknown`].
 ///
 /// Each slot becomes a token of its kind: a value the dialect's bound parameter, a literal
-/// a number or a string, an identifier or a fragment a name. A slot whose kind allows
+/// a number or a string, an identifier or a fragment a name, and an unknown slot any of
+/// these or a parenthesized subquery. A slot whose kind allows
 /// several tokens tries the next one where the SQL rejects the current one, so the
 /// template is reported only when no token of the kind fits.
 ///
@@ -411,6 +417,7 @@ impl<'a> RenderedSql<'a> {
                         }
                         StandIn::Number => ("1".to_string(), None),
                         StandIn::String => ("''".to_string(), None),
+                        StandIn::Subquery => ("(SELECT 1)".to_string(), None),
                     };
                     text.push_str(&stand_in);
                     char_len += stand_in.chars().count();
@@ -1239,6 +1246,26 @@ mod tests {
         );
         assert_eq!(message, "Expected: end of statement, found: {c}");
         assert_eq!(span, SourceSpan::between(position(3, 0), position(4, 0)));
+    }
+
+    #[test]
+    fn unknown_slots_are_tried_as_subqueries_where_sql_takes_one() {
+        for sql in [
+            "SELECT * FROM t WHERE id IN ",
+            "SELECT * FROM t WHERE id = ANY ",
+        ] {
+            assert_eq!(
+                check(&[T(sql), S("{ids}")], SqlDialect::PostgreSql, &[]),
+                Ok(Some(1)),
+                "{sql}"
+            );
+        }
+        let (message, _) = error(
+            &[T("SELECT * FROM t WHERE id = 1 "), S("{x}")],
+            SqlDialect::PostgreSql,
+            &[],
+        );
+        assert_eq!(message, "Expected: end of statement, found: {x}");
     }
 
     #[test]

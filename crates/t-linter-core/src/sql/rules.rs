@@ -295,33 +295,61 @@ pub(super) fn template_diagnostic(
     }
 }
 
-/// Removes `!conversion` from the interpolation.
+/// Removes `!conversion` from the interpolation. It follows the expression, which may
+/// contain the same text, as in `{'!r'!r}`.
 pub(super) fn remove_conversion_edit(
     interpolation: &InterpolationInfo,
     conversion_text: &str,
 ) -> Option<DiagnosticEdit> {
-    let start = interpolation.raw_source.find(conversion_text)?;
+    let raw_source = &interpolation.raw_source;
+    let expression_end =
+        raw_source.find(interpolation.expression.as_str())? + interpolation.expression.len();
+    let start = expression_end + raw_source[expression_end..].find(conversion_text)?;
     Some(DiagnosticEdit {
         range: interpolation_raw_subrange(interpolation, start, start + conversion_text.len()),
         new_text: String::new(),
     })
 }
 
+/// The document range of `start..end`, byte offsets into the interpolation's raw source.
 pub(super) fn interpolation_raw_subrange(
     interpolation: &InterpolationInfo,
     start: usize,
     end: usize,
 ) -> DiagnosticEditRange {
-    let raw_start_column = if interpolation.raw_source.starts_with('{') {
-        interpolation.location.start_column.saturating_sub(1)
-    } else {
-        interpolation.location.start_column
+    let (start_line, start_column) = raw_source_position(interpolation, start);
+    let (end_line, end_column) = raw_source_position(interpolation, end);
+    DiagnosticEditRange {
+        start_line,
+        start_column,
+        end_line,
+        end_column,
+    }
+}
+
+/// Places a raw source offset from the expression, whose location the parser records:
+/// space may follow `{`, and the expression may span lines.
+fn raw_source_position(interpolation: &InterpolationInfo, offset: usize) -> (usize, usize) {
+    let raw_source = &interpolation.raw_source;
+    let location = &interpolation.location;
+    let expression_start = raw_source
+        .find(interpolation.expression.as_str())
+        .unwrap_or(0);
+    let Some(text) = raw_source.get(expression_start..offset) else {
+        return (
+            location.start_line,
+            location
+                .start_column
+                .saturating_sub(expression_start.saturating_sub(offset)),
+        );
     };
-    same_line_range(
-        interpolation.location.start_line,
-        raw_start_column + start,
-        raw_start_column + end,
-    )
+    match text.rfind('\n') {
+        Some(newline) => (
+            location.start_line + text.matches('\n').count(),
+            text.len() - newline,
+        ),
+        None => (location.start_line, location.start_column + text.len()),
+    }
 }
 
 pub(super) fn content_subrange(
@@ -335,15 +363,6 @@ pub(super) fn content_subrange(
         start_line,
         start_column,
         end_line,
-        end_column,
-    }
-}
-
-fn same_line_range(line: usize, start_column: usize, end_column: usize) -> DiagnosticEditRange {
-    DiagnosticEditRange {
-        start_line: line,
-        start_column,
-        end_line: line,
         end_column,
     }
 }

@@ -7,8 +7,9 @@ Each case under tests/sql_conformance/<library>/ starts with two lines:
     # runtime: raises | runs
 
 The Rust runner checks that t-linter reports exactly those rules at those severities,
-with the library folder's pyproject.toml. The Python runner runs the case with the
-library and checks that it raises or runs as stated. An error means the code always
+with the library folder's pyproject.toml. The Python runner runs the case, then hands
+what it built to the library, and checks that the library raises or runs as stated; an
+exception from the case's own code fails the case. An error means the code always
 fails, so a case expecting one must raise; a warning flags code that fails only for some
 values, and its case states which.
 """
@@ -176,6 +177,11 @@ def run_python(library: Library, cases: list[Case]) -> bool:
         namespace: dict[str, object] = {"__name__": "__sql_conformance_case__"}
         try:
             exec(compile(case.source, str(case.path), "exec"), namespace)
+        except Exception as exc:
+            print(f"python FAIL {label}: the case raised {type(exc).__name__}: {exc}")
+            passed = False
+            continue
+        try:
             library.run(namespace)
             actual_exception = None
         except Exception as exc:

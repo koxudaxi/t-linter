@@ -1,4 +1,4 @@
-# expect: sql-in-clause:error
+# expect: sql-in-clause:warning
 # runtime: raises
 import sqlalchemy as sa
 
