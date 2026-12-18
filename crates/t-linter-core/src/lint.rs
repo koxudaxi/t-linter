@@ -569,14 +569,9 @@ fn lint_template(
 
     let mut diagnostics = Vec::new();
     if tree.root_node().has_error() {
-        let error_nodes = collect_error_nodes(tree.root_node());
-        let nodes = if error_nodes.is_empty() {
-            vec![tree.root_node()]
-        } else {
-            error_nodes
-        };
-
-        for node in nodes {
+        for error_node in collect_error_nodes(tree.root_node()) {
+            let (node, message) =
+                describe_syntax_error(error_node, tree.root_node(), &processed, template);
             let start_offset =
                 map_processed_offset(&processed.processed_to_original, node.start_byte());
             let mut end_offset =
@@ -593,7 +588,7 @@ fn lint_template(
                 rule: RULE_EMBEDDED_PARSE_ERROR.to_string(),
                 severity: LintSeverity::Error,
                 language: Some(language.clone()),
-                message: format!("Invalid {} syntax in template string", language),
+                message,
                 file: path.to_path_buf(),
                 start_line,
                 start_column,
@@ -2102,6 +2097,11 @@ fn parse_embedded(language: &str, source: &str) -> Result<Tree> {
         .ok_or_else(|| anyhow::anyhow!("Failed to parse embedded template"))
 }
 
+/// The nodes where a Tree-sitter parse failed, one for each place the parser recovered, in
+/// source order. An ERROR node holds all the text of its recovery, the ERROR nodes inside it
+/// included, so its descendants are not reported again. A MISSING node is a token the parser
+/// inserted. A node whose error no visible child carries holds an inserted token the tree
+/// hides, so the node itself is reported.
 fn collect_error_nodes(node: Node<'_>) -> Vec<Node<'_>> {
     let mut nodes = Vec::new();
     collect_error_nodes_inner(node, &mut nodes);
@@ -2111,13 +2111,183 @@ fn collect_error_nodes(node: Node<'_>) -> Vec<Node<'_>> {
 fn collect_error_nodes_inner<'tree>(node: Node<'tree>, nodes: &mut Vec<Node<'tree>>) {
     if node.is_error() || node.is_missing() {
         nodes.push(node);
+        return;
     }
 
+    let reported = nodes.len();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
         if child.has_error() || child.is_error() || child.is_missing() {
             collect_error_nodes_inner(child, nodes);
         }
+    }
+    if nodes.len() == reported && node.has_error() {
+        nodes.push(node);
+    }
+}
+
+/// The message for a node from `collect_error_nodes`, and the node it points at. In an ERROR
+/// node, a bracket or quote that the parser read but whose construct it never completed is
+/// unclosed; otherwise the ERROR node's text is what the parser did not expect. Any other node
+/// is, or holds, a token the parser inserted, which names what was expected there.
+fn describe_syntax_error<'tree>(
+    node: Node<'tree>,
+    root: Node<'tree>,
+    processed: &ProcessedTemplate,
+    template: &TemplateStringInfo,
+) -> (Node<'tree>, String) {
+    if !node.is_error() {
+        let expected = if node.is_named() {
+            node.kind().replace('_', " ")
+        } else {
+            quote_excerpt(node.kind())
+        };
+        return (node, format!("Expected {expected}."));
+    }
+
+    if let Some(opener) = unclosed_opener(node, root) {
+        return (
+            opener,
+            format!("Unclosed {}.", quote_excerpt(opener.kind())),
+        );
+    }
+
+    let start = map_processed_offset(&processed.processed_to_original, node.start_byte());
+    let end = map_processed_offset(&processed.processed_to_original, node.end_byte());
+    let text = template_text_as_written(template, start, end);
+    (node, format!("Unexpected {}.", quote_excerpt(&text)))
+}
+
+/// The last bracket or quote that an ERROR node holds outside any completed node and that
+/// nothing in the template closes. A completed node closes what it opens, so only those
+/// tokens can stay open, but what closes them may lie past the ERROR node, so all the
+/// template's tokens are paired.
+fn unclosed_opener<'tree>(error: Node<'tree>, root: Node<'tree>) -> Option<Node<'tree>> {
+    let mut unparsed = Vec::new();
+    collect_unparsed_tokens(error, &mut unparsed);
+    if !unparsed
+        .iter()
+        .any(|token| closing_token(token.kind()).is_some())
+    {
+        return None;
+    }
+
+    let mut tokens = Vec::new();
+    collect_tokens(root, &mut tokens);
+    let unclosed = unclosed_tokens(&tokens);
+    unparsed
+        .into_iter()
+        .rev()
+        .find(|token| unclosed.contains(&token.id()))
+}
+
+/// The tokens an ERROR node and the ERROR nodes in it hold themselves.
+fn collect_unparsed_tokens<'tree>(error: Node<'tree>, tokens: &mut Vec<Node<'tree>>) {
+    let mut cursor = error.walk();
+    for child in error.children(&mut cursor) {
+        if child.is_error() {
+            collect_unparsed_tokens(child, tokens);
+        } else if !child.is_named() {
+            tokens.push(child);
+        }
+    }
+}
+
+/// The leaves under `node` in source order, without the tokens the parser inserted, which
+/// the text lacks. The walk keeps its place in a cursor instead of the call stack: a long
+/// chain such as `a + a + ...` nests one node per operator.
+fn collect_tokens<'tree>(node: Node<'tree>, tokens: &mut Vec<Node<'tree>>) {
+    let mut cursor = node.walk();
+    loop {
+        if cursor.goto_first_child() {
+            continue;
+        }
+        let leaf = cursor.node();
+        if !leaf.is_missing() {
+            tokens.push(leaf);
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
+    }
+}
+
+/// The ids of the opening tokens in `tokens` that no later token closes. A closing token closes
+/// the innermost open token it matches, and the tokens opened after that one stay unclosed; a
+/// closing token that matches no open token closes nothing.
+fn unclosed_tokens(tokens: &[Node<'_>]) -> HashSet<usize> {
+    let mut unclosed = HashSet::new();
+    let mut open: Vec<Node<'_>> = Vec::new();
+    for token in tokens {
+        let closes = open
+            .iter()
+            .rposition(|opener| closing_token(opener.kind()) == Some(token.kind()));
+        if let Some(depth) = closes {
+            unclosed.extend(open.drain(depth..).skip(1).map(|opener| opener.id()));
+        } else if closing_token(token.kind()).is_some() {
+            open.push(*token);
+        }
+    }
+    unclosed.extend(open.iter().map(Node::id));
+    unclosed
+}
+
+/// The token that closes what `opener` opens, in the languages checked with Tree-sitter.
+fn closing_token(opener: &str) -> Option<&'static str> {
+    match opener {
+        "(" => Some(")"),
+        "[" => Some("]"),
+        "{" | "${" => Some("}"),
+        "\"" => Some("\""),
+        "'" => Some("'"),
+        "`" => Some("`"),
+        _ => None,
+    }
+}
+
+/// The template text between two content offsets as the source writes it: static text
+/// decoded, as the embedded language reads it, and each interpolation it touches as written,
+/// such as `{color}`, instead of the placeholder parsed in its place.
+fn template_text_as_written(template: &TemplateStringInfo, start: usize, end: usize) -> String {
+    let mut text = String::new();
+    let mut part_start = 0;
+    for part in &template.parts {
+        let part_end = part_start
+            + match part {
+                TemplatePart::Static(part) => part.text.len(),
+                TemplatePart::Interpolation(part) => {
+                    part.debug_prefix.as_ref().map_or(0, String::len) + 2
+                }
+            };
+        if start < part_end && part_start < end {
+            match part {
+                TemplatePart::Static(part) => {
+                    let slice = start.max(part_start) - part_start..end.min(part_end) - part_start;
+                    text.push_str(part.text.get(slice).unwrap_or_default());
+                }
+                TemplatePart::Interpolation(part) => text.push_str(&part.raw_source),
+            }
+        }
+        part_start = part_end;
+    }
+    text
+}
+
+/// `text` quoted for a message, on one line and cut short when long.
+fn quote_excerpt(text: &str) -> String {
+    const MAX_CHARS: usize = 30;
+
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let excerpt = match text.char_indices().nth(MAX_CHARS) {
+        Some((cut, _)) => format!("{}...", &text[..cut]),
+        None => text,
+    };
+    if excerpt.contains('\'') && !excerpt.contains('"') {
+        format!("\"{excerpt}\"")
+    } else {
+        format!("'{excerpt}'")
     }
 }
 
@@ -3564,6 +3734,32 @@ value: Annotated[Template, "json"] = t'{{"literal": "{{}}", "value": {value}}}'
     fn unknown_languages_are_ignored() {
         let result = lint_embedded("ruby", "puts {}");
         assert!(result.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn quote_excerpt_quotes_one_line_cut_short() {
+        for (text, quoted) in [
+            ("}", "'}'"),
+            ("'", "\"'\""),
+            ("\"", "'\"'"),
+            ("'a\"", "''a\"'"),
+            ("color {color};", "'color {color};'"),
+            ("color\n    {color};\t", "'color {color};'"),
+            (
+                "abcdefghijklmnopqrstuvwxyz0123",
+                "'abcdefghijklmnopqrstuvwxyz0123'",
+            ),
+            (
+                "abcdefghijklmnopqrstuvwxyz01234",
+                "'abcdefghijklmnopqrstuvwxyz0123...'",
+            ),
+            (
+                "ééééééééééééééééééééééééééééééé",
+                "'éééééééééééééééééééééééééééééé...'",
+            ),
+        ] {
+            assert_eq!(quote_excerpt(text), quoted, "{text:?}");
+        }
     }
 
     #[test]

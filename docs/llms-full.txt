@@ -1768,6 +1768,18 @@ For backend-powered languages (HTML, T-HTML, TDOM, JSON, YAML, TOML, SQL), t-lin
 
 For Tree-sitter-only languages (CSS, JavaScript), t-linter uses Tree-sitter for both highlighting and validation. Formatting is not yet available for these languages.
 
+A CSS or JavaScript syntax error is reported once for each place where the
+Tree-sitter parser recovers, with a message taken from the parse:
+
+- `Expected '}'.` where the parser had to insert a token.
+- `Unclosed '('.` at a bracket or quote that nothing in the template closes.
+- `Unexpected 'color {color};'.` for text the parser could not fit. The text is
+  quoted as written, interpolations included, and cut short when long.
+
+Tree-sitter checks syntax only. A CSS declaration that runs into the next one,
+as in `color: red margin: 0;`, parses as one declaration with three values, so
+it is not reported.
+
 ## Template Metadata Markers
 
 String metadata remains the lightweight way to declare a template language:
