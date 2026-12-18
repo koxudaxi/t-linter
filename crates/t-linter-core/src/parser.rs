@@ -23,10 +23,23 @@ pub struct ModuleContext {
     pub type_aliases: HashMap<String, String>,
     pub imports: HashMap<String, String>,
     pub template_language_markers: HashMap<String, String>,
+    /// The module's calls of template language marker classes that name dialects.
+    pub marker_dialects: Vec<MarkerDialects>,
     pub callable_signatures: HashMap<String, CallableSignature>,
     pub local_callable_signature_names: HashSet<String>,
     imported_module_paths: HashSet<String>,
     scoped_import_bindings: Vec<ScopedImportBinding>,
+}
+
+/// A call of a template language marker class whose `dialect=` keyword names dialects as
+/// string literals, as in `Sql(dialect="sqlite")`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkerDialects {
+    pub language: String,
+    /// The names as written.
+    pub dialects: Vec<String>,
+    /// The call.
+    pub location: Location,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +70,8 @@ pub struct CallableParameter {
     pub type_annotation_module: Option<String>,
     pub template_language: Option<String>,
     pub template_profile: Option<String>,
+    /// The dialects the language marker's call names, as written.
+    pub template_dialects: Vec<String>,
     pub value_types: Vec<CallableValueType>,
     pub accepts_none: bool,
     pub required: bool,
@@ -77,6 +92,8 @@ struct TemplateHint {
     language: String,
     profile: Option<String>,
     library: Option<String>,
+    /// The dialects the language marker's call names, as written.
+    dialects: Vec<String>,
     detection: LanguageDetection,
 }
 
@@ -233,6 +250,8 @@ enum TypeExpr {
 struct ResolvedTypeInfo {
     template_language: Option<String>,
     template_profile: Option<String>,
+    /// The dialects the language marker's call names, as written.
+    template_dialects: Vec<String>,
     value_types: Vec<CallableValueType>,
     accepts_none: bool,
 }
@@ -486,6 +505,7 @@ impl TemplateStringParser {
 
         context.template_language_markers =
             self.collect_template_language_markers(&module_type_data, &references.import_roots)?;
+        context.marker_dialects = self.collect_marker_dialects(tree, source, &module_type_data)?;
         self.collect_local_callable_signatures(tree, source, &module_type_data, context)?;
         self.collect_imported_callable_signatures(&module_type_data, references, context)?;
         context.imports = module_type_data.imports.clone();
@@ -671,6 +691,72 @@ impl TemplateStringParser {
         }
 
         Ok(markers)
+    }
+
+    /// The module's calls of template language marker classes that name dialects, wherever
+    /// they are written: in template metadata, in a type alias or elsewhere.
+    fn collect_marker_dialects(
+        &self,
+        tree: &Tree,
+        source: &str,
+        module_type_data: &ModuleTypeData,
+    ) -> Result<Vec<MarkerDialects>> {
+        if !source.contains("dialect") {
+            return Ok(Vec::new());
+        }
+        let query = Query::new(
+            &tree_sitter_python::LANGUAGE.into(),
+            r#"
+            (call
+                function: (_) @function
+                arguments: (argument_list
+                    (keyword_argument name: (identifier) @keyword))) @call
+            "#,
+        )
+        .context("Failed to create marker call query")?;
+        let mut cursor = QueryCursor::new();
+        let mut matches = cursor.matches(&query, tree.root_node(), source.as_bytes());
+        let mut sites = Vec::new();
+        while let Some(match_) = matches.next() {
+            let (mut call, mut function, mut keyword) = (None, None, None);
+            for capture in match_.captures {
+                match query.capture_names()[capture.index as usize] {
+                    "call" => call = Some(capture.node),
+                    "function" => function = Some(capture.node),
+                    "keyword" => keyword = Some(capture.node),
+                    _ => {}
+                }
+            }
+            let (Some(call), Some(function), Some(keyword)) = (call, function, keyword) else {
+                continue;
+            };
+            if keyword.utf8_text(source.as_bytes())? != "dialect" {
+                continue;
+            }
+            let Some(args) = call.child_by_field_name("arguments") else {
+                continue;
+            };
+            let args = args.utf8_text(source.as_bytes())?;
+            let dialects = marker_call_dialects(&args[1..args.len() - 1]);
+            if dialects.is_empty() {
+                continue;
+            }
+            let Some(name) = parse_qualified_name(function.utf8_text(source.as_bytes())?) else {
+                continue;
+            };
+            if let Some(language) = self.resolve_template_marker_language_name(
+                &name,
+                module_type_data,
+                &mut VisitedSymbols::new(),
+            )? {
+                sites.push(MarkerDialects {
+                    language,
+                    dialects,
+                    location: location_for_node(call),
+                });
+            }
+        }
+        Ok(sites)
     }
 
     /// The template language marker that the module's classes named `name` declare, or
@@ -1106,6 +1192,7 @@ impl TemplateStringParser {
                 type_annotation_module: None,
                 template_language: type_hints.template_language,
                 template_profile: type_hints.template_profile,
+                template_dialects: type_hints.template_dialects,
                 value_types: type_hints.value_types,
                 accepts_none: type_hints.accepts_none,
                 required,
@@ -1212,6 +1299,7 @@ impl TemplateStringParser {
                         type_annotation_module: None,
                         template_language: type_hints.template_language,
                         template_profile: type_hints.template_profile,
+                        template_dialects: type_hints.template_dialects,
                         value_types: type_hints.value_types,
                         accepts_none: type_hints.accepts_none,
                         required,
@@ -1874,6 +1962,13 @@ impl TemplateStringParser {
                 };
                 // Only SQL libraries read what a name holds.
                 let reads_values = info.language.as_deref() == Some("sql");
+                if info
+                    .language
+                    .as_deref()
+                    .is_some_and(|language| language.eq_ignore_ascii_case("sql"))
+                {
+                    info.branch_dialect = branch_dialect(node, source);
+                }
                 for part in &mut info.parts {
                     let TemplatePart::Interpolation(interpolation) = part else {
                         continue;
@@ -2048,6 +2143,11 @@ impl TemplateStringParser {
             language: hint.as_ref().map(|hint| hint.language.clone()),
             language_detection: hint.as_ref().map(|hint| hint.detection),
             profile: hint.as_ref().and_then(|hint| hint.profile.clone()),
+            marker_dialects: hint
+                .as_ref()
+                .map(|hint| hint.dialects.clone())
+                .unwrap_or_default(),
+            branch_dialect: None,
             library: hint.and_then(|hint| hint.library),
             string_start: start_text.to_string(),
             string_end: end_text.to_string(),
@@ -2182,6 +2282,11 @@ impl TemplateStringParser {
             language: hint.as_ref().map(|hint| hint.language.clone()),
             language_detection: hint.as_ref().map(|hint| hint.detection),
             profile: hint.as_ref().and_then(|hint| hint.profile.clone()),
+            marker_dialects: hint
+                .as_ref()
+                .map(|hint| hint.dialects.clone())
+                .unwrap_or_default(),
+            branch_dialect: None,
             library: hint.and_then(|hint| hint.library),
             string_start: start_text.to_string(),
             string_end: end_text.to_string(),
@@ -2975,16 +3080,17 @@ impl TemplateStringParser {
             }
             TypeExpr::StringLiteral(_) => Ok(ResolvedTypeInfo::default()),
             TypeExpr::NoneLiteral => Ok(ResolvedTypeInfo {
-                template_language: None,
-                template_profile: None,
-                value_types: Vec::new(),
                 accepts_none: true,
+                ..ResolvedTypeInfo::default()
             }),
-            TypeExpr::Call { function, .. } => {
+            TypeExpr::Call { function, args } => {
                 if let Some(language) =
                     self.resolve_template_marker_language_name(function, module_type_data, visited)?
                 {
-                    return Ok(resolved_template_language_marker_type_info(language));
+                    return Ok(ResolvedTypeInfo {
+                        template_dialects: marker_call_dialects(args),
+                        ..resolved_template_language_marker_type_info(language)
+                    });
                 }
                 Ok(ResolvedTypeInfo::default())
             }
@@ -3228,14 +3334,17 @@ impl TemplateStringParser {
         }) {
             resolved.template_language = Some(language);
         }
-        if resolved.template_language.is_none() {
-            for arg in metadata {
-                if let Some(language) =
-                    self.resolve_template_marker_language_expr(arg, module_type_data, visited)?
-                {
-                    resolved.template_language = Some(language);
-                    break;
+        for arg in metadata {
+            if let Some(language) =
+                self.resolve_template_marker_language_expr(arg, module_type_data, visited)?
+            {
+                // A string language and a marker conflict or repeat, which lint reports;
+                // the marker's options still apply.
+                resolved.template_language.get_or_insert(language);
+                if let TypeExpr::Call { args, .. } = arg {
+                    resolved.template_dialects = marker_call_dialects(args);
                 }
+                break;
             }
         }
         if resolved.template_profile.is_none() {
@@ -3763,6 +3872,7 @@ fn template_hint_from_type_info(info: ResolvedTypeInfo) -> Option<TemplateHint> 
         language,
         profile: info.template_profile,
         library: None,
+        dialects: info.template_dialects,
         detection: LanguageDetection::Annotation,
     })
 }
@@ -3775,6 +3885,7 @@ fn parameter_template_hint(parameter: &CallableParameter) -> Option<TemplateHint
             language: language.clone(),
             profile: parameter.template_profile.clone(),
             library: None,
+            dialects: parameter.template_dialects.clone(),
             detection: LanguageDetection::CalleeInference,
         })
 }
@@ -4012,6 +4123,206 @@ fn qualified_text_resolves_to(
         .is_some_and(|expanded| expanded == expected)
 }
 
+/// The dialect names a marker call's `dialect=` keyword gives as a string literal, or as a
+/// list or tuple of them, as in `Sql(dialect="sqlite")` or
+/// `Sql(dialect=("postgresql", "sqlite"))`; none for another value, which the call does not
+/// show. `args` is the text between the call's parentheses.
+fn marker_call_dialects(args: &str) -> Vec<String> {
+    let Some(value) = split_top_level_tokens(args, ',')
+        .into_iter()
+        .find_map(|arg| {
+            let (keyword, value) = arg.split_once('=')?;
+            (keyword.trim() == "dialect").then_some(value.trim())
+        })
+    else {
+        return Vec::new();
+    };
+    if let Some(dialect) = parse_string_literal(value) {
+        return vec![dialect];
+    }
+    let items = strip_wrapping_parens(value).or_else(|| {
+        (value.starts_with('[') && value.ends_with(']') && is_balanced_delimited(value, '[', ']'))
+            .then(|| value[1..value.len() - 1].trim())
+    });
+    items
+        .into_iter()
+        .flat_map(|items| split_top_level_tokens(items, ','))
+        .filter(|item| !item.is_empty())
+        .map(parse_string_literal)
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+/// The database a SQLAlchemy `<expr>.dialect.name` comparison fixes for the code at `node`,
+/// as written. The innermost fact wins: the conditions of the `if`, `elif` or `else` block
+/// or the branch of a conditional expression the code is in, or an early exit before it in
+/// its block, then those around them. A function or lambda body runs later, where none of
+/// them need hold.
+fn branch_dialect(node: Node, source: &str) -> Option<String> {
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            "function_definition" | "lambda" => return None,
+            "conditional_expression" => {
+                let mut cursor = parent.walk();
+                let parts = parent
+                    .named_children(&mut cursor)
+                    .filter(|part| part.kind() != "comment")
+                    .collect::<Vec<_>>();
+                if let [body, condition, alternative] = parts.as_slice()
+                    && (current == *body || current == *alternative)
+                    && let Some(dialect) = condition_dialect(*condition, current == *body, source)
+                {
+                    return Some(dialect);
+                }
+            }
+            "block" | "module" => {
+                let mut cursor = parent.walk();
+                let guard = parent
+                    .named_children(&mut cursor)
+                    .take_while(|statement| *statement != current)
+                    .filter_map(|statement| exit_guard_dialect(statement, source))
+                    .last();
+                if let Some(dialect) = guard.or_else(|| clause_dialect(parent, source)) {
+                    return Some(dialect);
+                }
+            }
+            _ => {}
+        }
+        current = parent;
+    }
+    None
+}
+
+/// The database the conditions of the `if` statement fix in the body of its `if`, `elif` or
+/// `else` clause `block`: the clause's own condition holds there, and the conditions before
+/// it in the statement do not, the nearest first.
+fn clause_dialect(block: Node, source: &str) -> Option<String> {
+    let clause = block.parent()?;
+    let statement = match clause.kind() {
+        "if_statement" => clause,
+        "elif_clause" | "else_clause" => clause
+            .parent()
+            .filter(|parent| parent.kind() == "if_statement")?,
+        _ => return None,
+    };
+    if let Some(dialect) = clause
+        .child_by_field_name("condition")
+        .and_then(|condition| condition_dialect(condition, true, source))
+    {
+        return Some(dialect);
+    }
+    if clause == statement {
+        return None;
+    }
+    let mut cursor = statement.walk();
+    let earlier = statement
+        .children_by_field_name("alternative", &mut cursor)
+        .take_while(|alternative| *alternative != clause)
+        .filter_map(|alternative| alternative.child_by_field_name("condition"))
+        .collect::<Vec<_>>();
+    earlier
+        .into_iter()
+        .rev()
+        .chain(statement.child_by_field_name("condition"))
+        .find_map(|condition| condition_dialect(condition, false, source))
+}
+
+/// The database the statements after `statement` run on when it is an `if` with no `elif`
+/// or `else` whose body ends with `return`, `raise`, `continue` or `break`: they run only
+/// where its condition does not hold.
+fn exit_guard_dialect(statement: Node, source: &str) -> Option<String> {
+    if statement.kind() != "if_statement" || statement.child_by_field_name("alternative").is_some()
+    {
+        return None;
+    }
+    let body = statement.child_by_field_name("consequence")?;
+    let mut cursor = body.walk();
+    let last = body
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() != "comment")
+        .last()?;
+    if !matches!(
+        last.kind(),
+        "return_statement" | "raise_statement" | "continue_statement" | "break_statement"
+    ) {
+        return None;
+    }
+    condition_dialect(statement.child_by_field_name("condition")?, false, source)
+}
+
+/// The database `<expr>.dialect.name` is where `condition` is `holds`, when that fixes it:
+/// `== "<name>"` holds, or `!= "<name>"` does not, in either operand order, alone or as a
+/// part of `and` that holds, of `or` that does not, or under `not`.
+fn condition_dialect(condition: Node, holds: bool, source: &str) -> Option<String> {
+    match condition.kind() {
+        "parenthesized_expression" => condition_dialect(condition.named_child(0)?, holds, source),
+        "not_operator" => {
+            condition_dialect(condition.child_by_field_name("argument")?, !holds, source)
+        }
+        "boolean_operator" => {
+            let operator = condition.child_by_field_name("operator")?.kind();
+            if (operator == "and") != holds {
+                return None;
+            }
+            condition_dialect(condition.child_by_field_name("left")?, holds, source).or_else(|| {
+                condition_dialect(condition.child_by_field_name("right")?, holds, source)
+            })
+        }
+        "comparison_operator" => {
+            let mut cursor = condition.walk();
+            let operators = condition
+                .children_by_field_name("operators", &mut cursor)
+                .map(|operator| operator.kind())
+                .collect::<Vec<_>>();
+            let equal = match operators.as_slice() {
+                ["=="] => true,
+                ["!=" | "<>"] => false,
+                _ => return None,
+            };
+            if equal != holds {
+                return None;
+            }
+            let mut cursor = condition.walk();
+            let operands = condition
+                .named_children(&mut cursor)
+                .filter(|operand| operand.kind() != "comment")
+                .collect::<Vec<_>>();
+            let [left, right] = operands.as_slice() else {
+                return None;
+            };
+            let literal = if is_dialect_name(*left, source) {
+                right
+            } else if is_dialect_name(*right, source) {
+                left
+            } else {
+                return None;
+            };
+            if literal.kind() != "string" {
+                return None;
+            }
+            parse_string_literal(literal.utf8_text(source.as_bytes()).ok()?)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `node` is `<expr>.dialect.name`, the name SQLAlchemy gives a connection's,
+/// engine's or session bind's database.
+fn is_dialect_name(node: Node, source: &str) -> bool {
+    let attribute_is = |node: Node, name: &str| {
+        node.kind() == "attribute"
+            && node
+                .child_by_field_name("attribute")
+                .and_then(|attribute| attribute.utf8_text(source.as_bytes()).ok())
+                == Some(name)
+    };
+    attribute_is(node, "name")
+        && node
+            .child_by_field_name("object")
+            .is_some_and(|object| attribute_is(object, "dialect"))
+}
+
 fn template_profile_metadata(arg: &TypeExpr) -> Option<String> {
     let TypeExpr::StringLiteral(value) = arg else {
         return None;
@@ -4096,6 +4407,9 @@ fn merge_resolved_type_info(target: &mut ResolvedTypeInfo, other: ResolvedTypeIn
     }
     if target.template_profile.is_none() {
         target.template_profile = other.template_profile;
+    }
+    if target.template_dialects.is_empty() {
+        target.template_dialects = other.template_dialects;
     }
     for value_type in other.value_types {
         push_value_type(&mut target.value_types, value_type);
@@ -6219,6 +6533,7 @@ impl ProcessorHint {
             language: self.language.to_string(),
             profile: self.profile.map(str::to_string),
             library: self.library.map(str::to_string),
+            dialects: Vec::new(),
             detection: LanguageDetection::CalleeInference,
         }
     }
@@ -6293,6 +6608,12 @@ pub struct TemplateStringInfo {
     pub language_detection: Option<LanguageDetection>,
     pub profile: Option<String>,
     pub library: Option<String>,
+    /// The dialects the template's language marker names, as written, such as `sqlite` in
+    /// `Annotated[Template, Sql(dialect="sqlite")]`.
+    pub marker_dialects: Vec<String>,
+    /// The database an enclosing `<expr>.dialect.name` comparison selects for a SQL
+    /// template, as written, such as `sqlite` in `if conn.dialect.name == "sqlite":`.
+    pub branch_dialect: Option<String>,
     pub string_start: String,
     pub string_end: String,
     pub location: Location,
@@ -7128,6 +7449,30 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn marker_call_dialects_reads_string_literals_only() {
+        for (args, dialects) in [
+            (r#"dialect="sqlite""#, &["sqlite"][..]),
+            (r#"dialect = 'sqlite'"#, &["sqlite"]),
+            (
+                r#"dialect=("postgresql", "sqlite")"#,
+                &["postgresql", "sqlite"],
+            ),
+            (r#"dialect=("sqlite",)"#, &["sqlite"]),
+            (r#"dialect=["mysql", 'sqlite']"#, &["mysql", "sqlite"]),
+            (r#"strict=True, dialect="duckdb""#, &["duckdb"]),
+            (r#""sqlite""#, &[]),
+            (r#"name="sqlite""#, &[]),
+            ("dialect=DIALECT", &[]),
+            (r#"dialect=("sqlite", DIALECT)"#, &[]),
+            (r#"dialect=f"{name}""#, &[]),
+            ("dialect=()", &[]),
+            ("", &[]),
+        ] {
+            assert_eq!(marker_call_dialects(args), dialects, "{args}");
+        }
+    }
+
+    #[test]
     fn scalar_annotations_allow_only_builtin_scalars_and_none() {
         let (number, string, none) = (Scalars::NUMBER, Scalars::STRING, Scalars::NONE);
         for (annotation, scalar) in [
@@ -7578,6 +7923,8 @@ html = t"""
             language_detection: Some(LanguageDetection::Annotation),
             profile: None,
             library: None,
+            marker_dialects: Vec::new(),
+            branch_dialect: None,
             string_start: "t\"".to_string(),
             string_end: "\"".to_string(),
             location: Location {
@@ -7649,6 +7996,8 @@ html = t"""
             language_detection: Some(LanguageDetection::Annotation),
             profile: None,
             library: None,
+            marker_dialects: Vec::new(),
+            branch_dialect: None,
             string_start: "t\"".to_string(),
             string_end: "\"".to_string(),
             location: Location {

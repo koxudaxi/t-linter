@@ -96,6 +96,29 @@ impl SqlDialect {
         }
     }
 
+    /// The database or SQL variant the dialect stands for, as a message names it.
+    #[must_use]
+    pub const fn database_name(self) -> &'static str {
+        match self {
+            Self::Generic => "Generic SQL",
+            Self::PostgreSql => "PostgreSQL",
+            Self::MySql => "MySQL",
+            Self::Sqlite => "SQLite",
+            Self::MsSql => "SQL Server",
+            Self::Snowflake => "Snowflake",
+            Self::BigQuery => "BigQuery",
+            Self::DuckDb => "DuckDB",
+            Self::Redshift => "Redshift",
+            Self::ClickHouse => "ClickHouse",
+            Self::Hive => "Hive",
+            Self::Ansi => "ANSI SQL",
+            Self::Databricks => "Databricks",
+            Self::Spark => "Spark SQL",
+            Self::Oracle => "Oracle",
+            Self::Teradata => "Teradata",
+        }
+    }
+
     /// Other names `sqlparser` accepts for the dialect.
     const fn aliases(self) -> &'static [&'static str] {
         match self {
@@ -1475,7 +1498,7 @@ impl<'a> RenderedSql<'a> {
         Some(MisspeltKeyword {
             word: word.value.clone(),
             keyword,
-            database: exact.database,
+            database: exact.dialect.database_name(),
             span: self.source_span(start, end),
         })
     }
@@ -1975,9 +1998,8 @@ type ExactParse = fn(&str) -> Result<usize, (String, Option<usize>)>;
 /// A database's own grammar.
 #[derive(Clone, Copy)]
 struct ExactGrammar {
-    /// The database, as a message names it.
-    database: &'static str,
-    /// The dialect the SQL is rendered in for the database, as its parameters are written.
+    /// The dialect the SQL is rendered in for the database, as its parameters are written,
+    /// which names the database in messages.
     dialect: SqlDialect,
     parse: ExactParse,
     /// Whether a word is one of the database's keywords, in any case.
@@ -1985,14 +2007,12 @@ struct ExactGrammar {
 }
 
 const SQLITE_GRAMMAR: ExactGrammar = ExactGrammar {
-    database: "SQLite",
     dialect: SqlDialect::Sqlite,
     parse: parse_sqlite,
     is_keyword: is_sqlite_keyword,
 };
 
 const POSTGRESQL_GRAMMAR: ExactGrammar = ExactGrammar {
-    database: "PostgreSQL",
     dialect: SqlDialect::PostgreSql,
     parse: parse_postgresql,
     is_keyword: is_postgresql_keyword,

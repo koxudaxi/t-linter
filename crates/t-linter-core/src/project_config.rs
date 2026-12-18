@@ -45,9 +45,10 @@ impl<'de> Deserialize<'de> for RuleSeverity {
 #[serde(default, rename_all = "kebab-case")]
 pub struct SqlConfig {
     pub library: Option<String>,
-    /// The SQL dialect of templates whose library does not fix one, as psycopg does.
-    #[serde(deserialize_with = "deserialize_optional_sql_dialect")]
-    pub dialect: Option<String>,
+    /// The SQL dialects of templates whose library does not fix one, as psycopg does: the
+    /// databases the SQL runs on. `dialect = "mysql"` names one.
+    #[serde(deserialize_with = "deserialize_optional_sql_dialects")]
+    pub dialect: Option<Vec<String>>,
     #[serde(alias = "databaseUrl")]
     pub database_url: Option<String>,
     #[serde(alias = "searchPath")]
@@ -135,18 +136,64 @@ pub fn find_config_root(start_dir: &Path) -> PathBuf {
     start_dir.to_path_buf()
 }
 
-fn deserialize_optional_sql_dialect<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+/// A dialect name, or a list of them.
+fn deserialize_optional_sql_dialects<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let dialect = Option::<String>::deserialize(deserializer)?;
+    struct Dialects(Vec<String>);
+
+    impl<'de> Deserialize<'de> for Dialects {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            struct Names;
+
+            impl<'de> serde::de::Visitor<'de> for Names {
+                type Value = Vec<String>;
+
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("a SQL dialect name or a list of them")
+                }
+
+                fn visit_str<E>(self, dialect: &str) -> Result<Self::Value, E> {
+                    Ok(vec![dialect.to_string()])
+                }
+
+                fn visit_seq<A>(self, mut items: A) -> Result<Self::Value, A::Error>
+                where
+                    A: serde::de::SeqAccess<'de>,
+                {
+                    let mut dialects = Vec::new();
+                    while let Some(dialect) = items.next_element()? {
+                        dialects.push(dialect);
+                    }
+                    Ok(dialects)
+                }
+            }
+
+            deserializer.deserialize_any(Names).map(Self)
+        }
+    }
+
+    let Some(Dialects(dialects)) = Option::<Dialects>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if dialects.is_empty() {
+        return Err(serde::de::Error::custom(
+            "`dialect` is an empty list; name at least one SQL dialect",
+        ));
+    }
     #[cfg(feature = "sql")]
-    if let Some(dialect) = &dialect {
+    for dialect in &dialects {
         dialect
             .parse::<tstring_sql::SqlDialect>()
             .map_err(serde::de::Error::custom)?;
     }
-    Ok(dialect)
+    Ok(Some(dialects))
 }
 
 fn deserialize_optional_line_length<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
@@ -244,8 +291,39 @@ mod tests {
 
         let config = load_project_config(temp.path()).expect("load config");
 
-        assert_eq!(config.sql.dialect.as_deref(), Some("mysql"));
+        assert_eq!(config.sql.dialect, Some(vec!["mysql".to_string()]));
         assert_eq!(config.sql.library, None);
+    }
+
+    #[test]
+    fn load_project_config_reads_a_list_of_sql_dialects() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("pyproject.toml"),
+            "[tool.t-linter.sql]\ndialect = [\"postgresql\", \"sqlite\"]\n",
+        )
+        .expect("write pyproject");
+
+        let config = load_project_config(temp.path()).expect("load config");
+
+        assert_eq!(
+            config.sql.dialect,
+            Some(vec!["postgresql".to_string(), "sqlite".to_string()])
+        );
+    }
+
+    #[test]
+    fn load_project_config_rejects_an_empty_list_of_sql_dialects() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(
+            temp.path().join("pyproject.toml"),
+            "[tool.t-linter.sql]\ndialect = []\n",
+        )
+        .expect("write pyproject");
+
+        let error = load_project_config(temp.path()).expect_err("empty dialect list");
+
+        assert!(format!("{error:#}").contains("`dialect` is an empty list"));
     }
 
     #[cfg(feature = "sql")]
@@ -261,6 +339,16 @@ mod tests {
         let error = load_project_config(temp.path()).expect_err("invalid dialect");
 
         assert!(error.to_string().contains("Failed to parse"));
+        assert!(format!("{error:#}").contains("Unsupported SQL dialect \"postgre\""));
+
+        fs::write(
+            temp.path().join("pyproject.toml"),
+            "[tool.t-linter.sql]\ndialect = [\"sqlite\", \"postgre\"]\n",
+        )
+        .expect("write pyproject");
+
+        let error = load_project_config(temp.path()).expect_err("invalid dialect in a list");
+
         assert!(format!("{error:#}").contains("Unsupported SQL dialect \"postgre\""));
     }
 

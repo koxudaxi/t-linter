@@ -2060,6 +2060,383 @@ query: Annotated[Template, "sql"] = t"SELECT 1"
     let _ = fs::remove_dir_all(dir);
 }
 
+/// What `check` reports for `query.py` with `[tool.t-linter.sql]` set to `sql_config`, as
+/// (line, rule, severity, message).
+fn sql_dialect_findings(
+    name: &str,
+    sql_config: &str,
+    source: &str,
+) -> Vec<(u64, String, String, String)> {
+    let dir = test_dir(name);
+    write_file(
+        &dir.join("pyproject.toml"),
+        &format!("[tool.t-linter.sql]\n{sql_config}"),
+    );
+    write_file(&dir.join("query.py"), source);
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let _ = fs::remove_dir_all(dir);
+    json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            (
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["rule"].as_str().unwrap().to_string(),
+                diagnostic["severity"].as_str().unwrap().to_string(),
+                diagnostic["message"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn finding(line: u64, rule: &str, severity: &str, message: &str) -> (u64, String, String, String) {
+    (
+        line,
+        rule.to_string(),
+        severity.to_string(),
+        message.to_string(),
+    )
+}
+
+const SQL_MARKER_CLASS: &str = r#"from typing import Annotated, Final
+from string.templatelib import Template
+
+from sqlalchemy import tstring
+
+
+class Sql:
+    tstring_language: Final = "sql"
+
+    def __init__(self, dialect: str | tuple[str, ...] = "generic") -> None:
+        self.dialect = dialect
+
+"#;
+
+/// `PRAGMA` parses in SQLite only, `DIV` in MySQL only and `TOP` with brackets in SQLite
+/// and SQL Server, which the marker, the branch or the config select.
+const NOT_POSTGRESQL: &str = "Expected: a concrete value, found: WAL";
+const NOT_MYSQL_DIV: &str = "Unsupported operator: DIV";
+
+#[test]
+fn check_sql_marker_names_the_dialects_of_its_templates() {
+    let source = format!(
+        r#"{SQL_MARKER_CLASS}
+type SqliteQuery = Annotated[Template, Sql(dialect="sqlite")]
+
+
+def run_mssql(query: Annotated[Template, Sql(dialect="mssql")]) -> None: ...
+def run_both(query: Annotated[Template, Sql(dialect=("postgresql", "sqlite"))]) -> None: ...
+def run_listed(query: Annotated[Template, Sql(dialect=["mysql", "sqlite"])]) -> None: ...
+def run_default(query: Annotated[Template, Sql()]) -> None: ...
+
+
+pragma: SqliteQuery = t"PRAGMA journal_mode=WAL"
+run_mssql(t"SELECT TOP 5 [id] FROM [users]")
+run_both(t"PRAGMA journal_mode=WAL")
+run_both(t"SELEC 1")
+run_listed(t"SELECT a DIV 2 FROM t FORCE INDEX (i)")
+run_default(t"SELECT TOP 5 [id] FROM [users]")
+"#
+    );
+
+    // `Sql()` names no dialect, so the configured one applies.
+    assert_eq!(
+        sql_dialect_findings("sql-marker-dialects", "dialect = \"mssql\"\n", &source),
+        [
+            finding(
+                25,
+                "embedded-parse-error",
+                "error",
+                &format!("PostgreSQL: {NOT_POSTGRESQL}")
+            ),
+            finding(
+                26,
+                "embedded-parse-error",
+                "error",
+                "Expected: an SQL statement, found: SELEC"
+            ),
+            finding(
+                27,
+                "embedded-parse-error",
+                "error",
+                &format!("SQLite: {NOT_MYSQL_DIV}")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn check_reports_unknown_sql_marker_dialects_at_the_marker() {
+    let source = format!(
+        r#"{SQL_MARKER_CLASS}
+def run(query: Annotated[Template, Sql(dialect=("sqlite", "postgre"))]) -> None: ...
+def run_unknown(query: Annotated[Template, Sql(dialect="mysqll")]) -> None: ...
+
+
+run(t"PRAGMA journal_mode=WAL")
+run_unknown(t"PRAGMA journal_mode=WAL")
+"#
+    );
+    let dir = test_dir("sql-marker-unknown-dialect");
+    write_file(
+        &dir.join("pyproject.toml"),
+        "[tool.t-linter.sql]\ndialect = \"postgresql\"\n",
+    );
+    write_file(&dir.join("query.py"), &source);
+
+    let output = run_check(&dir, &["check", "query.py", "--format", "json"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let diagnostics = json["diagnostics"].as_array().unwrap();
+
+    // The known name still applies; a marker that names no known dialect leaves the
+    // template to the config.
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(diagnostics.len(), 3, "{stdout}");
+    for (diagnostic, (line, column, end_column, name)) in diagnostics
+        .iter()
+        .zip([(14, 36, 70, "postgre"), (15, 44, 65, "mysqll")])
+    {
+        assert_eq!(diagnostic["rule"], "template-metadata-unknown-dialect");
+        assert_eq!(diagnostic["severity"], "error");
+        assert_eq!(diagnostic["start_line"], line);
+        assert_eq!(diagnostic["start_column"], column);
+        assert_eq!(diagnostic["end_column"], end_column);
+        assert!(
+            diagnostic["message"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("Unsupported SQL dialect \"{name}\".")),
+            "{stdout}"
+        );
+    }
+    assert_eq!(diagnostics[2]["rule"], "embedded-parse-error");
+    assert_eq!(diagnostics[2]["start_line"], 19);
+    assert_eq!(diagnostics[2]["message"], NOT_POSTGRESQL);
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn check_sql_dialect_name_branches_select_the_dialect() {
+    let source = r#"from typing import Annotated
+from string.templatelib import Template
+
+from sqlalchemy import tstring
+
+
+def narrowed(conn, op, session):
+    if conn.dialect.name == "sqlite":
+        tstring(t"PRAGMA journal_mode=WAL")
+    if "sqlite" == conn.dialect.name:
+        tstring(t"PRAGMA journal_mode=WAL")
+    if conn.dialect.name == "postgresql":
+        pass
+    elif conn.dialect.name == "sqlite":
+        tstring(t"PRAGMA journal_mode=WAL")
+    if op.get_bind().dialect.name != "sqlite":
+        pass
+    else:
+        tstring(t"PRAGMA journal_mode=WAL")
+    if conn.dialect.name == "mariadb":
+        tstring(t"SELECT a DIV 2 FROM t FORCE INDEX (i)")
+    if conn.dialect.name == "sqlite" and session is not None:
+        query: Annotated[Template, "sql"] = t"PRAGMA journal_mode=WAL"
+    stmt = tstring(t"PRAGMA journal_mode=WAL") if session.bind.dialect.name == "sqlite" else None
+    if conn.dialect.name != "sqlite":
+        pass
+    elif session is None:
+        tstring(t"PRAGMA journal_mode=WAL")
+    if not conn.dialect.name != "sqlite":
+        tstring(t"PRAGMA journal_mode=WAL")
+    for table in ("users", "orders"):
+        if conn.dialect.name != "sqlite":
+            continue
+        tstring(t"PRAGMA journal_mode=WAL")
+    if conn.dialect.name != "sqlite":
+        # Nothing to do elsewhere.
+        return
+    with conn.begin():
+        tstring(t"PRAGMA journal_mode=WAL")
+
+
+def not_narrowed(conn):
+    if conn.dialect.name != "sqlite":
+        pass
+    tstring(t"PRAGMA journal_mode=WAL")
+    if conn.dialect.name == "sqlite":
+
+        def later():
+            tstring(t"PRAGMA journal_mode=WAL")
+
+    if conn.dialect.name == "cockroachdb":
+        tstring(t"PRAGMA journal_mode=WAL")
+    name = conn.dialect.name
+    if name == "sqlite":
+        tstring(t"PRAGMA journal_mode=WAL")
+    if conn.dialect.name == "sqlite":
+        pass
+    else:
+        tstring(t"PRAGMA journal_mode=WAL")
+
+
+def guard_with_else(conn):
+    if conn.dialect.name != "sqlite":
+        return
+    else:
+        pass
+    tstring(t"PRAGMA journal_mode=WAL")
+
+
+def or_guard(conn, session):
+    if conn.dialect.name == "sqlite" or session is None:
+        tstring(t"PRAGMA journal_mode=WAL")
+    if conn.dialect.name != "sqlite" or session is None:
+        raise RuntimeError("SQLite only")
+    tstring(t"PRAGMA journal_mode=WAL")
+"#;
+
+    let error = |line| finding(line, "embedded-parse-error", "error", NOT_POSTGRESQL);
+    assert_eq!(
+        sql_dialect_findings("sql-dialect-branches", "dialect = \"postgresql\"\n", source),
+        [
+            error(45),
+            error(49),
+            error(52),
+            error(55),
+            error(59),
+            error(67),
+            error(72)
+        ]
+    );
+}
+
+#[test]
+fn check_sql_dialect_list_checks_templates_in_every_dialect() {
+    let source = r#"from sqlalchemy import tstring
+
+name = "a"
+tstring(t"SELECT * FROM users WHERE name LIKE '%{name}%'")
+tstring(t"PRAGMA journal_mode=WAL")
+tstring(t"CREATE TABLE a (id int); CREATE INDEX a_id ON a (id)")
+tstring(t"SELECT a DIV 2 FROM t FORCE INDEX (i)")
+"#;
+
+    // A finding of both dialects is reported once, as the most severe: sqlite3 rejects
+    // what psycopg2 runs. A finding of one dialect names its database.
+    assert_eq!(
+        sql_dialect_findings(
+            "sql-dialect-list",
+            "dialect = [\"postgresql\", \"sqlite\"]\n",
+            source
+        ),
+        [
+            finding(
+                4,
+                "sql-interpolation-in-quotes",
+                "error",
+                "SQLAlchemy binds the value as a parameter, which the database does not \
+                 substitute inside a string literal; pass the whole string as the value"
+            ),
+            finding(
+                5,
+                "embedded-parse-error",
+                "error",
+                &format!("PostgreSQL: {NOT_POSTGRESQL}")
+            ),
+            finding(
+                6,
+                "sql-multi-statement",
+                "error",
+                "SQLAlchemy sends the statements in one call, and sqlite3 executes one \
+                 statement at a time; split into separate execute() calls"
+            ),
+            finding(7, "embedded-parse-error", "error", NOT_MYSQL_DIV),
+        ]
+    );
+    // One dialect in a list reads as that dialect alone.
+    assert_eq!(
+        sql_dialect_findings("sql-dialect-list-one", "dialect = [\"sqlite\"]\n", source),
+        sql_dialect_findings("sql-dialect-string", "dialect = \"sqlite\"\n", source)
+    );
+}
+
+#[test]
+fn check_sql_dialect_marker_wins_over_branch_and_branch_over_config() {
+    let source = format!(
+        r#"{SQL_MARKER_CLASS}
+def run_sqlite(query: Annotated[Template, Sql(dialect="sqlite")]) -> None: ...
+
+
+def f(conn):
+    if conn.dialect.name == "mysql":
+        run_sqlite(t"PRAGMA journal_mode=WAL")
+        tstring(t"SELECT a DIV 2 FROM t FORCE INDEX (i)")
+        tstring(t"PRAGMA journal_mode=WAL")
+    tstring(t"SELECT a DIV 2 FROM t FORCE INDEX (i)")
+"#
+    );
+
+    assert_eq!(
+        sql_dialect_findings(
+            "sql-dialect-precedence",
+            "dialect = [\"postgresql\", \"sqlite\"]\n",
+            &source
+        ),
+        [
+            finding(
+                21,
+                "embedded-parse-error",
+                "error",
+                "Expected: a concrete value, found: WAL"
+            ),
+            finding(22, "embedded-parse-error", "error", NOT_MYSQL_DIV),
+        ]
+    );
+}
+
+#[test]
+fn check_psycopg_templates_parse_as_postgresql_whatever_the_marker_or_branch() {
+    let source = format!(
+        r#"{SQL_MARKER_CLASS}
+import psycopg
+
+
+def run_mysql(query: Annotated[Template, Sql(dialect="mysql")]) -> None: ...
+
+
+def f(engine, conn: psycopg.Connection):
+    if engine.dialect.name == "mysql":
+        conn.execute(t"SELECT `id` FROM users")
+    query: Annotated[Template, Sql(dialect="mysql")] = t"SELECT `id` FROM users"
+    run_mysql(t"SELECT `id` FROM users")
+"#
+    );
+
+    // `library = "psycopg"` makes every SQL template a psycopg template.
+    let lines = sql_dialect_findings(
+        "psycopg-marker-branch",
+        "library = \"psycopg\"\ndialect = \"mysql\"\n",
+        &source,
+    )
+    .into_iter()
+    .map(|(line, rule, _, _)| (line, rule))
+    .collect::<Vec<_>>();
+    assert_eq!(
+        lines,
+        [
+            (22, "embedded-parse-error".to_string()),
+            (23, "embedded-parse-error".to_string()),
+            (24, "embedded-parse-error".to_string()),
+        ]
+    );
+}
+
 #[test]
 fn check_sqlalchemy_tstring_is_detected_through_each_import_form() {
     let dir = test_dir("sqlalchemy-detection");

@@ -238,6 +238,23 @@ t-linter stats .
 t-linter stats . --format json
 ```
 
+### SQL Dialect
+
+psycopg templates always parse as PostgreSQL, and other SQL templates as
+generic SQL unless a dialect is chosen. Set `dialect` to the database the
+project runs on, or list every database the same SQL runs on, such as SQLite in
+tests and PostgreSQL in production:
+
+```toml
+[tool.t-linter.sql]
+dialect = ["postgresql", "sqlite"]
+```
+
+A marker, as in `Annotated[Template, Sql(dialect="sqlite")]`, or a branch, as in
+`if conn.dialect.name == "sqlite":`, selects the dialect of the templates it
+covers. See [SQL Notes](docs/supported-languages.md#sql-notes) for how the
+three combine.
+
 ### SQL Catalog Cache
 
 For psycopg SQL templates, t-linter can cache PostgreSQL describe metadata and

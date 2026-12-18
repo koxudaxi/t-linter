@@ -82,8 +82,8 @@ aliased_payload: OrderPayload = t'{"id": {order_id}}'
 
 `Annotated[Template, Json]` uses the marker class with its defaults.
 `Annotated[Template, Json()]` uses a marker instance. Marker kwargs such as
-`schema=Order` or future dialect/options belong to the marker, not to the core
-language protocol.
+`schema=Order`, or the `dialect` of a SQL marker (see [SQL Notes](#sql-notes)),
+belong to the marker, not to the core language protocol.
 
 Do not combine string language metadata and marker language metadata for new
 code. If the string and marker agree, t-linter reports a redundant-language
@@ -115,32 +115,126 @@ config: Annotated[Template, YamlTemplate()] = t"name: {name}"
 ## SQL Notes
 
 SQL templates annotated as `"sql"` are always validated by the `tstring-sql`
-backend, which parses the SQL in one dialect and knows what each interpolation
-becomes in it. Parse errors point at the static text or the interpolation that
-breaks the statement, and name an interpolation as it is written, such as
-`{table}`.
+backend, which parses the SQL in the template's dialect and knows what each
+interpolation becomes in it. Parse errors point at the static text or the
+interpolation that breaks the statement, and name an interpolation as it is
+written, such as `{table}`.
 
-SQL templates parse as generic SQL unless their library speaks one dialect
-only, as psycopg does. Set the dialect your database speaks with `dialect`:
+A template's dialects are the databases its SQL runs on. The most specific
+source decides them:
+
+1. A psycopg template parses as PostgreSQL, whatever the other sources say.
+2. The `dialect` keyword of the template's marker, as in
+   `Annotated[Template, Sql(dialect="sqlite")]`.
+3. A comparison of `<expr>.dialect.name` around the template, as in
+   `if conn.dialect.name == "sqlite":`.
+4. `dialect` in `[tool.t-linter.sql]`.
+5. Otherwise, generic SQL.
+
+Set `dialect` to the database the project runs on in production:
 
 ```toml
 [tool.t-linter.sql]
-dialect = "mysql"
+dialect = "postgresql"
 ```
+
+A project that runs the same SQL on more than one database, such as SQLite in
+tests and PostgreSQL in production, lists them all:
+
+```toml
+[tool.t-linter.sql]
+dialect = ["postgresql", "sqlite"]
+```
+
+Each template is then checked in every listed dialect, unless its marker or a
+branch around it selects its own, and a diagnostic is reported when any of them
+reports it. A finding that several dialects report,
+with the same rule and range, is reported once, with the most severe severity
+and the message that goes with it: `LIKE '%{name}%'` in a SQLAlchemy template
+is an error on SQLite and a warning elsewhere, so it is one error. A finding
+that only some of the dialects report starts with the names of their databases,
+as in `SQLite: Expected: FROM, found: users`. With one dialect, messages have no
+such prefix.
 
 Supported dialects: `generic` (default), `postgresql` (or `postgres`), `mysql`,
 `sqlite`, `mssql`, `snowflake`, `bigquery`, `duckdb`, `redshift`,
 `clickhouse`, `hive`, `ansi`, `databricks`, `spark` (or `sparksql`), `oracle`,
-and `teradata`. Names are case-insensitive. An unknown name is a configuration
-error. The `postgresql` dialect also takes `DO` blocks, such as
-`DO $$ ... $$` and `DO LANGUAGE plpgsql $$ ... $$`; an interpolation in the
-block is inside its string.
+and `teradata`. Names are case-insensitive. An unknown name in `dialect` is a
+configuration error, as is an empty list. The `postgresql` dialect also takes
+`DO` blocks, such as `DO $$ ... $$` and `DO LANGUAGE plpgsql $$ ... $$`; an
+interpolation in the block is inside its string.
+
+A marker class that declares the SQL language, as in
+[Template Metadata Markers](#template-metadata-markers), names the dialects of
+the templates it annotates with its `dialect` keyword, a string or a tuple or
+list of strings. Code that runs on one database only selects that database's
+dialect with a `dialect.name` comparison:
+
+```python
+from typing import Annotated, Final
+from string.templatelib import Template
+
+from sqlalchemy import tstring
+
+
+class Sql:
+    tstring_language: Final = "sql"
+    def __init__(self, dialect: str | tuple[str, ...] = "generic") -> None: ...
+
+
+type PortableQuery = Annotated[Template, Sql(dialect=("postgresql", "sqlite"))]
+
+
+def run_on_sqlite(query: Annotated[Template, Sql(dialect="sqlite")]) -> None: ...
+
+
+def tune(conn) -> None:
+    if conn.dialect.name == "postgresql":
+        conn.execute(tstring(t"VACUUM (ANALYZE) users"))
+    if conn.dialect.name != "sqlite":
+        return
+    conn.execute(tstring(t"PRAGMA journal_mode=WAL"))
+
+
+run_on_sqlite(t"PRAGMA optimize")
+count: PortableQuery = t"SELECT count(*) FROM users"
+```
+
+t-linter reads the marker's `dialect` keyword when its value is written as a
+literal; a marker without it, such as `Sql()` or `Sql`, leaves the choice to the
+branch and the config. A name it does not know is reported as
+`template-metadata-unknown-dialect` at the marker, and the names it knows still
+apply.
+
+A `dialect.name` comparison selects the dialect of SQLAlchemy templates and of
+SQL templates without a library. A template is checked as `<name>` alone where
+the code runs only when `<expr>.dialect.name` is `"<name>"`:
+
+- in the body of `if <expr>.dialect.name == "<name>":`, or of an `elif` with
+  that condition;
+- in the `else` of `if <expr>.dialect.name != "<name>":`, or in an `elif` after
+  it;
+- in the branch of a conditional expression whose condition says so, as in
+  `tstring(t"...") if conn.dialect.name == "sqlite" else None`;
+- in the statements that follow `if <expr>.dialect.name != "<name>":` in the
+  same block, when its body ends with `return`, `raise`, `continue` or `break`
+  and it has no `elif` or `else`.
+
+`<expr>` is any expression, such as `conn`, `engine`, `session.bind` or
+`op.get_bind()`. The operands may be in either order, and a comparison joined
+with `and`, `or` or `not` counts where it still fixes the name, as in
+`if conn.dialect.name == "sqlite" and fast:`. The innermost condition wins. A
+function or lambda defined in the branch is not covered, since it may run
+anywhere, and a variable that holds the name, as in
+`name = conn.dialect.name`, is not followed. The names are SQLAlchemy's:
+`postgresql`, `sqlite`, `mysql`, `mariadb` (checked as `mysql`), `mssql`,
+`oracle`, and the supported dialects above. Another name selects nothing.
 
 Each dialect's syntax is that of the `sqlparser` crate, which lacks parts of
-some databases' grammars. With `dialect = "sqlite"` and with `postgresql`
-(psycopg templates included), SQL that `sqlparser` rejects is also parsed with
+some databases' grammars. In the `sqlite` and `postgresql` dialects (psycopg
+templates included), SQL that `sqlparser` rejects is also parsed with
 the database's own grammar: SQLite's (the `sqlite3-parser` crate) or the
-PostgreSQL server's (the `pg_query` crate). With no dialect set (`generic`),
+PostgreSQL server's (the `pg_query` crate). In the `generic` dialect,
 which names no database, SQLite's grammar judges it. PostgreSQL's does not
 there: it reads a name before a string as a typed literal, as in
 `date '2024-01-01'`, so it would take two interpolations side by side, such as
@@ -220,8 +314,8 @@ statement in it, except in a pipeline (`with conn.pipeline():`), where psycopg
 uses the extended protocol, which runs one statement. t-linter does not see
 whether a query runs in a pipeline.
 
-psycopg templates always parse as PostgreSQL, whatever `dialect` says, and each
-interpolation parses as what psycopg makes of it:
+psycopg templates always parse as PostgreSQL, whatever `dialect` or a marker
+says, and each interpolation parses as what psycopg makes of it:
 
 | Interpolation | psycopg sends | Parses where SQL takes |
 |---------------|---------------|------------------------|
@@ -312,14 +406,14 @@ template is not SQLAlchemy SQL. To apply SQLAlchemy's rules to templates
 annotated as `"sql"`, set `library = "sqlalchemy"`.
 
 The engine URL picks the database at runtime, so SQLAlchemy templates parse in
-the configured `dialect`. Each interpolation parses as what SQLAlchemy makes of
+the dialects chosen as above. Each interpolation parses as what SQLAlchemy makes of
 it:
 
 | Interpolation | SQLAlchemy sends | Parses where SQL takes |
 |---------------|------------------|------------------------|
 | A call of `text()`, `tstring()`, `literal_column()`, `TextClause()` or `TString()` from `sqlalchemy`, `sqlalchemy.sql`, `sqlalchemy.sql.expression` or `sqlalchemy.sql.elements` | its SQL text as written | anything: a template with such an interpolation reports no parse error |
 | A call through `func`, such as `{func.count(User.id)}` | a function call | a function call, which `OVER`, `FILTER` or `WITHIN GROUP` may follow |
-| A Python literal other than `None`, such as `{5}` or `{'a'}`, or a name the module binds only to such literals or to a parameter or variable annotated with `int`, `float`, `str` or `bool`, alone or through `Literal`, `Union` or `Annotated`: `{n}` after `n = 5`, `{user_id}` in `def f(user_id: int)`, `{tbl}` in `for tbl in ("users", "orders")` | a bound parameter, which drivers such as psycopg2, PostgreSQL's default, and the MySQL drivers write into the SQL as a literal | a value; with a `dialect` other than `sqlite`, whose sqlite3 binds every value, also a number for an `int`, `float` or `bool` and a string for a `str`, as in `VARCHAR({n})` or MySQL's `AS {label}` |
+| A Python literal other than `None`, such as `{5}` or `{'a'}`, or a name the module binds only to such literals or to a parameter or variable annotated with `int`, `float`, `str` or `bool`, alone or through `Literal`, `Union` or `Annotated`: `{n}` after `n = 5`, `{user_id}` in `def f(user_id: int)`, `{tbl}` in `for tbl in ("users", "orders")` | a bound parameter, which drivers such as psycopg2, PostgreSQL's default, and the MySQL drivers write into the SQL as a literal | a value; in a dialect other than `sqlite`, whose sqlite3 binds every value, also a number for an `int`, `float` or `bool` and a string for a `str`, as in `VARCHAR({n})` or MySQL's `AS {label}` |
 | Any other call into `sqlalchemy`, such as `{column('id')}`, `{select(...)}`, `{bindparam(...)}` or `{null()}`, `{None}`, or a name the module binds only to such calls or to values that may be `None`, such as `name: str \| None` | the SQL the element renders, or a bound parameter | a value, a name, `NULL`, or a parenthesized subquery or list |
 | Anything else, such as `{User.id}`, `{where}` or `{build_filter()}`, or a name whose value the module does not show, such as an unannotated parameter or an import, or binds to SQL text or to values of different kinds | a bound parameter, or the SQL of the element it holds, which may be `text()` or `tstring()` | what the row above parses as or, where the template is a statement, SQL text that starts the query or an `UPDATE`, as in `{base} WHERE ...` or `{head} SET ...`, continues it, as in `... FROM users u {joins} {where}`, or is empty |
 
@@ -364,10 +458,10 @@ SQLAlchemy templates report:
 | `sql-nested-template` | error | a raw nested t-string such as `{t'id = 1'}`, which SQLAlchemy binds as a value the driver rejects. When the template is passed to `tstring(...)` directly, the fix wraps the nested t-string in the same call. |
 | `sql-dict-needs-json-wrapper` | error | a dict literal. The fix writes `literal(..., JSON)` with the names the module imports from `sqlalchemy`, or as attributes of the imported `sqlalchemy` module; it is not offered when the module imports neither. |
 | `sql-in-clause` | warning | `IN ({ids})`, which fails when `ids` is a list, or `IN {ids}`, which runs only when `ids` is a SQL element that renders its own parentheses, such as `select(...)` or `bindparam('ids', ids, expanding=True)`; reported where the SQL parses with `{ids}` as the only item or the whole right side of an `IN` or `NOT IN` predicate, so not for `position('a' IN {s})`, and `{ids}` is not a call into `sqlalchemy` or a name the module binds only to such calls. A list the module binds the name to, as after `ids = [1, 2]`, is a parameter, so `IN {ids}` is a parse error instead. No fix: the right one depends on the value. |
-| `sql-multi-statement` | error or warning | more than one statement, which SQLAlchemy sends to the driver in one call. With `dialect = "sqlite"` an error: sqlite3 executes one statement at a time. Else a warning: mysqlclient and psycopg2 run every statement, while drivers such as PyMySQL, asyncpg and sqlite3 reject them. |
+| `sql-multi-statement` | error or warning | more than one statement, which SQLAlchemy sends to the driver in one call. In the `sqlite` dialect an error: sqlite3 executes one statement at a time. Else a warning: mysqlclient and psycopg2 run every statement, while drivers such as PyMySQL, asyncpg and sqlite3 reject them. |
 | `sql-static-placeholder` | error | a bound parameter that the template's text writes, as the dialect reads one, such as `WHERE id = :id`, `WHERE id = ?` or `WHERE id = $1`: SQLAlchemy sends the text as written and binds only interpolations, so the driver rejects it or reads another value. `@name`, a variable in MySQL and MSSQL, casts, strings and comments are not parameters. No fix: interpolate the value. |
-| `sql-interpolation-in-quotes` | error or warning | an interpolation that is not a call into `sqlalchemy`, or a name the module binds only to such calls, inside a string literal, a quoted identifier or a comment, such as `LIKE '%{name}%'`. SQLAlchemy binds it as a parameter, which the database does not substitute there, so the value is never used. With `dialect = "sqlite"` an error, comments included: sqlite3 rejects the parameter the SQL does not take ("Incorrect number of bindings supplied"). Else a warning: drivers that write values into the SQL, such as PyMySQL, mysqlclient and psycopg2, run it when the value is a number, and in a comment. A SQL element renders its SQL there as written and is not reported. No fix: joining the parts with `\|\|` is not concatenation in every database. |
-| `sql-interpolation-in-name` | error or warning | an interpolation that is not a call into `sqlalchemy`, or a name the module binds only to such calls, glued to the letters of a name, such as `FROM logs_{day}`: SQLAlchemy binds it as a parameter, which the database reads as part of that name. An error with `dialect = "sqlite"`, else a warning, as for `sql-interpolation-in-quotes`: drivers that write values into the SQL make a number part of the name. A SQL element, such as `{literal_column(day)}`, renders its SQL there and is not reported. No fix: interpolate a SQL element for the whole name, such as `table()` or `literal_column()`. |
+| `sql-interpolation-in-quotes` | error or warning | an interpolation that is not a call into `sqlalchemy`, or a name the module binds only to such calls, inside a string literal, a quoted identifier or a comment, such as `LIKE '%{name}%'`. SQLAlchemy binds it as a parameter, which the database does not substitute there, so the value is never used. In the `sqlite` dialect an error, comments included: sqlite3 rejects the parameter the SQL does not take ("Incorrect number of bindings supplied"). Else a warning: drivers that write values into the SQL, such as PyMySQL, mysqlclient and psycopg2, run it when the value is a number, and in a comment. A SQL element renders its SQL there as written and is not reported. No fix: joining the parts with `\|\|` is not concatenation in every database. |
+| `sql-interpolation-in-name` | error or warning | an interpolation that is not a call into `sqlalchemy`, or a name the module binds only to such calls, glued to the letters of a name, such as `FROM logs_{day}`: SQLAlchemy binds it as a parameter, which the database reads as part of that name. An error in the `sqlite` dialect, else a warning, as for `sql-interpolation-in-quotes`: drivers that write values into the SQL make a number part of the name. A SQL element, such as `{literal_column(day)}`, renders its SQL there and is not reported. No fix: interpolate a SQL element for the whole name, such as `table()` or `literal_column()`. |
 
 Tuple and set literals are not reported: SQLAlchemy binds them as
 they are, and whether that works depends on the driver. SQLAlchemy
