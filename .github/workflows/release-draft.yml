@@ -195,6 +195,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HAS_BC: ${{ steps.parse.outputs.has_breaking_changes }}
           BC_CONTENT: ${{ steps.parse.outputs.breaking_changes_content }}
+          PR_NUMBER: ${{ needs.resolve-pr.outputs.number }}
         run: |
           set -euo pipefail
 
@@ -275,6 +276,12 @@ jobs:
                 found { print }
               ')
             fi
+          fi
+
+          # A repeated run (for example after the label step failed) must not add the entry twice.
+          if [ -n "$BC_CONTENT" ] && printf '%s\n' "$EXISTING_BC" | grep -qF "(#$PR_NUMBER)"; then
+            echo "The draft already lists #$PR_NUMBER; keeping its entry"
+            BC_CONTENT=""
           fi
 
           FINAL_BC=""
