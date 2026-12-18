@@ -6768,7 +6768,10 @@ impl TemplateStringInfo {
         }
     }
 
-    pub fn formatted_literal(&self, content: &str) -> String {
+    /// The t-string literal for `content`, the template as a backend formatted it, or `None`
+    /// when the template's interpolations cannot be found in it.
+    pub fn formatted_literal(&self, content: &str) -> Option<String> {
+        let (segments, tail) = split_formatted_template_content(content, &self.parts)?;
         let preferred_quote = if !self.flags.is_triple && content.contains('\n') {
             '"'
         } else if self.string_start.contains('\'') {
@@ -6782,7 +6785,8 @@ impl TemplateStringInfo {
             && let Some((string_start, string_end)) =
                 choose_raw_delimiters(content, preferred_quote, self.flags.is_triple)
         {
-            return format!("{prefix}{string_start}{content}{string_end}");
+            let body = render_formatted_template_body(&segments, tail, |text, _| text.to_owned());
+            return Some(format!("{prefix}{string_start}{body}{string_end}"));
         }
 
         let normalized_prefix = normalize_literal_prefix(prefix, self.flags.is_raw);
@@ -6793,17 +6797,20 @@ impl TemplateStringInfo {
         } else {
             quote.to_string()
         };
-        let escaped_content = escape_formatted_template_content(
-            content,
-            quote,
-            use_triple,
-            self.parts.iter().filter_map(|part| match part {
-                TemplatePart::Interpolation(part) => Some(part.raw_source.as_str()),
-                TemplatePart::Static(_) => None,
-            }),
-        );
+        let body = render_formatted_template_body(&segments, tail, |text, before_interpolation| {
+            if before_interpolation {
+                escape_python_literal_content_with_options(
+                    &unescape_quote_before_raw_interpolation(text, quote, use_triple),
+                    quote,
+                    use_triple,
+                    false,
+                )
+            } else {
+                escape_python_literal_content(text, quote, use_triple)
+            }
+        });
 
-        format!("{normalized_prefix}{delimiter}{escaped_content}{delimiter}")
+        Some(format!("{normalized_prefix}{delimiter}{body}{delimiter}"))
     }
 
     pub fn formatting_location(&self, content: &str) -> &Location {
@@ -7389,38 +7396,79 @@ fn escape_python_literal_content_with_options(
     }
 }
 
-fn escape_formatted_template_content<'a>(
-    content: &str,
-    quote: char,
-    use_triple: bool,
-    raw_interpolations: impl Iterator<Item = &'a str>,
-) -> String {
-    let mut escaped = String::with_capacity(content.len());
-    let mut cursor = 0;
+/// Splits a backend's formatted template into the static text before each interpolation,
+/// paired with the interpolation's raw source, and the static text after the last one.
+///
+/// The backend writes each interpolation as its raw source and static text with single
+/// braces, so static text can hold an interpolation's source too, as `if (a) {x}` in a
+/// script next to `{x}`. An interpolation that is the n-th occurrence of its source in the
+/// template is the n-th occurrence in the formatted text. Returns `None` when the formatted
+/// text holds a source a different number of times than the template, since any split would
+/// then be a guess. The static text leaves out the `x=` that a debug interpolation `{x=}`
+/// writes itself.
+fn split_formatted_template_content<'a>(
+    content: &'a str,
+    parts: &'a [TemplatePart],
+) -> Option<(Vec<(&'a str, &'a str)>, &'a str)> {
+    let mut template = String::new();
+    let mut interpolations = Vec::new();
+    for part in parts {
+        match part {
+            TemplatePart::Static(part) => template.push_str(&part.text),
+            TemplatePart::Interpolation(part) => {
+                let debug_prefix = part.debug_prefix.as_deref().unwrap_or_default();
+                template.push_str(debug_prefix);
+                interpolations.push((template.len(), debug_prefix, part.raw_source.as_str()));
+                template.push_str(&part.raw_source);
+            }
+        }
+    }
 
-    for raw_source in raw_interpolations {
-        let Some(relative_start) = content[cursor..].find(raw_source) else {
-            return escape_python_literal_content(content, quote, use_triple);
-        };
-        let start = cursor + relative_start;
-        let static_segment =
-            unescape_quote_before_raw_interpolation(&content[cursor..start], quote, use_triple);
-        escaped.push_str(&escape_python_literal_content_with_options(
-            &static_segment,
-            quote,
-            use_triple,
-            false,
+    let mut occurrences = HashMap::<&str, (Vec<usize>, Vec<usize>)>::new();
+    let mut segments = Vec::with_capacity(interpolations.len());
+    let mut cursor = 0;
+    for (template_start, debug_prefix, raw_source) in interpolations {
+        let (in_template, in_content) = occurrences.entry(raw_source).or_insert_with(|| {
+            let starts = |text: &str| {
+                text.match_indices(raw_source)
+                    .map(|(start, _)| start)
+                    .collect()
+            };
+            (starts(&template), starts(content))
+        });
+        if in_template.len() != in_content.len() {
+            return None;
+        }
+        let start = in_content[in_template.binary_search(&template_start).ok()?];
+        if start < cursor {
+            return None;
+        }
+        segments.push((
+            content[cursor..start].strip_suffix(debug_prefix)?,
+            raw_source,
         ));
-        escaped.push_str(raw_source);
         cursor = start + raw_source.len();
     }
 
-    escaped.push_str(&escape_python_literal_content(
-        &content[cursor..],
-        quote,
-        use_triple,
-    ));
-    escaped
+    Some((segments, &content[cursor..]))
+}
+
+/// Writes the body of a t-string literal: each static text as `escape` gives it with its
+/// braces doubled, and each interpolation as its raw source. `escape` is told whether an
+/// interpolation follows the text.
+fn render_formatted_template_body(
+    segments: &[(&str, &str)],
+    tail: &str,
+    escape: impl Fn(&str, bool) -> String,
+) -> String {
+    let double_braces = |text: String| text.replace('{', "{{").replace('}', "}}");
+    let mut body = String::new();
+    for (text, raw_source) in segments {
+        body.push_str(&double_braces(escape(text, true)));
+        body.push_str(raw_source);
+    }
+    body.push_str(&double_braces(escape(tail, false)));
+    body
 }
 
 fn unescape_quote_before_raw_interpolation(segment: &str, quote: char, use_triple: bool) -> String {
@@ -8066,55 +8114,68 @@ html = t"""
 
     #[test]
     fn test_formatted_literal_requotes_json_content() {
-        let source = r#"payload = t"placeholder""#;
+        let source = r#"payload = t"{name}""#;
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
+        let formatted = templates[0]
+            .formatted_literal(r#"{"name": {name}, "message": "Hello"}"#)
+            .unwrap();
 
+        assert_eq!(formatted, r#"t'{{"name": {name}, "message": "Hello"}}'"#);
+
+        let reparsed_source = format!("payload = {formatted}");
+        let mut reparsed = TemplateStringParser::new().unwrap();
+        let reparsed_templates = reparsed.find_template_strings(&reparsed_source).unwrap();
+        assert_eq!(reparsed_templates.len(), 1);
         assert_eq!(
-            templates[0].formatted_literal(r#"{"name": {name}, "message": "Hello"}"#),
-            r#"t'{"name": {name}, "message": "Hello"}'"#
+            reparsed_templates[0].content,
+            r#"{"name": {}, "message": "Hello"}"#
         );
     }
 
     #[test]
     fn test_formatted_literal_keeps_plain_quotes_in_triple_quoted_strings() {
-        let source = "payload = t\"\"\"placeholder\"\"\"";
+        let source = "payload = t\"\"\"{heading}\"\"\"";
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
 
         assert_eq!(
             templates[0]
-                .formatted_literal(r#"<body><h1 style="color: #007acc">{heading}</h1></body>"#),
-            r#"t"""<body><h1 style="color: #007acc">{heading}</h1></body>""""#
+                .formatted_literal(r#"<body><h1 style="color: #007acc">{heading}</h1></body>"#)
+                .as_deref(),
+            Some(r#"t"""<body><h1 style="color: #007acc">{heading}</h1></body>""""#)
         );
     }
 
     #[test]
     fn test_formatted_literal_prefers_triple_double_quotes_when_promoting_multiline_output() {
-        let source = "payload = t'placeholder'";
-
-        let mut parser = TemplateStringParser::new().unwrap();
-        let templates = parser.find_template_strings(source).unwrap();
-
-        assert_eq!(
-            templates[0].formatted_literal("<div>\n  <span>{value}</span>\n</div>"),
-            "t\"\"\"<div>\n  <span>{value}</span>\n</div>\"\"\""
-        );
-    }
-
-    #[test]
-    fn test_formatted_literal_avoids_triple_quote_boundary_collision() {
-        let source = "payload = t\"\"\"placeholder\"\"\"";
+        let source = "payload = t'{value}'";
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
 
         assert_eq!(
             templates[0]
-                .formatted_literal("[project]\nname = \"{project_name}\"\nversion = \"{version}\""),
-            "t'''[project]\nname = \"{project_name}\"\nversion = \"{version}\"'''"
+                .formatted_literal("<div>\n  <span>{value}</span>\n</div>")
+                .as_deref(),
+            Some("t\"\"\"<div>\n  <span>{value}</span>\n</div>\"\"\"")
+        );
+    }
+
+    #[test]
+    fn test_formatted_literal_avoids_triple_quote_boundary_collision() {
+        let source = "payload = t\"\"\"{project_name}{version}\"\"\"";
+
+        let mut parser = TemplateStringParser::new().unwrap();
+        let templates = parser.find_template_strings(source).unwrap();
+
+        assert_eq!(
+            templates[0]
+                .formatted_literal("[project]\nname = \"{project_name}\"\nversion = \"{version}\"")
+                .as_deref(),
+            Some("t'''[project]\nname = \"{project_name}\"\nversion = \"{version}\"'''")
         );
     }
 
@@ -8124,7 +8185,7 @@ html = t"""
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
-        let formatted = templates[0].formatted_literal("'''\"\"");
+        let formatted = templates[0].formatted_literal("'''\"\"").unwrap();
 
         assert_eq!(formatted, r#"t"""'''\"\"""""#);
 
@@ -8141,7 +8202,7 @@ html = t"""
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
-        let formatted = templates[0].formatted_literal(r#""""x"""x'''"#);
+        let formatted = templates[0].formatted_literal(r#""""x"""x'''"#).unwrap();
 
         assert_eq!(formatted, r#"t'''"""x"""x\'\'\''''"#);
 
@@ -8158,8 +8219,9 @@ html = t"""
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
-        let formatted =
-            templates[0].formatted_literal(r#"<a href="{url.replace("\\", "/")}">{d['k']}</a>"#);
+        let formatted = templates[0]
+            .formatted_literal(r#"<a href="{url.replace("\\", "/")}">{d['k']}</a>"#)
+            .unwrap();
 
         assert_eq!(
             formatted,

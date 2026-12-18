@@ -217,14 +217,22 @@ fn format_template_edit(
     if backend == TemplateBackend::Sql {
         return None;
     }
-    let formatted = backend.format_template(&input, template.profile.as_deref(), line_length);
+    let formatted = backend
+        .format_template(&input, template.profile.as_deref(), line_length)
+        .and_then(|content| {
+            let replacement = template.formatted_literal(&content).ok_or_else(|| {
+                BackendError::unrepresentable(
+                    "Cannot find the template's interpolations in the formatted output.",
+                )
+            })?;
+            Ok(TemplateEdit {
+                location: template.formatting_location(&content).clone(),
+                replacement,
+            })
+        });
 
     Some(
         formatted
-            .map(|content| TemplateEdit {
-                location: template.formatting_location(&content).clone(),
-                replacement: template.formatted_literal(&content),
-            })
             .map_err(|error| FormatError::from_backend_error(template, &language, error).into()),
     )
 }
