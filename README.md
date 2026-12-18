@@ -34,10 +34,19 @@ t-linter validates and formats embedded languages inside Python template strings
 
 ## Example
 
-SQLAlchemy's `tstring()` runs a t-string as SQL and binds each interpolation as a parameter.
-This module imports fine, and each query fails only when it runs.
+Each of these modules imports fine, and each template fails only when it runs: a psycopg query,
+a SQLAlchemy query, a tdom component and a Kubernetes manifest rendered with yaml-tstring.
 
 <!-- check-example -->
+```python
+# app/search.py
+from psycopg import Connection
+
+
+def search_users(conn: Connection, name: str):
+    return conn.execute(t"SELECT id, name FROM users WHERE name LIKE '%{name}%'")
+```
+
 ```python
 # app/users.py
 from sqlalchemy import Connection, tstring
@@ -45,25 +54,48 @@ from sqlalchemy import Connection, tstring
 
 def find_user(conn: Connection, user_id: int):
     return conn.execute(tstring(t"SELECT id, name FORM users WHERE id = {user_id}"))
+```
+
+```python
+# app/views.py
+from tdom import html
 
 
-def search_users(conn: Connection, name: str):
-    return conn.execute(tstring(t"SELECT id, name FROM users WHERE name LIKE '%{name}%'"))
+def user_card(name: str, avatar: str):
+    return html(t"<div class='card'><img src={avatar}><b>{name}</div>")
+```
+
+```python
+# app/deploy.py
+from string.templatelib import Template
+from typing import Annotated
+
+from yaml_tstring import render_text
 
 
-def read_logs(conn: Connection, day: str):
-    return conn.execute(tstring(t"SELECT * FROM logs_{day} ORDER BY id"))
+def pod(name: str, image: str) -> str:
+    manifest: Annotated[Template, "yaml"] = t"""\
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {name}
+spec:
+  containers:
+    - name: {name}
+      image: {image}
+     ports:
+        - containerPort: 8080
+"""
+    return render_text(manifest)
 ```
 <!-- /check-example -->
 
-`t-linter check` finds all three with no configuration: `FORM` is a typo, and the database does
-not substitute a parameter inside a string literal or glued to a name.
+`t-linter check` finds all four with no configuration: PostgreSQL does not substitute a
+parameter inside a string literal, `FORM` is a typo, `<b>` is never closed, and `ports:` is one
+space to the left of `image:`. t-linter knows the psycopg, SQLAlchemy and tdom calls; the
+manifest says it is YAML with `Annotated`.
 
-![t-linter check in a terminal reports the typo FORM as an error, and an interpolation inside a string literal and one glued to a table name as warnings](https://raw.githubusercontent.com/koxudaxi/t-linter/main/docs/assets/check-example.svg)
-
-The last two are warnings because a driver that writes values into the SQL, such as psycopg2, runs
-them when the value is a number. With `dialect = "sqlite"` under `[tool.t-linter.sql]`, they are
-errors: sqlite3 binds every value.
+![t-linter check in a terminal reports four errors: a psycopg parameter inside a string literal, the typo FORM, an unclosed b tag, and a misindented key in a Kubernetes manifest](https://raw.githubusercontent.com/koxudaxi/t-linter/main/docs/assets/check-example.svg)
 
 ## Features
 

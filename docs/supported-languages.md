@@ -73,11 +73,11 @@ from json_tstring import Json
 class Order(TypedDict):
     id: int
 
-payload: Annotated[Template, Json(schema=Order)] = t'{"id": {order_id}}'
-default_payload: Annotated[Template, Json] = t'{"id": {order_id}}'
+payload: Annotated[Template, Json(schema=Order)] = t'{{"id": {order_id}}}'
+default_payload: Annotated[Template, Json] = t'{{"id": {order_id}}}'
 
 type OrderPayload = Annotated[Template, Json(schema=Order)]
-aliased_payload: OrderPayload = t'{"id": {order_id}}'
+aliased_payload: OrderPayload = t'{{"id": {order_id}}}'
 ```
 
 `Annotated[Template, Json]` uses the marker class with its defaults.
@@ -337,16 +337,17 @@ object name, so `sql.as_string(t"DROP TABLE {table}")`,
 is valid. The `postgresql` dialect reports such names in any SQL template; the
 other dialects accept them, as SQLite does wherever it takes a name.
 
-psycopg-specific t-string checks are opt-in because the rules describe psycopg semantics, not SQL in general.
-
-Enable them with:
+psycopg templates, as found above, get the psycopg checks below. A SQL template
+whose call site names no library, such as one passed to a function of your own
+that takes `Annotated[Template, "sql"]`, gets them when the project names
+psycopg as its library:
 
 ```toml
 [tool.t-linter.sql]
 library = "psycopg"
 ```
 
-When enabled, psycopg templates report:
+psycopg templates report:
 
 | Rule | Severity | Reported for |
 |------|----------|--------------|

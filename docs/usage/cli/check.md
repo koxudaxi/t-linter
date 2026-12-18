@@ -168,11 +168,11 @@ for the missing `name` key.
 The supported binding forms are:
 
 ```python
-payload: Annotated[Template, Json(schema=Order)] = t'{"id": 1, "name": "Ada"}'
-default_json: Annotated[Template, Json] = t'{"id": 1, "name": "Ada"}'
+payload: Annotated[Template, Json(schema=Order)] = t'{{"id": 1, "name": "Ada"}}'
+default_json: Annotated[Template, Json] = t'{{"id": 1, "name": "Ada"}}'
 
 type OrderPayload = Annotated[Template, Json(schema=Order)]
-aliased: OrderPayload = t'{"id": 1, "name": "Ada"}'
+aliased: OrderPayload = t'{{"id": 1, "name": "Ada"}}'
 ```
 
 `Json(schema=...)` may be imported directly, imported with an alias, or used as
