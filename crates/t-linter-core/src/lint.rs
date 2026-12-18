@@ -570,7 +570,8 @@ fn lint_template(
     let mut diagnostics = Vec::new();
     if tree.root_node().has_error() {
         for error_node in collect_error_nodes(tree.root_node()) {
-            let (node, message) = describe_syntax_error(error_node, &processed, template);
+            let (node, message) =
+                describe_syntax_error(error_node, tree.root_node(), &processed, template);
             let start_offset =
                 map_processed_offset(&processed.processed_to_original, node.start_byte());
             let mut end_offset =
@@ -2131,6 +2132,7 @@ fn collect_error_nodes_inner<'tree>(node: Node<'tree>, nodes: &mut Vec<Node<'tre
 /// is, or holds, a token the parser inserted, which names what was expected there.
 fn describe_syntax_error<'tree>(
     node: Node<'tree>,
+    root: Node<'tree>,
     processed: &ProcessedTemplate,
     template: &TemplateStringInfo,
 ) -> (Node<'tree>, String) {
@@ -2143,7 +2145,7 @@ fn describe_syntax_error<'tree>(
         return (node, format!("Expected {expected}."));
     }
 
-    if let Some(opener) = unclosed_opener(node) {
+    if let Some(opener) = unclosed_opener(node, root) {
         return (
             opener,
             format!("Unclosed {}.", quote_excerpt(opener.kind())),
@@ -2160,7 +2162,7 @@ fn describe_syntax_error<'tree>(
 /// nothing in the template closes. A completed node closes what it opens, so only those
 /// tokens can stay open, but what closes them may lie past the ERROR node, so all the
 /// template's tokens are paired.
-fn unclosed_opener(error: Node<'_>) -> Option<Node<'_>> {
+fn unclosed_opener<'tree>(error: Node<'tree>, root: Node<'tree>) -> Option<Node<'tree>> {
     let mut unparsed = Vec::new();
     collect_unparsed_tokens(error, &mut unparsed);
     if !unparsed
@@ -2170,10 +2172,6 @@ fn unclosed_opener(error: Node<'_>) -> Option<Node<'_>> {
         return None;
     }
 
-    let mut root = error;
-    while let Some(parent) = root.parent() {
-        root = parent;
-    }
     let mut tokens = Vec::new();
     collect_tokens(root, &mut tokens);
     let unclosed = unclosed_tokens(&tokens);
@@ -2196,17 +2194,23 @@ fn collect_unparsed_tokens<'tree>(error: Node<'tree>, tokens: &mut Vec<Node<'tre
 }
 
 /// The leaves under `node` in source order, without the tokens the parser inserted, which
-/// the text lacks.
+/// the text lacks. The walk keeps its place in a cursor instead of the call stack: a long
+/// chain such as `a + a + ...` nests one node per operator.
 fn collect_tokens<'tree>(node: Node<'tree>, tokens: &mut Vec<Node<'tree>>) {
-    if node.child_count() == 0 {
-        if !node.is_missing() {
-            tokens.push(node);
-        }
-        return;
-    }
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_tokens(child, tokens);
+    loop {
+        if cursor.goto_first_child() {
+            continue;
+        }
+        let leaf = cursor.node();
+        if !leaf.is_missing() {
+            tokens.push(leaf);
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return;
+            }
+        }
     }
 }
 

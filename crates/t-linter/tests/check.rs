@@ -300,6 +300,29 @@ broken.py:17:3: error[embedded-parse-error] Unexpected 'color {color}; backgroun
 
     let _ = fs::remove_dir_all(dir);
 }
+/// Pairing brackets walks every token of the template, and a chain such as `a + a + ...`
+/// nests one node per operator, so the walk must not take a call frame per level.
+#[test]
+fn check_reports_an_unclosed_bracket_after_a_deeply_nested_expression() {
+    let dir = test_dir("tree-sitter-deep-expression");
+    write_file(
+        &dir.join("deep.py"),
+        &format!(
+            "from typing import Annotated\nfrom string.templatelib import Template\n\n\
+             js: Annotated[Template, \"javascript\"] = t\"const x = {}a; f(\"\n",
+            "a + ".repeat(100_000)
+        ),
+    );
+
+    let output = run_check(&dir, &["check", "deep.py"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0), "{stdout}");
+    assert_eq!(
+        stdout,
+        "deep.py:4:400057: error[embedded-parse-error] Unclosed '('. (language=javascript)\n\
+         1 files scanned, 1 templates scanned, 1 diagnostics, 0 failed files\n"
+    );
+}
 
 #[test]
 fn check_reports_yaml_plain_scalars_with_whitespace_interpolation() {
