@@ -128,16 +128,21 @@ For HTML, T-HTML, TDOM, JSON, YAML, and TOML, t-linter uses dedicated Rust backe
 t-linter knows these libraries' calls, so a template passed to one of them needs
 no annotation and is checked for what that library does with it:
 
-- **psycopg**: `execute()` and `executemany()` of a connection or cursor, also
-  one from a `psycopg_pool` pool, and `sql.as_string()` / `sql.as_bytes()`.
-  The SQL parses as PostgreSQL, each interpolation as what psycopg sends (a
-  parameter, or `:l`, `:i`, `:q`), and mistakes such as a parameter inside a
-  string literal are reported. Parameters can be type-checked against the
-  database's column types
+- **psycopg**: `execute()` and `executemany()` of a connection or cursor that
+  the module shows is psycopg's, such as one from `psycopg.connect()`, a
+  `psycopg_pool` pool or a name annotated with psycopg's `Connection` or `Cursor`, and
+  `sql.as_string()` / `sql.as_bytes()`. The SQL parses as PostgreSQL. A plain
+  interpolation is a parameter in `execute()` and `executemany()` and a literal
+  written into the SQL by `sql.as_string()`, `sql.as_bytes()` and a
+  `ClientCursor`; `:l`, `:i` and `:q` work as in psycopg. Mistakes such as a
+  parameter inside a string literal are reported, and parameters can be
+  type-checked against the database's column types
   ([SQL Catalog Cache](https://t-linter.koxudaxi.dev/usage/sql-catalog-cache/)).
 - **SQLAlchemy**: `tstring()`. The SQL parses in the template's dialect, and
-  interpolated elements such as `text()`, `func` and `column()` parse as the SQL
-  they render.
+  each interpolated element as the kind of SQL it renders: a `func` call as a
+  function call, `column()` or `select()` as a name, value or subquery. The SQL
+  inside `text()` is not checked, and a template that interpolates it reports no
+  parse error.
 - **tdom**: `html()` and `svg()`.
 
 See [SQL Notes](https://t-linter.koxudaxi.dev/supported-languages/#sql-notes) for the details.
