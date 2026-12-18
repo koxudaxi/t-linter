@@ -219,6 +219,88 @@ template: Annotated[Template, "html"] = rt"<div><"
     let _ = fs::remove_dir_all(dir);
 }
 
+/// CSS and JavaScript have no backend: the message comes from the Tree-sitter tree, once
+/// for each place the parser recovered, and names interpolations as written.
+#[test]
+fn check_reports_css_and_javascript_syntax_errors_from_the_tree() {
+    let dir = test_dir("tree-sitter-syntax-errors");
+    write_file(
+        &dir.join("broken.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+color = "red"
+user_id = 1
+name = "Ada"
+
+missing_close: Annotated[Template, "css"] = t".card {{ color: {color}; margin: 0 auto"
+missing_colon: Annotated[Template, "css"] = t".card {{ color {color}; }}"
+missing_value: Annotated[Template, "css"] = t".card {{ color: ; }}"
+missing_brace: Annotated[Template, "javascript"] = t"const user = {{ id: {user_id}, name: {name} ;"
+missing_paren: Annotated[Template, "javascript"] = t"fetch(`/api/${{id}}`).then(r => r.json()"
+missing_quote: Annotated[Template, "js"] = t"const label = 'it''s {name}"
+missing_operand: Annotated[Template, "javascript"] = t"const ok = {user_id} ? true : ;"
+long_error: Annotated[Template, "css"] = t"""
+.card {{
+  color {color};
+  background: url(card.png) no-repeat;
+}}
+"""
+"#,
+    );
+
+    let output = run_check(&dir, &["check", "broken.py"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        stdout,
+        "\
+broken.py:8:53: error[embedded-parse-error] Unclosed '{'. (language=css)
+broken.py:9:56: error[embedded-parse-error] Unexpected 'color {color};'. (language=css)
+broken.py:10:62: error[embedded-parse-error] Expected integer value. (language=css)
+broken.py:11:97: error[embedded-parse-error] Expected '}'. (language=javascript)
+broken.py:12:80: error[embedded-parse-error] Unclosed '('. (language=javascript)
+broken.py:13:64: error[embedded-parse-error] Unclosed \"'\". (language=javascript)
+broken.py:14:85: error[embedded-parse-error] Expected identifier. (language=javascript)
+broken.py:17:3: error[embedded-parse-error] Unexpected 'color {color}; background: url...'. (language=css)
+1 files scanned, 8 templates scanned, 8 diagnostics, 0 failed files
+"
+    );
+
+    let output = run_check(&dir, &["check", "broken.py", "--format", "json"]);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let ranges = json["diagnostics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|diagnostic| {
+            [
+                diagnostic["start_line"].as_u64().unwrap(),
+                diagnostic["start_column"].as_u64().unwrap(),
+                diagnostic["end_line"].as_u64().unwrap(),
+                diagnostic["end_column"].as_u64().unwrap(),
+            ]
+        })
+        .collect::<Vec<_>>();
+    // An unclosed bracket is the bracket as written, an unexpected text the ERROR node, and
+    // an expected token the character where the parser inserted it.
+    assert_eq!(
+        ranges,
+        [
+            [8, 53, 8, 55],
+            [9, 56, 9, 70],
+            [10, 62, 10, 63],
+            [11, 97, 11, 98],
+            [12, 80, 12, 81],
+            [13, 64, 13, 65],
+            [14, 85, 14, 86],
+            [17, 3, 18, 39],
+        ]
+    );
+
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn check_reports_yaml_plain_scalars_with_whitespace_interpolation() {
     let dir = test_dir("yaml-plain-scalar");
