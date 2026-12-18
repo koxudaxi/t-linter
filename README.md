@@ -19,7 +19,7 @@ Intelligent syntax highlighting, validation, and formatting for Python template 
 - 🧪 [Interpolation Type Checking](https://t-linter.koxudaxi.dev/usage/interpolation-type-checking/) - Optional type checker-backed diagnostics
 - 🗄️ [SQL Catalog Cache](https://t-linter.koxudaxi.dev/usage/sql-catalog-cache/) - PostgreSQL-backed psycopg parameter narrowing
 - ⚙️ [Configuration](https://t-linter.koxudaxi.dev/usage/configuration/) - pyproject.toml & ignore files
-- 🌐 [Supported Languages](https://t-linter.koxudaxi.dev/supported-languages/) - HTML, T-HTML, TDOM, SQL, JS, CSS, JSON, YAML, TOML
+- 🌐 [Supported Languages](https://t-linter.koxudaxi.dev/supported-languages/) - HTML, T-HTML, TDOM, SQL (psycopg, SQLAlchemy), JS, CSS, JSON, YAML, TOML
 
 ---
 
@@ -111,19 +111,36 @@ manifest says it is YAML with `Annotated`.
 
 ## Supported Languages
 
-| Language | Annotation | Check | Format | Highlight |
-|----------|-----------|:-----:|:------:|:---------:|
-| **HTML** | `"html"` | ✅ | ✅ | ✅ |
-| **T-HTML** | `"thtml"` | ✅ | ✅ | ✅ |
-| **TDOM** | `"tdom"` | ✅ | ✅ | ✅ |
-| **JSON** | `"json"` | ✅ | ✅ | ✅ |
-| **YAML** | `"yaml"`, `"yml"` | ✅ | ✅ | ✅ |
-| **TOML** | `"toml"` | ✅ | ✅ | ✅ |
-| **CSS** | `"css"` | ✅ | — | ✅ |
-| **JavaScript** | `"javascript"`, `"js"` | ✅ | — | ✅ |
-| **SQL** | `"sql"` | ✅ | — | ✅ |
+| Language | Annotation | Libraries | Check | Format | Highlight |
+|----------|-----------|-----------|:-----:|:------:|:---------:|
+| **HTML** | `"html"` | — | ✅ | ✅ | ✅ |
+| **T-HTML** | `"thtml"` | — | ✅ | ✅ | ✅ |
+| **TDOM** | `"tdom"` | tdom | ✅ | ✅ | ✅ |
+| **JSON** | `"json"` | — | ✅ | ✅ | ✅ |
+| **YAML** | `"yaml"`, `"yml"` | — | ✅ | ✅ | ✅ |
+| **TOML** | `"toml"` | — | ✅ | ✅ | ✅ |
+| **CSS** | `"css"` | — | ✅ | — | ✅ |
+| **JavaScript** | `"javascript"`, `"js"` | — | ✅ | — | ✅ |
+| **SQL** | `"sql"` | psycopg, SQLAlchemy | ✅ | — | ✅ |
 
 For HTML, T-HTML, TDOM, JSON, YAML, and TOML, t-linter uses dedicated Rust backends (`tstring-*` crates) for strict validation and canonical formatting. SQL is validated by the `tstring-sql` backend in a configurable dialect. CSS and JavaScript use Tree-sitter for syntax validation, and every language uses Tree-sitter for highlighting.
+
+t-linter knows these libraries' calls, so a template passed to one of them needs
+no annotation and is checked for what that library does with it:
+
+- **psycopg**: `execute()` and `executemany()` of a connection or cursor, also
+  one from a `psycopg_pool` pool, and `sql.as_string()` / `sql.as_bytes()`.
+  The SQL parses as PostgreSQL, each interpolation as what psycopg sends (a
+  parameter, or `:l`, `:i`, `:q`), and mistakes such as a parameter inside a
+  string literal are reported. Parameters can be type-checked against the
+  database's column types
+  ([SQL Catalog Cache](https://t-linter.koxudaxi.dev/usage/sql-catalog-cache/)).
+- **SQLAlchemy**: `tstring()`. The SQL parses in the template's dialect, and
+  interpolated elements such as `text()`, `func` and `column()` parse as the SQL
+  they render.
+- **tdom**: `html()` and `svg()`.
+
+See [SQL Notes](https://t-linter.koxudaxi.dev/supported-languages/#sql-notes) for the details.
 
 ## Installation
 
