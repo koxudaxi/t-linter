@@ -15,6 +15,39 @@ t-linter validates and formats embedded languages inside Python template strings
 - **`t-linter sql prepare`** — cache PostgreSQL parameter metadata for psycopg SQL type narrowing
 - **`t-linter lsp`** — start the Language Server Protocol server for editor integration
 
+## Example
+
+SQLAlchemy's `tstring()` runs a t-string as SQL and binds each interpolation as a parameter.
+This module imports fine, and each query fails only when it runs.
+
+<!-- check-example -->
+```python
+# app/users.py
+from sqlalchemy import Connection, tstring
+
+
+def find_user(conn: Connection, user_id: int):
+    return conn.execute(tstring(t"SELECT id, name FORM users WHERE id = {user_id}"))
+
+
+def search_users(conn: Connection, name: str):
+    return conn.execute(tstring(t"SELECT id, name FROM users WHERE name LIKE '%{name}%'"))
+
+
+def read_logs(conn: Connection, day: str):
+    return conn.execute(tstring(t"SELECT * FROM logs_{day} ORDER BY id"))
+```
+<!-- /check-example -->
+
+`t-linter check` finds all three with no configuration: `FORM` is a typo, and the database does
+not substitute a parameter inside a string literal or glued to a name.
+
+![t-linter check in a terminal reports the typo FORM as an error, and an interpolation inside a string literal and one glued to a table name as warnings](assets/check-example.svg)
+
+The last two are warnings because a driver that writes values into the SQL, such as psycopg2, runs
+them when the value is a number. With `dialect = "sqlite"` under `[tool.t-linter.sql]`, they are
+errors: sqlite3 binds every value.
+
 ## Features
 
 - **Linting** - Detect syntax errors in embedded HTML, JSON, YAML, TOML, CSS, JavaScript, SQL

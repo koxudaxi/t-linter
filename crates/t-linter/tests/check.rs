@@ -65,6 +65,59 @@ template: Annotated[Template, "html"] = t"<div><"
 }
 
 #[test]
+fn check_colors_the_human_report_on_request() {
+    let dir = test_dir("color");
+    write_file(
+        &dir.join("broken.py"),
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+template: Annotated[Template, "html"] = t"<div><"
+"#,
+    );
+    let plain = "broken.py:4:41: error[embedded-parse-error] ";
+
+    // Standard output is a pipe here, so `auto` writes no color.
+    for args in [
+        &["check", "broken.py"][..],
+        &["check", "broken.py", "--color", "never"],
+    ] {
+        let stdout = String::from_utf8(run_check(&dir, args).stdout).unwrap();
+        assert!(stdout.starts_with(plain), "{args:?}: {stdout}");
+        assert!(!stdout.contains('\x1b'), "{args:?}: {stdout}");
+    }
+
+    let output = run_check(&dir, &["check", "broken.py", "--color", "always"]);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.starts_with(
+            "\x1b[1mbroken.py\x1b[0m\x1b[36m:\x1b[0m4\x1b[36m:\x1b[0m41\x1b[36m:\x1b[0m \
+             \x1b[1;31merror[embedded-parse-error]\x1b[0m "
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\x1b[2m (language=html)\x1b[0m\n"),
+        "{stdout}"
+    );
+    // The JSON report has no color.
+    let output = run_check(
+        &dir,
+        &[
+            "check",
+            "broken.py",
+            "--color",
+            "always",
+            "--format",
+            "json",
+        ],
+    );
+    assert!(!String::from_utf8(output.stdout).unwrap().contains('\x1b'));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn check_error_on_issues_returns_exit_code_one() {
     let dir = test_dir("exit-one");
     write_file(

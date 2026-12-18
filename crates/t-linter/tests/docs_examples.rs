@@ -134,3 +134,80 @@ fn supported_languages_examples_stay_lintable() {
 fn llms_full_supported_languages_examples_stay_lintable() {
     assert_doc_example_is_clean("docs/llms-full.txt", "## Examples", 9);
 }
+
+/// The files of the example between `<!-- check-example -->` and `<!-- /check-example -->`, as
+/// `scripts/build_check_example.py` reads them: each Python block names its file on its first
+/// line.
+fn check_example_files(markdown: &str) -> Vec<(String, String)> {
+    let start = markdown
+        .find("<!-- check-example -->")
+        .expect("no <!-- check-example -->");
+    let end = start
+        + markdown[start..]
+            .find("<!-- /check-example -->")
+            .expect("no <!-- /check-example -->");
+    let mut files = Vec::new();
+    let mut block: Option<Vec<&str>> = None;
+    for line in markdown[start..end].lines() {
+        match (&mut block, line) {
+            (None, "```python") => block = Some(Vec::new()),
+            (Some(lines), "```") => {
+                let path = lines[0].strip_prefix("# ").expect("a block names its file");
+                files.push((path.to_string(), lines[1..].join("\n") + "\n"));
+                block = None;
+            }
+            (Some(lines), line) => lines.push(line),
+            (None, _) => {}
+        }
+    }
+    files
+}
+
+/// The text of an image `scripts/ansi_svg.py` drew, without the spaces, which it draws as places.
+fn svg_text(svg: &str) -> String {
+    let mut text = String::new();
+    let mut rest = svg;
+    while let Some(open) = rest.find("<tspan") {
+        let body = &rest[open..];
+        let start = body.find('>').unwrap() + 1;
+        let end = body.find("</tspan>").unwrap();
+        text.push_str(&body[start..end]);
+        rest = &body[end..];
+    }
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .split_whitespace()
+        .collect()
+}
+
+#[test]
+fn check_example_image_shows_what_check_prints() {
+    let root = repo_root();
+    let files = check_example_files(&fs::read_to_string(root.join("README.md")).unwrap());
+    assert!(!files.is_empty());
+    assert_eq!(
+        files,
+        check_example_files(&fs::read_to_string(root.join("docs/index.md")).unwrap()),
+        "README.md and docs/index.md show different examples"
+    );
+
+    let dir = test_dir("check-example");
+    for (path, contents) in &files {
+        write_file(&dir.join(path), contents);
+    }
+    write_file(&dir.join("pyproject.toml"), "");
+    let output = run_check(&dir, &["check", "app", "--color", "never"]);
+    let printed = format!(
+        "$ t-linter check app\n{}",
+        String::from_utf8(output.stdout).unwrap()
+    );
+    let image = fs::read_to_string(root.join("docs/assets/check-example.svg")).unwrap();
+
+    assert_eq!(
+        svg_text(&image),
+        printed.split_whitespace().collect::<String>(),
+        "docs/assets/check-example.svg is out of date: run python scripts/build_check_example.py"
+    );
+    let _ = fs::remove_dir_all(dir);
+}

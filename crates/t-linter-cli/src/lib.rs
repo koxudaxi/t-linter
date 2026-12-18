@@ -3,7 +3,7 @@ mod sql_prepare;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -50,6 +50,10 @@ pub enum Commands {
 
         #[arg(long, conflicts_with = "fix")]
         diff: bool,
+
+        /// Color the human report: `auto` colors it on a terminal unless `NO_COLOR` is set.
+        #[arg(long, value_enum, default_value = "auto")]
+        color: ColorChoice,
     },
     Format {
         paths: Vec<String>,
@@ -92,6 +96,47 @@ pub enum OutputFormat {
     Json,
     Github,
     Sarif,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug)]
+pub enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorChoice {
+    /// Whether to color what is written to a stream that is a terminal or not.
+    fn paint(self, terminal: bool) -> Paint {
+        Paint(match self {
+            Self::Always => true,
+            Self::Never => false,
+            // https://no-color.org: a set, non-empty `NO_COLOR` turns color off.
+            Self::Auto => {
+                terminal && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+            }
+        })
+    }
+}
+
+/// Writes text in a style of a 16-color terminal, or as it is when color is off.
+#[derive(Clone, Copy)]
+struct Paint(bool);
+
+impl Paint {
+    const BOLD: &str = "1";
+    const DIM: &str = "2";
+    const CYAN: &str = "36";
+    const ERROR: &str = "1;31";
+    const WARNING: &str = "1;33";
+
+    fn style(self, style: &str, text: impl std::fmt::Display) -> String {
+        if self.0 {
+            format!("\x1b[{style}m{text}\x1b[0m")
+        } else {
+            text.to_string()
+        }
+    }
 }
 
 #[derive(clap::ValueEnum, Clone, Debug)]
@@ -146,6 +191,7 @@ pub fn check(
     error_on_issues: bool,
     fix: bool,
     diff: bool,
+    color: ColorChoice,
 ) -> Result<i32> {
     let walk_report = collect_python_files(&paths, DiscoveryMode::Check)?;
     let mut file_results = walk_report
@@ -275,11 +321,16 @@ pub fn check(
             .iter()
             .filter(|diagnostic| is_read_failure(diagnostic))
         {
-            eprintln!("{}", render_human_diagnostic(diagnostic));
+            eprintln!(
+                "{}",
+                render_human_diagnostic(diagnostic, color.paint(std::io::stderr().is_terminal()))
+            );
         }
     } else {
         match format {
-            OutputFormat::Human => print_human_report(&report),
+            OutputFormat::Human => {
+                print_human_report(&report, color.paint(std::io::stdout().is_terminal()))
+            }
             OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
             OutputFormat::Github => print_github_report(&report),
             OutputFormat::Sarif => print_sarif_report(&report)?,
@@ -847,9 +898,9 @@ fn print_format_summary(summary: &FormatSummary, check: bool) {
     }
 }
 
-fn print_human_report(report: &CheckReport) {
+fn print_human_report(report: &CheckReport, paint: Paint) {
     for diagnostic in &report.diagnostics {
-        println!("{}", render_human_diagnostic(diagnostic));
+        println!("{}", render_human_diagnostic(diagnostic, paint));
     }
 
     println!(
@@ -861,19 +912,30 @@ fn print_human_report(report: &CheckReport) {
     );
 }
 
-fn render_human_diagnostic(diagnostic: &LintDiagnostic) -> String {
+fn render_human_diagnostic(diagnostic: &LintDiagnostic, paint: Paint) -> String {
     let language = diagnostic
         .language
         .as_ref()
-        .map(|language| format!(" (language={language})"))
+        .map(|language| paint.style(Paint::DIM, format!(" (language={language})")))
         .unwrap_or_default();
+    let severity = match diagnostic.severity {
+        LintSeverity::Error => Paint::ERROR,
+        LintSeverity::Warning => Paint::WARNING,
+    };
+    let colon = paint.style(Paint::CYAN, ":");
     format!(
-        "{}:{}:{}: {}[{}] {}{}",
-        diagnostic.file.display(),
+        "{}{colon}{}{colon}{}{colon} {} {}{}",
+        paint.style(Paint::BOLD, diagnostic.file.display()),
         diagnostic.start_line,
         diagnostic.start_column,
-        severity_label(diagnostic.severity),
-        diagnostic.rule,
+        paint.style(
+            severity,
+            format!(
+                "{}[{}]",
+                severity_label(diagnostic.severity),
+                diagnostic.rule
+            )
+        ),
         diagnostic.message,
         language
     )

@@ -80,9 +80,10 @@ async fn main() {
             error_on_issues,
             fix,
             diff,
+            color,
         }) => {
             init_logging("off");
-            match t_linter_cli::check(paths, format, error_on_issues, fix, diff) {
+            match t_linter_cli::check(paths, format, error_on_issues, fix, diff, color) {
                 Ok(code) => code,
                 Err(error) => {
                     eprintln!("{error:#}");

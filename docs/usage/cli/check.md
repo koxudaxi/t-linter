@@ -30,6 +30,14 @@ example.py:4:47: error[embedded-parse-error] Expected a JSON value. (language=js
 1 files scanned, 1 templates scanned, 1 diagnostics, 0 failed files
 ```
 
+On a terminal the report is in color. `--color` chooses: `auto` (the default)
+colors it when standard output is a terminal and `NO_COLOR` is not set,
+`always` colors it, as for a screenshot, and `never` does not.
+
+```bash
+t-linter check file.py --color never
+```
+
 ### JSON
 
 ```bash
