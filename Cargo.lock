@@ -2118,18 +2118,18 @@ dependencies = [
 
 [[package]]
 name = "tstring-format-doc"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91a74756365268007fbd61a9a75289a4a042744bf89d12a251be79baa8ac675a"
+checksum = "ccae8c6fefe3490163256563081096497110ba82f921a8c9c9eea9c3818e2ca9"
 dependencies = [
  "unicode-width",
 ]
 
 [[package]]
 name = "tstring-html"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c38b343a04f3e05eeac51fb342f2f8c3a0695c522f97c95664d115eb40e01997"
+checksum = "49d13b7681cf07f8d52c6199d261d2ff8987433422eb7f1f6b711c7497823fdc"
 dependencies = [
  "tstring-format-doc",
  "tstring-syntax",
@@ -2137,9 +2137,9 @@ dependencies = [
 
 [[package]]
 name = "tstring-json"
-version = "0.2.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d11225e8d0fc7181b49733d521c536a83901afd7c1753a7f5cff0d7695c9c716"
+checksum = "e8d0768ae475bf81a7badca725e9be02477970034c35f3a9e0e5d177bf7d21b6"
 dependencies = [
  "serde_json",
  "tstring-syntax",
@@ -2157,18 +2157,18 @@ dependencies = [
 
 [[package]]
 name = "tstring-syntax"
-version = "0.2.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e6021e5e8f36304512dedeb70fce2c8f75a37eb6d823d1747b02e31c5fadd75"
+checksum = "6df296b14a2fa19e4451f836642951a9f671a02c1fd6455fa517047110a51591"
 dependencies = [
  "num-bigint",
 ]
 
 [[package]]
 name = "tstring-tdom"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c29977e81e3fe4edf83299a7762b4a972315aa9da5fff61b7405e6aabd65059"
+checksum = "0f3451a47f20b75ac8dbba8b5b337aa6002ad1050ac6f533b3ada1153432ddf9"
 dependencies = [
  "tstring-format-doc",
  "tstring-syntax",
@@ -2176,9 +2176,9 @@ dependencies = [
 
 [[package]]
 name = "tstring-thtml"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2aa766706a9658836ce77c2539221b868501fb9495f2d926f72cdcb78521a872"
+checksum = "270de9c9b3a12c906a533b5975fd37a2b0a9d8d5b09e98f8266810d7e1ccc5fa"
 dependencies = [
  "tstring-html",
  "tstring-syntax",
@@ -2186,9 +2186,9 @@ dependencies = [
 
 [[package]]
 name = "tstring-toml"
-version = "0.2.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28501b4db4b7dba80cf60e1ece2ab3b2db9e717f1ccaa6dcf4a4617a67b7c1c2"
+checksum = "32a7904629b39ca30251d6fc16f9a74eaf3b993015ca47014b20464473be538a"
 dependencies = [
  "serde_json",
  "toml 0.9.12+spec-1.1.0",
@@ -2197,9 +2197,9 @@ dependencies = [
 
 [[package]]
 name = "tstring-yaml"
-version = "0.2.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8618c0d78c2647dd4b5f90b81042f547b2c178e3b2ecf9204c96fc5b0144e20e"
+checksum = "1bef89607ecd415a2aadf8fff66e0745493c645ed8a23f8bed8350da360cb40d"
 dependencies = [
  "saphyr",
  "saphyr-parser",
