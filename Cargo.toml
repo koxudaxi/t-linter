@@ -37,6 +37,7 @@ sqlite3-parser = "0.17.0"
 pg_query = "18.1.0"
 tokio = { version = "1.50.0", features = ["full"] }
 tower-lsp = "0.20"
+anstyle-query = "1.1.5"
 clap = { version = "4.6.0", features = ["derive"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }

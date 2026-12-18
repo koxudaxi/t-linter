@@ -85,12 +85,12 @@ def main() -> None:
         "--check", action="store_true", help="exit 1 if the image is out of date"
     )
     args = parser.parse_args()
+    name = "t-linter.exe" if os.name == "nt" else "t-linter"
     binary = args.bin or next(
         (
             path
             for path in (
-                ROOT_DIR / "target" / profile / "t-linter"
-                for profile in ("release", "debug")
+                ROOT_DIR / "target" / profile / name for profile in ("release", "debug")
             )
             if path.exists()
         ),

@@ -106,14 +106,22 @@ pub enum ColorChoice {
 }
 
 impl ColorChoice {
-    /// Whether to color what is written to a stream that is a terminal or not.
+    /// Whether to color what is written to a stream that is a terminal or not. A Windows
+    /// console takes color once its virtual terminal processing is on, which this turns on;
+    /// `auto` writes no color to a console where that fails.
     fn paint(self, terminal: bool) -> Paint {
+        let console_takes_color = || anstyle_query::windows::enable_ansi_colors().unwrap_or(true);
         Paint(match self {
-            Self::Always => true,
+            Self::Always => {
+                console_takes_color();
+                true
+            }
             Self::Never => false,
             // https://no-color.org: a set, non-empty `NO_COLOR` turns color off.
             Self::Auto => {
-                terminal && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+                terminal
+                    && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+                    && console_takes_color()
             }
         })
     }

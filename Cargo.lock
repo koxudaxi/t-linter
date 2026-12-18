@@ -1628,6 +1628,7 @@ dependencies = [
 name = "t-linter-cli"
 version = "0.9.1"
 dependencies = [
+ "anstyle-query",
  "anyhow",
  "clap",
  "ignore",

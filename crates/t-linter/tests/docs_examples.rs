@@ -206,7 +206,11 @@ fn check_example_image_shows_what_check_prints() {
 
     assert_eq!(
         svg_text(&image),
-        printed.split_whitespace().collect::<String>(),
+        // The image shows the paths a Unix terminal prints.
+        printed
+            .replace('\\', "/")
+            .split_whitespace()
+            .collect::<String>(),
         "docs/assets/check-example.svg is out of date: run python scripts/build_check_example.py"
     );
     let _ = fs::remove_dir_all(dir);
