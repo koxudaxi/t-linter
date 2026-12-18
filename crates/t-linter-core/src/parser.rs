@@ -6798,16 +6798,7 @@ impl TemplateStringInfo {
             quote.to_string()
         };
         let body = render_formatted_template_body(&segments, tail, |text, before_interpolation| {
-            if before_interpolation {
-                escape_python_literal_content_with_options(
-                    &unescape_quote_before_raw_interpolation(text, quote, use_triple),
-                    quote,
-                    use_triple,
-                    false,
-                )
-            } else {
-                escape_python_literal_content(text, quote, use_triple)
-            }
+            escape_python_literal_content(text, quote, use_triple, !before_interpolation)
         });
 
         Some(format!("{normalized_prefix}{delimiter}{body}{delimiter}"))
@@ -7292,7 +7283,9 @@ fn choose_raw_delimiters(
             } else {
                 quote.to_string()
             };
-            if !content.contains(&delimiter) {
+            // A raw literal cannot escape a quote, so a quote ending the content would
+            // close the literal early.
+            if !content.contains(&delimiter) && !content.ends_with(quote) {
                 return Some((delimiter.clone(), delimiter));
             }
         }
@@ -7342,11 +7335,7 @@ fn trailing_quote_run_len(content: &str, quote: char) -> usize {
     content.chars().rev().take_while(|&ch| ch == quote).count()
 }
 
-fn escape_python_literal_content(content: &str, quote: char, use_triple: bool) -> String {
-    escape_python_literal_content_with_options(content, quote, use_triple, true)
-}
-
-fn escape_python_literal_content_with_options(
+fn escape_python_literal_content(
     content: &str,
     quote: char,
     use_triple: bool,
@@ -7469,25 +7458,6 @@ fn render_formatted_template_body(
     }
     body.push_str(&double_braces(escape(tail, false)));
     body
-}
-
-fn unescape_quote_before_raw_interpolation(segment: &str, quote: char, use_triple: bool) -> String {
-    if !use_triple || !segment.ends_with(quote) {
-        return segment.to_string();
-    }
-
-    let Some(quote_start) = segment.len().checked_sub(quote.len_utf8()) else {
-        return segment.to_string();
-    };
-    if quote_start == 0 || !segment[..quote_start].ends_with('\\') {
-        return segment.to_string();
-    }
-
-    let slash_start = quote_start - 1;
-    let mut normalized = String::with_capacity(segment.len() - 1);
-    normalized.push_str(&segment[..slash_start]);
-    normalized.push(quote);
-    normalized
 }
 
 #[cfg(test)]

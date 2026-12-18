@@ -1219,6 +1219,43 @@ config: Annotated[Template, "yaml"] = t"a: {x=}\n"
 }
 
 #[test]
+fn format_keeps_raw_templates_ending_with_a_quote_valid() {
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+value = 1
+
+title: Annotated[Template, "toml"] = Rt"""title = '{value}'"""
+config: Annotated[Template, "yaml"] = rt"""a: x'''y\d
+b: "{value}"
+"""
+"#,
+        &[
+            r#"title: Annotated[Template, "toml"] = Rt'''title = "{value}"'''"#,
+            r#"config: Annotated[Template, "yaml"] = t"""a: x'''y\\d
+b: "{value}\"""""#,
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn format_keeps_escaped_quote_before_interpolation_in_triple_quoted_templates() {
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+value = 1
+
+payload: Annotated[Template, "json"] = t"""{{"a":"x\\"{value}"}}"""
+"#,
+        &[r#"payload: Annotated[Template, "json"] = t"""{{"a": "x\\"{value}"}}""""#],
+        &[],
+    );
+}
+
+#[test]
 fn format_leaves_file_untouched_when_formatter_rewrites_interpolation_source_text() {
     let dir = test_dir("interpolation-source-rewritten");
     let path = dir.join("example.py");
