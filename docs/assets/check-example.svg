@@ -1,28 +1,25 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="936" height="322" viewBox="0 0 936 322" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" width="936" height="280" viewBox="0 0 936 280" role="img">
 <title>t-linter check on the example of the README</title>
 <style>
 text{font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;font-size:15px;white-space:pre;fill:#d6e1e4}
 .b{font-weight:700}
 .d{fill-opacity:0.7}
 .f1{fill:#f47174}
-.f3{fill:#f2c45a}
 .f6{fill:#5fd8c8}
 </style>
-<rect width="936" height="322" rx="10" fill="#22323a"/>
-<path d="M0 34H936V312A10 10 0 0 1 926 322H10A10 10 0 0 1 0 312Z" fill="#172328"/>
+<rect width="936" height="280" rx="10" fill="#22323a"/>
+<path d="M0 34H936V270A10 10 0 0 1 926 280H10A10 10 0 0 1 0 270Z" fill="#172328"/>
 <circle cx="20" cy="17" r="6" fill="#ff5f57"/>
 <circle cx="40" cy="17" r="6" fill="#febc2e"/>
 <circle cx="60" cy="17" r="6" fill="#28c840"/>
 <text y="68" xml:space="preserve"><tspan x="18" textLength="9" class="f6">$</tspan><tspan x="27" textLength="171"> t-linter check app</tspan></text>
-<text y="89" xml:space="preserve"><tspan x="18" textLength="108" class="b">app/users.py</tspan><tspan x="126" textLength="9" class="f6">:</tspan><tspan x="135" textLength="9">5</tspan><tspan x="144" textLength="9" class="f6">:</tspan><tspan x="153" textLength="18">56</tspan><tspan x="171" textLength="9" class="f6">:</tspan><tspan x="189" textLength="243" class="b f1">error[embedded-parse-error]</tspan><tspan x="432" textLength="369"> Expected: end of statement, found: users</tspan></text>
-<text y="110" xml:space="preserve"><tspan x="18" textLength="126" class="d">(language=sql)</tspan></text>
-<text y="131" xml:space="preserve"><tspan x="18" textLength="108" class="b">app/users.py</tspan><tspan x="126" textLength="9" class="f6">:</tspan><tspan x="135" textLength="9">9</tspan><tspan x="144" textLength="9" class="f6">:</tspan><tspan x="153" textLength="18">81</tspan><tspan x="171" textLength="9" class="f6">:</tspan><tspan x="189" textLength="324" class="b f3">warning[sql-interpolation-in-quotes]</tspan><tspan x="513" textLength="387"> SQLAlchemy binds the value as a parameter,</tspan></text>
-<text y="152" xml:space="preserve"><tspan x="18" textLength="900">which the database does not substitute inside a string literal, unless the driver writes values into</tspan></text>
-<text y="173" xml:space="preserve"><tspan x="18" textLength="882">the SQL, as PyMySQL and psycopg2 do, and the value is a number; pass the whole string as the value</tspan></text>
+<text y="89" xml:space="preserve"><tspan x="18" textLength="117" class="b">app/deploy.py</tspan><tspan x="135" textLength="9" class="f6">:</tspan><tspan x="144" textLength="18">17</tspan><tspan x="162" textLength="9" class="f6">:</tspan><tspan x="171" textLength="9">6</tspan><tspan x="180" textLength="9" class="f6">:</tspan><tspan x="198" textLength="243" class="b f1">error[embedded-parse-error]</tspan><tspan x="441" textLength="306"> Unexpected trailing YAML content.</tspan><tspan x="747" textLength="144" class="d"> (language=yaml)</tspan></text>
+<text y="110" xml:space="preserve"><tspan x="18" textLength="117" class="b">app/search.py</tspan><tspan x="135" textLength="9" class="f6">:</tspan><tspan x="144" textLength="9">5</tspan><tspan x="153" textLength="9" class="f6">:</tspan><tspan x="162" textLength="18">73</tspan><tspan x="180" textLength="9" class="f6">:</tspan><tspan x="198" textLength="306" class="b f1">error[sql-interpolation-in-quotes]</tspan><tspan x="504" textLength="414"> psycopg sends the value as a parameter, which</tspan></text>
+<text y="131" xml:space="preserve"><tspan x="18" textLength="891">PostgreSQL does not substitute inside a string literal; pass the whole string as the value, or join</tspan></text>
+<text y="152" xml:space="preserve"><tspan x="18" textLength="153">the parts with ||</tspan><tspan x="171" textLength="135" class="d"> (language=sql)</tspan></text>
+<text y="173" xml:space="preserve"><tspan x="18" textLength="108" class="b">app/users.py</tspan><tspan x="126" textLength="9" class="f6">:</tspan><tspan x="135" textLength="9">5</tspan><tspan x="144" textLength="9" class="f6">:</tspan><tspan x="153" textLength="18">56</tspan><tspan x="171" textLength="9" class="f6">:</tspan><tspan x="189" textLength="243" class="b f1">error[embedded-parse-error]</tspan><tspan x="432" textLength="369"> Expected: end of statement, found: users</tspan></text>
 <text y="194" xml:space="preserve"><tspan x="18" textLength="126" class="d">(language=sql)</tspan></text>
-<text y="215" xml:space="preserve"><tspan x="18" textLength="108" class="b">app/users.py</tspan><tspan x="126" textLength="9" class="f6">:</tspan><tspan x="135" textLength="18">13</tspan><tspan x="153" textLength="9" class="f6">:</tspan><tspan x="162" textLength="18">55</tspan><tspan x="180" textLength="9" class="f6">:</tspan><tspan x="198" textLength="306" class="b f3">warning[sql-interpolation-in-name]</tspan><tspan x="504" textLength="387"> SQLAlchemy binds the value as a parameter,</tspan></text>
-<text y="236" xml:space="preserve"><tspan x="18" textLength="873">which the database reads as part of the name it is glued to, unless the driver writes values into</tspan></text>
-<text y="257" xml:space="preserve"><tspan x="18" textLength="873">the SQL, as PyMySQL and psycopg2 do, and the value is a number; interpolate a SQL element such as</tspan></text>
-<text y="278" xml:space="preserve"><tspan x="18" textLength="414">table() or literal_column() for the whole name</tspan><tspan x="432" textLength="135" class="d"> (language=sql)</tspan></text>
-<text y="299" xml:space="preserve"><tspan x="18" textLength="603">1 files scanned, 3 templates scanned, 3 diagnostics, 0 failed files</tspan></text>
+<text y="215" xml:space="preserve"><tspan x="18" textLength="108" class="b">app/views.py</tspan><tspan x="126" textLength="9" class="f6">:</tspan><tspan x="135" textLength="9">5</tspan><tspan x="144" textLength="9" class="f6">:</tspan><tspan x="153" textLength="18">64</tspan><tspan x="171" textLength="9" class="f6">:</tspan><tspan x="189" textLength="243" class="b f1">error[embedded-parse-error]</tspan><tspan x="432" textLength="414"> Mismatched closing tag &lt;/div&gt;. Expected &lt;/b&gt;.</tspan></text>
+<text y="236" xml:space="preserve"><tspan x="18" textLength="135" class="d">(language=tdom)</tspan></text>
+<text y="257" xml:space="preserve"><tspan x="18" textLength="603">4 files scanned, 4 templates scanned, 4 diagnostics, 0 failed files</tspan></text>
 </svg>
