@@ -4,20 +4,77 @@ on:
   pull_request_target:
     types: [closed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Merged PR to analyze, for a merge whose run did not start
+        required: true
+        type: number
 
 concurrency:
   group: release-draft
   cancel-in-progress: false
+  # The default queue keeps one pending run and cancels it when the next one arrives, so a
+  # stack merged at once or a replay would drop analyses.
+  queue: max
 
 permissions:
   contents: write
   pull-requests: write
 
 jobs:
+  resolve-pr:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      analyze: ${{ steps.pr.outputs.analyze }}
+      number: ${{ steps.pr.outputs.number }}
+      title: ${{ steps.pr.outputs.title }}
+      body: ${{ steps.pr.outputs.body }}
+    steps:
+      # Both triggers read the PR from the API, so a dispatch replays exactly what the
+      # merge would have run.
+      - name: Read the merged PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+          PR_JSON=$(gh pr view "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --json number,title,body,state,mergeCommit,labels)
+          # A stacked PR keeps its parent branch as base after the stack merges, so ask
+          # whether main holds the merge commit instead of reading the base branch.
+          MERGED=false
+          MERGE_SHA=$(jq -r 'if .state == "MERGED" then .mergeCommit.oid // "" else "" end' <<<"$PR_JSON")
+          if [ -n "$MERGE_SHA" ]; then
+            STATUS=$(gh api "repos/$GITHUB_REPOSITORY/compare/$MERGE_SHA...main" --jq '.status')
+            if [ "$STATUS" = "identical" ] || [ "$STATUS" = "ahead" ]; then
+              MERGED=true
+            fi
+          fi
+          ANALYZED=$(jq -r '[.labels[].name] | index("breaking-change-analyzed") != null' <<<"$PR_JSON")
+          if [ "$MERGED" = "true" ] && [ "$ANALYZED" = "false" ]; then
+            echo "analyze=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "PR #$PR_NUMBER: merged into main=$MERGED, already analyzed=$ANALYZED; nothing to do"
+            echo "analyze=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "number=$(jq -r '.number' <<<"$PR_JSON")" >> "$GITHUB_OUTPUT"
+          DELIMITER="EOF_$(date +%s%N)"
+          {
+            echo "title<<$DELIMITER"
+            jq -r '.title' <<<"$PR_JSON"
+            echo "$DELIMITER"
+            echo "body<<$DELIMITER"
+            jq -r '.body' <<<"$PR_JSON"
+            echo "$DELIMITER"
+          } >> "$GITHUB_OUTPUT"
+
   analyze-and-draft:
-    if: |
-      github.event.pull_request.merged == true &&
-      !contains(github.event.pull_request.labels.*.name, 'breaking-change-analyzed')
+    needs: resolve-pr
+    if: needs.resolve-pr.outputs.analyze == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -41,11 +98,11 @@ jobs:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           show_full_output: true
           prompt: |
-            Analyze PR #${{ github.event.pull_request.number }} for breaking changes.
+            Analyze PR #${{ needs.resolve-pr.outputs.number }} for breaking changes.
 
-            PR Title: ${{ github.event.pull_request.title }}
+            PR Title: ${{ needs.resolve-pr.outputs.title }}
             PR Body:
-            ${{ github.event.pull_request.body }}
+            ${{ needs.resolve-pr.outputs.body }}
 
             Analyze the merged changes and determine if this PR contains breaking changes.
 
@@ -60,7 +117,7 @@ jobs:
             If breaking changes are found, format them EXACTLY like this CHANGELOG.md format:
 
             ### Category Name
-            * Description of breaking change - Detailed explanation (#${{ github.event.pull_request.number }})
+            * Description of breaking change - Detailed explanation (#${{ needs.resolve-pr.outputs.number }})
 
             Rules:
             - Each category should be a ### heading
@@ -100,18 +157,12 @@ jobs:
             echo "$DELIMITER"
           } >> $GITHUB_OUTPUT
 
-      - name: Add breaking-change-analyzed label
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh pr edit ${{ github.event.pull_request.number }} --add-label "breaking-change-analyzed"
-
       - name: Add breaking-change label if applicable
         if: steps.parse.outputs.has_breaking_changes == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh pr edit ${{ github.event.pull_request.number }} --add-label "breaking-change"
+          gh pr edit ${{ needs.resolve-pr.outputs.number }} --add-label "breaking-change"
 
       - name: Post analysis result to PR
         env:
@@ -137,7 +188,7 @@ jobs:
             printf '*This analysis was performed by Claude Code Action*\n'
           } > "$TMPFILE"
 
-          gh pr comment ${{ github.event.pull_request.number }} --body-file "$TMPFILE"
+          gh pr comment ${{ needs.resolve-pr.outputs.number }} --body-file "$TMPFILE"
 
       - name: Calculate version and update draft release
         env:
@@ -290,3 +341,10 @@ jobs:
           fi
 
           echo "Draft release updated: $NEXT_VERSION"
+
+      # Last, so that a run whose draft update failed is analyzed again when rerun.
+      - name: Add breaking-change-analyzed label
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr edit ${{ needs.resolve-pr.outputs.number }} --add-label "breaking-change-analyzed"
