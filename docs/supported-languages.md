@@ -26,21 +26,43 @@ unless a function binds the same name itself, for example as a parameter.
 
 ## Supported Languages
 
-| Language | Annotation | Check | Format | Highlight | Engine |
-|----------|-----------|:-----:|:------:|:---------:|--------|
-| **HTML** | `"html"` | ✅ | ✅ | ✅ | `tstring-html` backend |
-| **T-HTML** | `"thtml"` | ✅ | ✅ | ✅ | `tstring-thtml` backend |
-| **TDOM** | `"tdom"` | ✅ | ✅ | ✅ | `tstring-tdom` backend |
-| **JSON** | `"json"` | ✅ | ✅ | ✅ | `tstring-json` backend |
-| **YAML** | `"yaml"`, `"yml"` | ✅ | ✅ | ✅ | `tstring-yaml` backend |
-| **TOML** | `"toml"` | ✅ | ✅ | ✅ | `tstring-toml` backend |
-| **CSS** | `"css"` | ✅ | — | ✅ | Tree-sitter |
-| **JavaScript** | `"javascript"`, `"js"` | ✅ | — | ✅ | Tree-sitter |
-| **SQL** | `"sql"` | ✅ | — | ✅ | `tstring-sql` backend |
+| Language | Annotation | Libraries | Check | Format | Highlight | Engine |
+|----------|-----------|-----------|:-----:|:------:|:---------:|--------|
+| **HTML** | `"html"` | — | ✅ | ✅ | ✅ | `tstring-html` backend |
+| **T-HTML** | `"thtml"` | — | ✅ | ✅ | ✅ | `tstring-thtml` backend |
+| **TDOM** | `"tdom"` | tdom | ✅ | ✅ | ✅ | `tstring-tdom` backend |
+| **JSON** | `"json"` | — | ✅ | ✅ | ✅ | `tstring-json` backend |
+| **YAML** | `"yaml"`, `"yml"` | — | ✅ | ✅ | ✅ | `tstring-yaml` backend |
+| **TOML** | `"toml"` | — | ✅ | ✅ | ✅ | `tstring-toml` backend |
+| **CSS** | `"css"` | — | ✅ | — | ✅ | Tree-sitter |
+| **JavaScript** | `"javascript"`, `"js"` | — | ✅ | — | ✅ | Tree-sitter |
+| **SQL** | `"sql"` | psycopg, SQLAlchemy | ✅ | — | ✅ | `tstring-sql` backend |
 
 - **Check** — syntax validation via `t-linter check` CLI and LSP diagnostics
 - **Format** — canonical formatting via `t-linter format` CLI and LSP formatting
 - **Highlight** — semantic tokens via LSP for editor syntax highlighting
+
+t-linter knows these libraries' calls, so a template passed to one of them needs
+no annotation and is checked for what that library does with it:
+
+- **psycopg**: `execute()` and `executemany()` of a connection or cursor that
+  the module shows is psycopg's, such as one from `psycopg.connect()`, a
+  `psycopg_pool` pool or a name annotated with psycopg's `Connection` or `Cursor`, and
+  `sql.as_string()` / `sql.as_bytes()`. The SQL parses as PostgreSQL. A plain
+  interpolation is a parameter in `execute()` and `executemany()` and a literal
+  written into the SQL by `sql.as_string()`, `sql.as_bytes()` and a
+  `ClientCursor`; `:l`, `:i` and `:q` work as in psycopg. Mistakes such as a
+  parameter inside a string literal are reported, and parameters can be
+  type-checked against the database's column types
+  ([SQL Catalog Cache](usage/sql-catalog-cache.md)).
+- **SQLAlchemy**: `tstring()`. The SQL parses in the template's dialect, and
+  each interpolated element as the kind of SQL it renders: a `func` call as a
+  function call, `column()` or `select()` as a name, value or subquery. The SQL
+  inside `text()` is not checked, and a template that interpolates it reports no
+  parse error.
+- **tdom**: `html()` and `svg()`.
+
+See [SQL Notes](#sql-notes) for the details.
 
 ## Backend-powered vs Tree-sitter Languages
 
