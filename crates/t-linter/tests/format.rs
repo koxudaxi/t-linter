@@ -1125,6 +1125,195 @@ version = "{version}"
 }
 
 #[test]
+fn format_doubles_literal_braces_in_structured_data_templates() {
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+value = 1
+
+json_object: Annotated[Template, "json"] = t'{{"a":1}}'
+json_object_with_value: Annotated[Template, "json"] = t'{{"a":{value}}}'
+yaml_flow_mapping: Annotated[Template, "yaml"] = t"{{ !!str : b }}\n"
+toml_inline_table: Annotated[Template, "toml"] = t"a = {{b = 1}}\n"
+"#,
+        &[
+            r#"json_object: Annotated[Template, "json"] = t'{{"a": 1}}'"#,
+            r#"json_object_with_value: Annotated[Template, "json"] = t'{{"a": {value}}}'"#,
+            r#"yaml_flow_mapping: Annotated[Template, "yaml"] = t"{{ !!str : b }}""#,
+            r#"toml_inline_table: Annotated[Template, "toml"] = t"a = {{ b = 1 }}""#,
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn format_doubles_literal_braces_in_raw_templates() {
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+value = 1
+
+pattern: Annotated[Template, "json"] = rt'{{"pattern":"\\d{{2}}","value":{value}}}'
+"#,
+        &[
+            r#"pattern: Annotated[Template, "json"] = rt'{{"pattern": "\\d{{2}}", "value": {value}}}'"#,
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn format_doubles_literal_braces_in_triple_quoted_templates() {
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+def load_yaml(template: Annotated[Template, "yaml"]) -> None:
+    pass
+
+app_name = "demo-app"
+
+load_yaml(t"""
+app:
+  labels: {{tier: web}}
+  name: {app_name}
+""")
+"#,
+        &["load_yaml(t\"\"\"app:\n  labels: {{ tier: web }}\n  name: {app_name}\"\"\")"],
+        &[],
+    );
+}
+
+#[test]
+fn format_keeps_interpolation_after_static_text_with_the_same_source() {
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+x = 1
+
+page: Annotated[Template, "html"] = t"<script>if (a) {{x}}</script>\n<p>{x}</p>"
+"#,
+        &[
+            "page: Annotated[Template, \"html\"] = t\"\"\"<script>if (a) {{x}}</script>\n<p>{x}</p>\"\"\"",
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn format_writes_debug_interpolation_text_once() {
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+x = 1
+
+config: Annotated[Template, "yaml"] = t"a: {x=}\n"
+"#,
+        &[r#"config: Annotated[Template, "yaml"] = t"a: {x=}""#],
+        &[],
+    );
+}
+
+#[test]
+fn format_keeps_raw_templates_ending_with_a_quote_valid() {
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+value = 1
+
+title: Annotated[Template, "toml"] = Rt"""title = '{value}'"""
+config: Annotated[Template, "yaml"] = rt"""a: x'''y\d
+b: "{value}"
+"""
+"#,
+        &[
+            r#"title: Annotated[Template, "toml"] = Rt'''title = "{value}"'''"#,
+            r#"config: Annotated[Template, "yaml"] = t"""a: x'''y\\d
+b: "{value}\"""""#,
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn format_keeps_escaped_quote_before_interpolation_in_triple_quoted_templates() {
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+value = 1
+
+payload: Annotated[Template, "json"] = t"""{{"a":"x\\"{value}"}}"""
+"#,
+        &[r#"payload: Annotated[Template, "json"] = t"""{{"a": "x\\"{value}"}}""""#],
+        &[],
+    );
+}
+
+#[test]
+fn format_keeps_interpolation_when_formatter_rewrites_static_text_with_its_source() {
+    // The YAML formatter writes the flow mapping `{x}` as `{ x: null }`.
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+x = 1
+
+config: Annotated[Template, "yaml"] = t"a: {{x}}\nb: {x}\n"
+"#,
+        &["config: Annotated[Template, \"yaml\"] = t\"\"\"a: {{ x: null }}\nb: {x}\"\"\""],
+        &[],
+    );
+}
+
+#[test]
+fn format_keeps_interpolation_when_formatter_writes_its_source_into_static_text() {
+    // The YAML formatter writes `a`'s flow mapping `{x}` as `{ x: null }` and decodes `c`'s
+    // escapes to `{x}`, so the formatted text holds `{x}` twice, as the template does.
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+x = 1
+
+config: Annotated[Template, "yaml"] = rt'''a: {{x}}
+b: {x}
+c: "\u007bx\u007d"
+'''
+"#,
+        &[
+            r#"config: Annotated[Template, "yaml"] = rt'''a: {{ x: null }}
+b: {x}
+c: "{{x}}"'''"#,
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn format_keeps_interpolation_when_formatter_decodes_a_private_use_character() {
+    // The JSON formatter decodes `\ue000`, an icon font code point, into the character.
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+label = "x"
+
+icon: Annotated[Template, "json"] = t'{{"icon":"\\ue000","label":{label}}}'
+"#,
+        &[
+            "icon: Annotated[Template, \"json\"] = t'{{\"icon\": \"\u{e000}\", \"label\": {label}}}'",
+        ],
+        &[],
+    );
+}
+
+#[test]
 fn format_handles_mixed_supported_and_unsupported_templates() {
     let dir = test_dir("mixed");
     let path = dir.join("example.py");

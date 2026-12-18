@@ -210,21 +210,23 @@ fn format_template_edit(
     options: &FormatOptions,
 ) -> Option<Result<TemplateEdit>> {
     let language = template.language.as_deref()?.to_ascii_lowercase();
-    let input = template.to_template_input();
     let line_length = options.line_length.max(1);
 
     let backend = TemplateBackend::for_language(&language)?;
     if backend == TemplateBackend::Sql {
         return None;
     }
-    let formatted = backend.format_template(&input, template.profile.as_deref(), line_length);
+    let formatted = template
+        .format_literal(|input| {
+            backend.format_template(input, template.profile.as_deref(), line_length)
+        })
+        .map(|(content, replacement)| TemplateEdit {
+            location: template.formatting_location(&content).clone(),
+            replacement,
+        });
 
     Some(
         formatted
-            .map(|content| TemplateEdit {
-                location: template.formatting_location(&content).clone(),
-                replacement: template.formatted_literal(&content),
-            })
             .map_err(|error| FormatError::from_backend_error(template, &language, error).into()),
     )
 }

@@ -14,8 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 use tree_sitter::{Node, Parser, Point, Query, QueryCursor, StreamingIterator, Tree};
 use tstring_syntax::{
-    SourcePosition, SourceSpan, TemplateInput, TemplateInterpolation, TemplateSegment,
+    BackendError, BackendResult, SourcePosition, SourceSpan, TemplateInput, TemplateInterpolation,
+    TemplateSegment,
 };
+use unicode_width::UnicodeWidthStr;
 use wait_timeout::ChildExt;
 
 #[derive(Debug, Clone, Default)]
@@ -6768,7 +6770,98 @@ impl TemplateStringInfo {
         }
     }
 
-    pub fn formatted_literal(&self, content: &str) -> String {
+    /// Formats the template with `format` and returns the formatted text and the t-string
+    /// literal that holds it.
+    ///
+    /// `format` gets the template with each interpolation's source replaced by a sentinel that
+    /// a formatter lays out the same way, and each interpolation is found again by its
+    /// sentinel rather than by its source text, which static text can hold too. A sentinel's
+    /// marker is a character the static text does not hold, though a formatter can still write
+    /// it by decoding an escape (JSON `"\ue000"`), so the whole sentinel must occur exactly
+    /// once. A sentinel the formatter dropped, repeated or changed is an error.
+    pub fn format_literal(
+        &self,
+        format: impl FnOnce(&TemplateInput) -> BackendResult<String>,
+    ) -> BackendResult<(String, String)> {
+        let lost = || {
+            BackendError::unrepresentable(
+                "Cannot find the template's interpolations in the formatted output.",
+            )
+        };
+        let interpolations = self
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                TemplatePart::Interpolation(part) => Some(part),
+                TemplatePart::Static(_) => None,
+            })
+            .collect::<Vec<_>>();
+        // `content` is the static text the formatter gets, with `{}` for each interpolation.
+        let mut markers = ('\u{E000}'..='\u{F8FF}')
+            .chain('\u{F0000}'..='\u{FFFFD}')
+            .filter(|marker| !self.content.contains(*marker));
+        let mut input = self.to_template_input();
+        let slots = input
+            .segments
+            .iter_mut()
+            .filter_map(|segment| match segment {
+                TemplateSegment::Interpolation(interpolation) => Some(interpolation),
+                TemplateSegment::StaticText(_) => None,
+            });
+        let mut sentinels = Vec::with_capacity(interpolations.len());
+        for (slot, part) in slots.zip(&interpolations) {
+            let sentinel = markers
+                .next()
+                .and_then(|marker| interpolation_sentinel(&part.raw_source, marker))
+                .ok_or_else(lost)?;
+            slot.raw_source = Some(sentinel.clone());
+            sentinels.push(sentinel);
+        }
+
+        let formatted = format(&input).map_err(|mut error| {
+            let messages = std::iter::once(&mut error.message).chain(
+                error
+                    .diagnostics
+                    .iter_mut()
+                    .map(|diagnostic| &mut diagnostic.message),
+            );
+            for message in messages {
+                for (sentinel, part) in sentinels.iter().zip(&interpolations) {
+                    *message = message.replace(sentinel.as_str(), &part.raw_source);
+                }
+            }
+            error
+        })?;
+        let mut content = String::with_capacity(formatted.len());
+        let mut segments = Vec::with_capacity(interpolations.len());
+        let mut cursor = 0;
+        for (sentinel, part) in sentinels.iter().zip(&interpolations) {
+            let start = formatted
+                .find(sentinel.as_str())
+                .filter(|&start| {
+                    start >= cursor && formatted.matches(sentinel.as_str()).count() == 1
+                })
+                .ok_or_else(lost)?;
+            let text = &formatted[cursor..start];
+            let debug_prefix = part.debug_prefix.as_deref().unwrap_or_default();
+            segments.push((
+                text.strip_suffix(debug_prefix).ok_or_else(lost)?,
+                part.raw_source.as_str(),
+            ));
+            content.push_str(text);
+            content.push_str(&part.raw_source);
+            cursor = start + sentinel.len();
+        }
+        let tail = &formatted[cursor..];
+        content.push_str(tail);
+        let literal = self.formatted_literal(&content, &segments, tail);
+
+        Ok((content, literal))
+    }
+
+    /// The t-string literal for `content`, the formatted template, given as the static text
+    /// before each interpolation with the interpolation's source, and the static text after.
+    fn formatted_literal(&self, content: &str, segments: &[(&str, &str)], tail: &str) -> String {
         let preferred_quote = if !self.flags.is_triple && content.contains('\n') {
             '"'
         } else if self.string_start.contains('\'') {
@@ -6782,7 +6875,8 @@ impl TemplateStringInfo {
             && let Some((string_start, string_end)) =
                 choose_raw_delimiters(content, preferred_quote, self.flags.is_triple)
         {
-            return format!("{prefix}{string_start}{content}{string_end}");
+            let body = render_formatted_template_body(segments, tail, |text, _| text.to_owned());
+            return format!("{prefix}{string_start}{body}{string_end}");
         }
 
         let normalized_prefix = normalize_literal_prefix(prefix, self.flags.is_raw);
@@ -6793,17 +6887,11 @@ impl TemplateStringInfo {
         } else {
             quote.to_string()
         };
-        let escaped_content = escape_formatted_template_content(
-            content,
-            quote,
-            use_triple,
-            self.parts.iter().filter_map(|part| match part {
-                TemplatePart::Interpolation(part) => Some(part.raw_source.as_str()),
-                TemplatePart::Static(_) => None,
-            }),
-        );
+        let body = render_formatted_template_body(segments, tail, |text, before_interpolation| {
+            escape_python_literal_content(text, quote, use_triple, !before_interpolation)
+        });
 
-        format!("{normalized_prefix}{delimiter}{escaped_content}{delimiter}")
+        format!("{normalized_prefix}{delimiter}{body}{delimiter}")
     }
 
     pub fn formatting_location(&self, content: &str) -> &Location {
@@ -7285,7 +7373,9 @@ fn choose_raw_delimiters(
             } else {
                 quote.to_string()
             };
-            if !content.contains(&delimiter) {
+            // A raw literal cannot escape a quote, so a quote ending the content would
+            // close the literal early.
+            if !content.contains(&delimiter) && !content.ends_with(quote) {
                 return Some((delimiter.clone(), delimiter));
             }
         }
@@ -7335,11 +7425,7 @@ fn trailing_quote_run_len(content: &str, quote: char) -> usize {
     content.chars().rev().take_while(|&ch| ch == quote).count()
 }
 
-fn escape_python_literal_content(content: &str, quote: char, use_triple: bool) -> String {
-    escape_python_literal_content_with_options(content, quote, use_triple, true)
-}
-
-fn escape_python_literal_content_with_options(
+fn escape_python_literal_content(
     content: &str,
     quote: char,
     use_triple: bool,
@@ -7389,57 +7475,43 @@ fn escape_python_literal_content_with_options(
     }
 }
 
-fn escape_formatted_template_content<'a>(
-    content: &str,
-    quote: char,
-    use_triple: bool,
-    raw_interpolations: impl Iterator<Item = &'a str>,
-) -> String {
-    let mut escaped = String::with_capacity(content.len());
-    let mut cursor = 0;
+/// A stand-in for an interpolation's source that a formatter lays out the same way: `{`,
+/// `marker`, `x`s and `}`, with the source's line breaks and the display width of each of
+/// its lines. `None` when the source has nothing between its braces to put the marker on.
+fn interpolation_sentinel(raw_source: &str, marker: char) -> Option<String> {
+    let filler = raw_source
+        .split_inclusive(['\n', '\r'])
+        .map(|line| {
+            let text = line.trim_end_matches(['\n', '\r']);
+            "x".repeat(text.width()) + &line[text.len()..]
+        })
+        .collect::<String>();
+    let marker_at = filler.get(1..filler.len().checked_sub(1)?)?.find('x')? + 1;
+    let end = filler.len() - 1;
 
-    for raw_source in raw_interpolations {
-        let Some(relative_start) = content[cursor..].find(raw_source) else {
-            return escape_python_literal_content(content, quote, use_triple);
-        };
-        let start = cursor + relative_start;
-        let static_segment =
-            unescape_quote_before_raw_interpolation(&content[cursor..start], quote, use_triple);
-        escaped.push_str(&escape_python_literal_content_with_options(
-            &static_segment,
-            quote,
-            use_triple,
-            false,
-        ));
-        escaped.push_str(raw_source);
-        cursor = start + raw_source.len();
-    }
-
-    escaped.push_str(&escape_python_literal_content(
-        &content[cursor..],
-        quote,
-        use_triple,
-    ));
-    escaped
+    Some(format!(
+        "{{{}{marker}{}}}",
+        &filler[1..marker_at],
+        &filler[marker_at + 1..end]
+    ))
 }
 
-fn unescape_quote_before_raw_interpolation(segment: &str, quote: char, use_triple: bool) -> String {
-    if !use_triple || !segment.ends_with(quote) {
-        return segment.to_string();
+/// Writes the body of a t-string literal: each static text as `escape` gives it with its
+/// braces doubled, and each interpolation as its raw source. `escape` is told whether an
+/// interpolation follows the text.
+fn render_formatted_template_body(
+    segments: &[(&str, &str)],
+    tail: &str,
+    escape: impl Fn(&str, bool) -> String,
+) -> String {
+    let double_braces = |text: String| text.replace('{', "{{").replace('}', "}}");
+    let mut body = String::new();
+    for (text, raw_source) in segments {
+        body.push_str(&double_braces(escape(text, true)));
+        body.push_str(raw_source);
     }
-
-    let Some(quote_start) = segment.len().checked_sub(quote.len_utf8()) else {
-        return segment.to_string();
-    };
-    if quote_start == 0 || !segment[..quote_start].ends_with('\\') {
-        return segment.to_string();
-    }
-
-    let slash_start = quote_start - 1;
-    let mut normalized = String::with_capacity(segment.len() - 1);
-    normalized.push_str(&segment[..slash_start]);
-    normalized.push(quote);
-    normalized
+    body.push_str(&double_braces(escape(tail, false)));
+    body
 }
 
 #[cfg(test)]
@@ -8066,54 +8138,90 @@ html = t"""
 
     #[test]
     fn test_formatted_literal_requotes_json_content() {
-        let source = r#"payload = t"placeholder""#;
+        let source = r#"payload = t"{name}""#;
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
+        let (_, formatted) = templates[0]
+            .format_literal(|input| {
+                let name = input.interpolation_raw_source(0).unwrap();
+                Ok(format!(r#"{{"name": {name}, "message": "Hello"}}"#))
+            })
+            .unwrap();
 
+        assert_eq!(formatted, r#"t'{{"name": {name}, "message": "Hello"}}'"#);
+
+        let reparsed_source = format!("payload = {formatted}");
+        let mut reparsed = TemplateStringParser::new().unwrap();
+        let reparsed_templates = reparsed.find_template_strings(&reparsed_source).unwrap();
+        assert_eq!(reparsed_templates.len(), 1);
         assert_eq!(
-            templates[0].formatted_literal(r#"{"name": {name}, "message": "Hello"}"#),
-            r#"t'{"name": {name}, "message": "Hello"}'"#
+            reparsed_templates[0].content,
+            r#"{"name": {}, "message": "Hello"}"#
         );
     }
 
     #[test]
     fn test_formatted_literal_keeps_plain_quotes_in_triple_quoted_strings() {
-        let source = "payload = t\"\"\"placeholder\"\"\"";
+        let source = "payload = t\"\"\"{heading}\"\"\"";
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
 
+        let (_, formatted) = templates[0]
+            .format_literal(|input| {
+                let heading = input.interpolation_raw_source(0).unwrap();
+                Ok(format!(
+                    r#"<body><h1 style="color: #007acc">{heading}</h1></body>"#
+                ))
+            })
+            .unwrap();
+
         assert_eq!(
-            templates[0]
-                .formatted_literal(r#"<body><h1 style="color: #007acc">{heading}</h1></body>"#),
+            formatted,
             r#"t"""<body><h1 style="color: #007acc">{heading}</h1></body>""""#
         );
     }
 
     #[test]
     fn test_formatted_literal_prefers_triple_double_quotes_when_promoting_multiline_output() {
-        let source = "payload = t'placeholder'";
+        let source = "payload = t'{value}'";
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
 
+        let (_, formatted) = templates[0]
+            .format_literal(|input| {
+                let value = input.interpolation_raw_source(0).unwrap();
+                Ok(format!("<div>\n  <span>{value}</span>\n</div>"))
+            })
+            .unwrap();
+
         assert_eq!(
-            templates[0].formatted_literal("<div>\n  <span>{value}</span>\n</div>"),
+            formatted,
             "t\"\"\"<div>\n  <span>{value}</span>\n</div>\"\"\""
         );
     }
 
     #[test]
     fn test_formatted_literal_avoids_triple_quote_boundary_collision() {
-        let source = "payload = t\"\"\"placeholder\"\"\"";
+        let source = "payload = t\"\"\"{project_name}{version}\"\"\"";
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
 
+        let (_, formatted) = templates[0]
+            .format_literal(|input| {
+                let project_name = input.interpolation_raw_source(0).unwrap();
+                let version = input.interpolation_raw_source(1).unwrap();
+                Ok(format!(
+                    "[project]\nname = \"{project_name}\"\nversion = \"{version}\""
+                ))
+            })
+            .unwrap();
+
         assert_eq!(
-            templates[0]
-                .formatted_literal("[project]\nname = \"{project_name}\"\nversion = \"{version}\""),
+            formatted,
             "t'''[project]\nname = \"{project_name}\"\nversion = \"{version}\"'''"
         );
     }
@@ -8124,7 +8232,9 @@ html = t"""
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
-        let formatted = templates[0].formatted_literal("'''\"\"");
+        let (_, formatted) = templates[0]
+            .format_literal(|_| Ok("'''\"\"".to_owned()))
+            .unwrap();
 
         assert_eq!(formatted, r#"t"""'''\"\"""""#);
 
@@ -8141,7 +8251,9 @@ html = t"""
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
-        let formatted = templates[0].formatted_literal(r#""""x"""x'''"#);
+        let (_, formatted) = templates[0]
+            .format_literal(|_| Ok(r#""""x"""x'''"#.to_owned()))
+            .unwrap();
 
         assert_eq!(formatted, r#"t'''"""x"""x\'\'\''''"#);
 
@@ -8158,8 +8270,13 @@ html = t"""
 
         let mut parser = TemplateStringParser::new().unwrap();
         let templates = parser.find_template_strings(source).unwrap();
-        let formatted =
-            templates[0].formatted_literal(r#"<a href="{url.replace("\\", "/")}">{d['k']}</a>"#);
+        let (_, formatted) = templates[0]
+            .format_literal(|input| {
+                let url = input.interpolation_raw_source(0).unwrap();
+                let d = input.interpolation_raw_source(1).unwrap();
+                Ok(format!(r#"<a href="{url}">{d}</a>"#))
+            })
+            .unwrap();
 
         assert_eq!(
             formatted,

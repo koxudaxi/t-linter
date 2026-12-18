@@ -23,6 +23,7 @@ tree-sitter-toml-ng = "0.7.0"
 tracing.workspace = true
 regex = "1.12.3"
 globset = "0.4.18"
+unicode-width = "0.2.2"
 wait-timeout.workspace = true
 unicode_names2.workspace = true
 tstring-json.workspace = true
