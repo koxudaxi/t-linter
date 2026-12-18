@@ -1116,7 +1116,7 @@ def handler(created, label):
         let shadow = synthesize(source).expect("shadow");
 
         assert_eq!(line_count(&shadow.text), line_count(source));
-        assert!(shadow.text.contains("; import datetime as __tl_m0; __tl_0_0: \"str | int | float | bool | __tl_m0.date | __tl_m0.time | __tl_m0.datetime | list[object] | dict[str, object]\" = created"));
+        assert!(shadow.text.contains("; import datetime as __tl_m0; __tl_0_0: \"str | int | float | bool | __tl_m0.date | __tl_m0.time | __tl_m0.datetime | list[object] | tuple[object, ...] | dict[str, object]\" = created"));
         assert!(shadow.text.contains("__tl_0_1: \"str\" = label"));
         assert_eq!(shadow.sites[0].expected_description, "toml value");
         assert!(shadow.sites[0].expected_type.contains("datetime.date"));
