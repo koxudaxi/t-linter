@@ -4,12 +4,19 @@ on:
   release:
     types:
       - published
+  # Publishes a release again, for example after its run failed to reach the Marketplace.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: publish-vscode-${{ github.event.release.tag_name }}
+  group: publish-vscode-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
 
 jobs:
@@ -36,6 +43,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
     - uses: actions/checkout@v5
+      with:
+        ref: ${{ github.event.release.tag_name || inputs.tag }}
 
     - name: Setup Rust
       uses: dtolnay/rust-toolchain@1.94.0
@@ -55,20 +64,26 @@ jobs:
     needs:
       - build-bundled-binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Trusted publishing: vsce exchanges the job's OIDC token for a Marketplace credential.
+      id-token: write
     steps:
     - uses: actions/checkout@v5
+      with:
+        ref: ${{ github.event.release.tag_name || inputs.tag }}
 
     - name: Setup Node.js
       uses: actions/setup-node@v4
       with:
-        node-version: '20'
+        node-version: '22'
         cache: npm
         cache-dependency-path: editors/vscode/package-lock.json
 
     - name: Synchronize release version
       shell: bash
       run: |
-        VERSION="${{ github.event.release.tag_name }}"
+        VERSION="${{ github.event.release.tag_name || inputs.tag }}"
         VERSION="${VERSION#v}"
         python3 scripts/set_release_versions.py --vscode-version "$VERSION"
 
@@ -109,12 +124,11 @@ jobs:
 
     - name: Publish to VSCode Marketplace
       working-directory: editors/vscode
-      env:
-        VSCE_PAT: ${{ secrets.VSCE_PAT }}
-      run: npx @vscode/vsce publish
+      # Trusted publishing needs vsce 4; an older release tag may pin vsce 3.
+      run: npx --yes @vscode/vsce@^4 publish --oidc --packagePath ./*.vsix
 
     - name: Upload to GitHub Release
       uses: softprops/action-gh-release@v2
       with:
         files: editors/vscode/*.vsix
-        tag_name: ${{ github.event.release.tag_name }}
+        tag_name: ${{ github.event.release.tag_name || inputs.tag }}
