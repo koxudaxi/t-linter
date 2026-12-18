@@ -55,7 +55,7 @@ dialect = "postgresql"
 
 | Key | Description |
 |-----|-------------|
-| `dialect` | SQL dialect that SQL templates parse as: `generic` (default), `postgresql`, `mysql`, `sqlite`, `mssql`, `snowflake`, `bigquery`, `duckdb`, `redshift`, `clickhouse`, `hive`, `ansi`, `databricks`, `spark`, `oracle`, or `teradata`. psycopg templates always parse as PostgreSQL. An unknown dialect name is a configuration error. |
+| `dialect` | SQL dialect that SQL templates parse as: `generic` (default), `postgresql`, `mysql`, `sqlite`, `mssql`, `snowflake`, `bigquery`, `duckdb`, `redshift`, `clickhouse`, `hive`, `ansi`, `databricks`, `spark`, `oracle`, or `teradata`, or a list of them, such as `["postgresql", "sqlite"]`, for SQL that runs on each of these databases: each template is checked in every listed dialect. psycopg templates always parse as PostgreSQL, and a template's marker or a `dialect.name` branch around it may select its own dialects. An unknown dialect name, or an empty list, is a configuration error. |
 | `library` | SQL library, `psycopg` or `sqlalchemy` (case-insensitive), for SQL templates whose call site does not name one |
 
 See [SQL Notes](../supported-languages.md#sql-notes) for how dialects and
@@ -96,6 +96,7 @@ external type checkers are not suppressed by these comments.
 - `template-schema-unknown-key`
 - `template-schema-type-shape`
 - `binding-unresolved`
+- `template-metadata-unknown-dialect`
 - `sql-conversion-unsupported`
 - `sql-format-spec-unknown`
 - `sql-composable-spec-mismatch`

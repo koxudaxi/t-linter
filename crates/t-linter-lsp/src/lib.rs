@@ -3093,7 +3093,17 @@ payload: Annotated[Template, "json"] = t'{{"name": {名前}, "age": {age}}}'
             TLinterConfig::default(),
         )
         .expect("valid settings");
-        assert_eq!(config.sql.dialect.as_deref(), Some("mysql"));
+        assert_eq!(config.sql.dialect, Some(vec!["mysql".to_string()]));
+
+        let listed = parse_initialization_config(
+            Some(serde_json::json!({"sql": {"dialect": ["postgresql", "sqlite"]}})),
+            TLinterConfig::default(),
+        )
+        .expect("valid settings");
+        assert_eq!(
+            listed.sql.dialect,
+            Some(vec!["postgresql".to_string(), "sqlite".to_string()])
+        );
 
         let error = parse_initialization_config(
             Some(serde_json::json!({"sql": {"dialect": "postgre"}})),
@@ -3109,17 +3119,15 @@ payload: Annotated[Template, "json"] = t'{{"name": {名前}, "age": {age}}}'
 
         let project = SqlConfig {
             library: Some("psycopg".to_string()),
-            dialect: Some("postgresql".to_string()),
+            dialect: Some(vec!["postgresql".to_string()]),
             ..SqlConfig::default()
         };
         let merged = merge_sql_config(project.clone(), &config.sql);
-        assert_eq!(merged.dialect.as_deref(), Some("mysql"));
+        assert_eq!(merged.dialect, Some(vec!["mysql".to_string()]));
         assert_eq!(merged.library.as_deref(), Some("psycopg"));
         assert_eq!(
-            merge_sql_config(project, &SqlConfig::default())
-                .dialect
-                .as_deref(),
-            Some("postgresql")
+            merge_sql_config(project, &SqlConfig::default()).dialect,
+            Some(vec!["postgresql".to_string()])
         );
     }
 

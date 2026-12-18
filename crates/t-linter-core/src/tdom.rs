@@ -91,6 +91,7 @@ mod tests {
             type_annotation_module: None,
             template_language: None,
             template_profile: None,
+            template_dialects: Vec::new(),
             value_types,
             accepts_none: false,
             required: true,

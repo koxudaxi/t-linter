@@ -695,6 +695,8 @@ mod tests {
             language_detection: Some(crate::parser::LanguageDetection::Annotation),
             profile: None,
             library: None,
+            marker_dialects: Vec::new(),
+            branch_dialect: None,
             string_start,
             string_end,
             location,
@@ -1616,6 +1618,8 @@ B<span>{value}</span>
             language_detection: Some(crate::parser::LanguageDetection::Annotation),
             profile: None,
             library: None,
+            marker_dialects: Vec::new(),
+            branch_dialect: None,
             string_start: "t\"".to_string(),
             string_end: "\"".to_string(),
             location: Location {

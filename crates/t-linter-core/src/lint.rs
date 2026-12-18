@@ -28,6 +28,8 @@ const RULE_TEMPLATE_SCHEMA_UNKNOWN_KEY: &str = "template-schema-unknown-key";
 const RULE_TEMPLATE_SCHEMA_TYPE_SHAPE: &str = "template-schema-type-shape";
 const RULE_TEMPLATE_METADATA_CONFLICT: &str = "template-metadata-conflict";
 const RULE_TEMPLATE_METADATA_REDUNDANT_LANGUAGE: &str = "template-metadata-redundant-language";
+#[cfg(feature = "sql")]
+const RULE_TEMPLATE_METADATA_UNKNOWN_DIALECT: &str = "template-metadata-unknown-dialect";
 const RULE_BINDING_UNRESOLVED: &str = "binding-unresolved";
 #[cfg(feature = "sql")]
 const RULE_SQL_MISSPELT_KEYWORD: &str = "sql-misspelt-keyword";
@@ -224,6 +226,8 @@ pub fn lint_source_with_config(
         &templates,
         &module_context,
     )?);
+    #[cfg(feature = "sql")]
+    diagnostics.extend(lint_marker_dialects(path, &module_context));
 
     for template in &templates {
         diagnostics.extend(lint_template(
@@ -608,9 +612,7 @@ fn lint_template(
     Ok(diagnostics)
 }
 
-/// Checks the SQL with the `tstring-sql` backend, then runs the library's rules. The
-/// rules run on SQL that does not parse too; statement counts and `IN` predicates need
-/// the parse.
+/// Checks the SQL in each of the template's dialects, and reports what any of them finds.
 #[cfg(feature = "sql")]
 fn lint_sql_template(
     path: &Path,
@@ -619,8 +621,31 @@ fn lint_sql_template(
     sql_config: &SqlConfig,
 ) -> Vec<LintDiagnostic> {
     let library = crate::sql::library_for(sql_config, template);
-    let (mut diagnostics, parsed) = match crate::sql::check_template(sql_config, template, library)
-    {
+    let per_dialect = crate::sql::template_dialects(sql_config, template, library)
+        .into_iter()
+        .map(|dialect| {
+            let diagnostics =
+                lint_sql_template_in(path, template, module_context, library, dialect);
+            (dialect, diagnostics)
+        })
+        .collect();
+    let mut diagnostics = crate::sql::merge_dialect_diagnostics(per_dialect);
+    sort_and_dedup_diagnostics(&mut diagnostics);
+    diagnostics
+}
+
+/// Checks the SQL in `dialect` with the `tstring-sql` backend, then runs the library's
+/// rules. The rules run on SQL that does not parse too; statement counts and `IN`
+/// predicates need the parse.
+#[cfg(feature = "sql")]
+fn lint_sql_template_in(
+    path: &Path,
+    template: &TemplateStringInfo,
+    module_context: &ModuleContext,
+    library: Option<crate::sql::SqlLibrary>,
+    dialect: tstring_sql::SqlDialect,
+) -> Vec<LintDiagnostic> {
+    let (mut diagnostics, parsed) = match crate::sql::check_template(template, library, dialect) {
         Ok(parsed) => (
             parsed
                 .iter()
@@ -637,13 +662,12 @@ fn lint_sql_template(
     if let Some(library) = library {
         diagnostics.extend(library.lint_rules(
             path,
-            sql_config,
+            dialect,
             template,
             parsed.as_ref(),
             module_context,
         ));
     }
-    sort_and_dedup_diagnostics(&mut diagnostics);
     diagnostics
 }
 
@@ -894,7 +918,7 @@ fn lint_template_metadata_markers(
         if marker_languages.len() > 1 {
             diagnostics.push(metadata_diagnostic(
                 path,
-                type_node,
+                &location_for_node(type_node),
                 RULE_TEMPLATE_METADATA_CONFLICT,
                 LintSeverity::Error,
                 "Template metadata must contain at most one language marker.".to_string(),
@@ -913,7 +937,7 @@ fn lint_template_metadata_markers(
         if let Some(language) = conflicting_language {
             diagnostics.push(metadata_diagnostic(
                 path,
-                type_node,
+                &location_for_node(type_node),
                 RULE_TEMPLATE_METADATA_CONFLICT,
                 LintSeverity::Error,
                 format!(
@@ -927,7 +951,7 @@ fn lint_template_metadata_markers(
         {
             diagnostics.push(metadata_diagnostic(
                 path,
-                type_node,
+                &location_for_node(type_node),
                 RULE_TEMPLATE_METADATA_REDUNDANT_LANGUAGE,
                 LintSeverity::Warning,
                 format!(
@@ -939,6 +963,33 @@ fn lint_template_metadata_markers(
     }
 
     Ok(diagnostics)
+}
+
+/// An error at each call of a SQL marker that names a dialect t-linter does not know, as
+/// in `Sql(dialect="postgre")`.
+#[cfg(feature = "sql")]
+fn lint_marker_dialects(path: &Path, module_context: &ModuleContext) -> Vec<LintDiagnostic> {
+    module_context
+        .marker_dialects
+        .iter()
+        .filter(|marker| normalize_language(&marker.language) == Some("sql"))
+        .flat_map(|marker| {
+            marker
+                .dialects
+                .iter()
+                .filter_map(|dialect| dialect.parse::<tstring_sql::SqlDialect>().err())
+                .map(|error| {
+                    metadata_diagnostic(
+                        path,
+                        &marker.location,
+                        RULE_TEMPLATE_METADATA_UNKNOWN_DIALECT,
+                        LintSeverity::Error,
+                        error,
+                        Vec::new(),
+                    )
+                })
+        })
+        .collect()
 }
 
 #[derive(Debug)]
@@ -1008,13 +1059,12 @@ fn marker_metadata_language(text: &str, markers: &[(String, String)]) -> Option<
 
 fn metadata_diagnostic(
     path: &Path,
-    node: Node<'_>,
+    location: &crate::Location,
     rule: &str,
     severity: LintSeverity,
     message: String,
     suggested_edits: Vec<DiagnosticEdit>,
 ) -> LintDiagnostic {
-    let location = location_for_node(node);
     LintDiagnostic {
         rule: rule.to_string(),
         severity,
