@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anstyle-query.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 ignore.workspace = true
