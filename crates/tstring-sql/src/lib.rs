@@ -150,27 +150,18 @@ impl SqlDialect {
         self != Self::PostgreSql
     }
 
-    /// The database's own grammar, which judges SQL that `sqlparser` rejects: SQLite's,
+    /// The databases' own grammars, which judge SQL that `sqlparser` rejects: SQLite's,
     /// which `sqlite3-parser` generates from SQLite's Lemon grammar, and PostgreSQL's,
-    /// which `pg_query` builds from the PostgreSQL server's source.
-    fn exact_grammar(self) -> Option<ExactGrammar> {
+    /// which `pg_query` builds from the PostgreSQL server's source. The generic dialect
+    /// names no database, so SQL that SQLite takes is valid in it. PostgreSQL's grammar
+    /// reads a name before a string as a typed literal, as in `date '2024-01-01'`, which
+    /// would take two interpolations side by side, `id = {a} {b}`, as one.
+    fn exact_grammars(self) -> &'static [ExactGrammar] {
         match self {
-            Self::Sqlite => Some(ExactGrammar {
-                database: "SQLite",
-                parse: parse_sqlite,
-                // The guard of SQLite's lexer, as the lookup takes words of two bytes or more.
-                is_keyword: |word| {
-                    word.len() >= 2
-                        && word.is_ascii()
-                        && sqlite3_parser::dialect::keyword_token(word.as_bytes()).is_some()
-                },
-            }),
-            Self::PostgreSql => Some(ExactGrammar {
-                database: "PostgreSQL",
-                parse: parse_postgresql,
-                is_keyword: is_postgresql_keyword,
-            }),
-            _ => None,
+            Self::Sqlite => &[SQLITE_GRAMMAR],
+            Self::PostgreSql => &[POSTGRESQL_GRAMMAR],
+            Self::Generic => &[SQLITE_GRAMMAR],
+            _ => &[],
         }
     }
 
@@ -670,11 +661,12 @@ pub fn check_template_with_slots(
 ) -> BackendResult<Option<ParsedSql>> {
     let parser_dialect = dialect.parser_dialect();
     let name_prefix = &stand_in_name_prefix(template);
-    let render = |grammar| {
+    let render_in = |dialect, grammar| {
         move |choices: &HashMap<usize, usize>| {
             RenderedSql::new(template, dialect, grammar, slots, name_prefix, choices)
         }
     };
+    let render = |grammar| render_in(dialect, grammar);
     // No slot's first stand-in is a keyword, so stand-ins do not start a clause.
     let first_token =
         render(Grammar::Statements)(&HashMap::new()).first_token(parser_dialect.as_ref());
@@ -711,9 +703,11 @@ pub fn check_template_with_slots(
     if sql.has_fragment() {
         return Ok(None);
     }
-    if let Some(exact) = dialect.exact_grammar() {
+    let exact_grammars = dialect.exact_grammars();
+    for exact in exact_grammars {
         for exact_grammar in grammars().filter(|grammar| grammar.parses_statements()) {
-            if let ControlFlow::Break(parsed) = search_every(render(exact_grammar), |sql| {
+            let render = render_in(exact.dialect, exact_grammar);
+            if let ControlFlow::Break(parsed) = search_every(render, |sql| {
                 sql.parse_exact(parser_dialect.as_ref(), exact_grammar, exact.parse)
             }) {
                 return Ok(parsed.map(|parsed| ParsedSql {
@@ -721,12 +715,19 @@ pub fn check_template_with_slots(
                         parser_dialect.as_ref(),
                         grammar,
                         &failure,
-                        exact,
+                        *exact,
                     ),
                     ..parsed
                 }));
             }
         }
+    }
+    if exact_grammars.iter().all(|exact| exact.dialect != dialect)
+        && grammar == Grammar::Statements
+        && sql.fails_at_statement_kind(parser_dialect.as_ref(), &failure)
+    {
+        // `sqlparser` lacks the statement, and the database's own grammar is not at hand.
+        return Ok(None);
     }
     Err(sql.error(failure))
 }
@@ -1330,6 +1331,76 @@ impl<'a> RenderedSql<'a> {
             .find(|token| !matches!(token, Token::Whitespace(_)))
     }
 
+    /// Whether `failure` is at the keyword that names the statement's kind, a kind that
+    /// `sqlparser` knows in another dialect but not in this one: the statement's first
+    /// word, such as `LISTEN`, or the object type after `CREATE`, `ALTER` or `DROP` and
+    /// `OR REPLACE`, `TEMPORARY` or `UNIQUE`, such as MySQL's `CREATE FUNCTION`. Another
+    /// dialect knows the kind when it parses past the keyword. A misspelt word, or a
+    /// clause's keyword such as `WHERE`, starts no statement in any dialect.
+    fn fails_at_statement_kind(&self, dialect: &dyn Dialect, failure: &ParseFailure) -> bool {
+        let Some((failure_start, _)) = failure.range else {
+            return false;
+        };
+        let Ok(tokens) = Tokenizer::new(dialect, &self.text).tokenize_with_location() else {
+            return false;
+        };
+        let read = tokens
+            .iter()
+            .filter(|token| !matches!(token.token, Token::Whitespace(_)))
+            .map(|token| (&token.token, self.span_range(token.span)))
+            .take_while(|(_, (start, _))| *start <= failure_start)
+            .collect::<Vec<_>>();
+        let statement = match read
+            .iter()
+            .rposition(|(token, _)| matches!(token, Token::SemiColon))
+        {
+            Some(semicolon) => &read[semicolon + 1..],
+            None => &read[..],
+        };
+        let keyword = |token: &Token| match token {
+            Token::Word(word) if word.quote_style.is_none() => Some(word.keyword),
+            _ => None,
+        };
+        let Some(((kind, (start, _)), before)) = statement.split_last() else {
+            return false;
+        };
+        if *start != failure_start || matches!(keyword(kind), None | Some(Keyword::NoKeyword)) {
+            return false;
+        }
+        let at_kind = match before.split_first() {
+            None => true,
+            Some(((first, _), modifiers)) => {
+                matches!(
+                    keyword(first),
+                    Some(Keyword::CREATE | Keyword::ALTER | Keyword::DROP)
+                ) && modifiers.iter().all(|(token, _)| {
+                    matches!(
+                        keyword(token),
+                        Some(
+                            Keyword::OR
+                                | Keyword::REPLACE
+                                | Keyword::TEMP
+                                | Keyword::TEMPORARY
+                                | Keyword::UNIQUE
+                        )
+                    )
+                })
+            }
+        };
+        at_kind
+            && SqlDialect::ALL
+                .into_iter()
+                .filter(|other| *other != self.dialect)
+                .any(|other| {
+                    match self.parse(other.parser_dialect().as_ref(), Grammar::Statements) {
+                        Ok(_) => true,
+                        Err(other_failure) => other_failure
+                            .range
+                            .is_some_and(|(other_start, _)| other_start > failure_start),
+                    }
+                })
+    }
+
     /// The word of the static text that `failure`, `sqlparser`'s in `grammar`, is at, or
     /// the one just before it when it is at another token, when it is close to one of the
     /// database's keywords but not one, so the database read it as a name: an edit away,
@@ -1906,9 +1977,33 @@ type ExactParse = fn(&str) -> Result<usize, (String, Option<usize>)>;
 struct ExactGrammar {
     /// The database, as a message names it.
     database: &'static str,
+    /// The dialect the SQL is rendered in for the database, as its parameters are written.
+    dialect: SqlDialect,
     parse: ExactParse,
     /// Whether a word is one of the database's keywords, in any case.
     is_keyword: fn(&str) -> bool,
+}
+
+const SQLITE_GRAMMAR: ExactGrammar = ExactGrammar {
+    database: "SQLite",
+    dialect: SqlDialect::Sqlite,
+    parse: parse_sqlite,
+    is_keyword: is_sqlite_keyword,
+};
+
+const POSTGRESQL_GRAMMAR: ExactGrammar = ExactGrammar {
+    database: "PostgreSQL",
+    dialect: SqlDialect::PostgreSql,
+    parse: parse_postgresql,
+    is_keyword: is_postgresql_keyword,
+};
+
+/// [`ExactGrammar::is_keyword`] for SQLite, with the guard of SQLite's lexer, as the
+/// lookup takes words of two bytes or more.
+fn is_sqlite_keyword(word: &str) -> bool {
+    word.len() >= 2
+        && word.is_ascii()
+        && sqlite3_parser::dialect::keyword_token(word.as_bytes()).is_some()
 }
 
 /// [`ExactGrammar::parse`] with SQLite's grammar.
@@ -3428,12 +3523,19 @@ mod tests {
                 1,
             ),
         ] {
-            assert_eq!(
-                check(&[T(sql)], SqlDialect::Sqlite, &[]),
-                Ok(Some(count)),
+            // The generic dialect names no database: SQLite's grammar judges it too.
+            for dialect in [SqlDialect::Sqlite, SqlDialect::Generic] {
+                assert_eq!(
+                    check(&[T(sql)], dialect, &[]),
+                    Ok(Some(count)),
+                    "{dialect:?}: {sql}"
+                );
+            }
+            // `sqlparser` alone does not parse it.
+            assert!(
+                !matches!(check(&[T(sql)], SqlDialect::MySql, &[]), Ok(Some(_))),
                 "{sql}"
             );
-            assert!(check(&[T(sql)], SqlDialect::Generic, &[]).is_err(), "{sql}");
         }
 
         // The tries choose stand-ins by SQLite's errors: a negative PRAGMA value is a number.
@@ -3613,6 +3715,43 @@ mod tests {
     }
 
     #[test]
+    fn statements_sqlparser_lacks_are_not_checked_without_a_database_grammar() {
+        // Kinds of statement `sqlparser` knows in another dialect.
+        for (sql, dialect) in [
+            (
+                "CREATE FUNCTION IF NOT EXISTS f (d DATE) RETURNS BOOLEAN DETERMINISTIC RETURN (SELECT 1)",
+                SqlDialect::MySql,
+            ),
+            ("LISTEN jobs", SqlDialect::Generic),
+            ("SELECT 1; NOTIFY jobs", SqlDialect::Generic),
+        ] {
+            assert_eq!(check(&[T(sql)], dialect, &[]), Ok(None), "{sql}");
+        }
+        // Misspelt words and clauses start no statement in any dialect, a failure past the
+        // statement's kind is reported, as is a kind no dialect knows, and a database's
+        // grammar judges its own statements.
+        for (sql, dialect) in [
+            ("SELEC 1", SqlDialect::Generic),
+            ("LISTN jobs", SqlDialect::Generic),
+            (
+                "CREATE FUNCTON f () RETURNS INT RETURN 1",
+                SqlDialect::MySql,
+            ),
+            ("WHERE x = 1", SqlDialect::Generic),
+            ("SELECT * FROM t WHERE", SqlDialect::MySql),
+            ("CREATE TABLE t (id INT DEFUALT 0)", SqlDialect::Generic),
+            ("PRAGMA journal_mode=WAL", SqlDialect::MySql),
+            (
+                "CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO DELETE FROM t",
+                SqlDialect::MySql,
+            ),
+            ("PRAGMA journal_mode=", SqlDialect::Sqlite),
+        ] {
+            assert!(check(&[T(sql)], dialect, &[]).is_err(), "{sql}");
+        }
+    }
+
+    #[test]
     fn postgresql_grammar_judges_sql_that_sqlparser_rejects() {
         for sql in [
             "CREATE DATABASE app OWNER app_user TEMPLATE template0 ENCODING 'UTF8'",
@@ -3633,7 +3772,11 @@ mod tests {
                 Ok(Some(1)),
                 "{sql}"
             );
-            assert!(check(&[T(sql)], SqlDialect::Generic, &[]).is_err(), "{sql}");
+            // `sqlparser` alone does not parse it.
+            assert!(
+                !matches!(check(&[T(sql)], SqlDialect::Generic, &[]), Ok(Some(_))),
+                "{sql}"
+            );
         }
         assert_eq!(
             check(
