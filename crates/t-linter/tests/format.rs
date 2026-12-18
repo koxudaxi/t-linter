@@ -1256,36 +1256,61 @@ payload: Annotated[Template, "json"] = t"""{{"a":"x\\"{value}"}}"""
 }
 
 #[test]
-fn format_leaves_file_untouched_when_formatter_rewrites_interpolation_source_text() {
-    let dir = test_dir("interpolation-source-rewritten");
-    let path = dir.join("example.py");
-    // The YAML formatter writes the flow mapping `{x}` as `{ x: null }`, so the formatted
-    // text holds `{x}` once while the template holds it twice.
-    let original = r#"from typing import Annotated
+fn format_keeps_interpolation_when_formatter_rewrites_static_text_with_its_source() {
+    // The YAML formatter writes the flow mapping `{x}` as `{ x: null }`.
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
 from string.templatelib import Template
 
 x = 1
 
 config: Annotated[Template, "yaml"] = t"a: {{x}}\nb: {x}\n"
-"#;
-    write_file(&path, original);
-
-    let output = run_t_linter(&dir, &["format", "example.py"], None);
-    let stderr = String::from_utf8(output.stderr).unwrap();
-
-    assert_eq!(output.status.code(), Some(2));
-    assert_ruff_style_format_failure(
-        &stderr,
-        "example.py",
-        6,
-        39,
-        "yaml",
-        "Cannot find the template's interpolations in the formatted output.",
+"#,
+        &["config: Annotated[Template, \"yaml\"] = t\"\"\"a: {{ x: null }}\nb: {x}\"\"\""],
+        &[],
     );
-    assert!(stderr.contains("0 files reformatted, 0 files left unchanged, 1 inputs failed"));
-    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
 
-    let _ = fs::remove_dir_all(dir);
+#[test]
+fn format_keeps_interpolation_when_formatter_writes_its_source_into_static_text() {
+    // The YAML formatter writes `a`'s flow mapping `{x}` as `{ x: null }` and decodes `c`'s
+    // escapes to `{x}`, so the formatted text holds `{x}` twice, as the template does.
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+x = 1
+
+config: Annotated[Template, "yaml"] = rt'''a: {{x}}
+b: {x}
+c: "\u007bx\u007d"
+'''
+"#,
+        &[
+            r#"config: Annotated[Template, "yaml"] = rt'''a: {{ x: null }}
+b: {x}
+c: "{{x}}"'''"#,
+        ],
+        &[],
+    );
+}
+
+#[test]
+fn format_keeps_interpolation_when_formatter_decodes_a_private_use_character() {
+    // The JSON formatter decodes `\ue000`, an icon font code point, into the character.
+    assert_format_round_trip_is_stable(
+        r#"from typing import Annotated
+from string.templatelib import Template
+
+label = "x"
+
+icon: Annotated[Template, "json"] = t'{{"icon":"\\ue000","label":{label}}}'
+"#,
+        &[
+            "icon: Annotated[Template, \"json\"] = t'{{\"icon\": \"\u{e000}\", \"label\": {label}}}'",
+        ],
+        &[],
+    );
 }
 
 #[test]

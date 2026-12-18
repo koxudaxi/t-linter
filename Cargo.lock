@@ -1670,6 +1670,7 @@ dependencies = [
  "tstring-thtml",
  "tstring-toml",
  "tstring-yaml",
+ "unicode-width",
  "unicode_names2",
  "wait-timeout",
 ]
