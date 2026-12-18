@@ -4,6 +4,77 @@ All notable changes to this project are documented in this file.
 This changelog is generated from GitHub Releases and may include manual corrections when release metadata needs adjustment.
 
 ---
+## [0.11.0](https://github.com/koxudaxi/t-linter/releases/tag/0.11.0) - 2026-12-18
+
+## Breaking Changes
+
+### Language Detection Changes
+* SQL templates are parsed by a SQL parser - SQL templates are now parsed with sqlparser instead of Tree-sitter, so SQL that 0.10.0 accepted can report `embedded-parse-error`. psycopg templates parse as PostgreSQL, and each interpolation parses as what psycopg sends: a plain `{x}` is a bound parameter, `{x:l}` a literal and `{x:i}` a name. Other SQL templates parse in the dialect set by the new `dialect` key under `[tool.t-linter.sql]`. Parse errors now point at the token at fault. (#67)
+  ```python
+  conn.execute(t"SELECT `id` FROM users WHERE id = {user_id}")  # backticks are not PostgreSQL
+  conn.execute(t"CREATE TABLE items (name varchar({n}))")      # a bound parameter cannot be a length; write {n:l}
+  ```
+* Templates passed to SQLAlchemy's `tstring()` are checked as SQL - A template passed to `tstring()` or `TString()` from `sqlalchemy`, under any import alias, is now SQL for the SQLAlchemy library, so code that 0.10.0 left unchecked can report `embedded-parse-error` and the SQL rules, including the new `sql-nested-template`. (#69)
+* More psycopg connections and cursors are recognised - Queries passed to `execute()` or `executemany()` are now checked as psycopg SQL when the receiver is a name annotated with a psycopg `Connection` or `Cursor` class, the result of `Connection.connect()`, a cursor class such as `ClientCursor(conn)`, or the `connection()` of a `psycopg_pool` pool. 0.10.0 recognised only `psycopg.connect()` and its `cursor()`. (#79)
+  ```python
+  def find(conn: Connection, user_id: int):
+      conn.execute(t"SELEC * FROM users WHERE id = {user_id}")  # now embedded-parse-error
+  ```
+* Imports inside functions and classes are followed - A name imported in a function body now counts in that function and the functions nested in it, and one imported in a class body counts in the class body, as in Python. Templates passed to such a name are now checked: functions with `Annotated[Template, ...]` parameters, psycopg's `connect()` and `sql.as_string()`, and tdom components. Code that 0.10.0 skipped can now report diagnostics. (#77)
+  ```python
+  def page():
+      from components import Button
+      return html(t"<{Button} />")  # now reports component-missing-prop
+  ```
+* SQL markers and `dialect.name` branches choose the dialect - The `dialect` keyword of a SQL marker, as in `Annotated[Template, Sql(dialect="postgresql")]`, and an enclosing comparison such as `if conn.dialect.name == "postgresql":` now pick the dialects a SQL template parses in, so these templates can report `embedded-parse-error` for SQL that the dialect rejects, such as MySQL backticks in PostgreSQL. A `dialect` keyword that names an unknown dialect, such as `Sql(dialect="postgres14")`, is reported as the new `template-metadata-unknown-dialect` error. (#84)
+* Stricter YAML, JSON and TOML checks - t-linter now uses tstring-structured-data 0.4.0, so `check` and the LSP report templates that 0.10.0 accepted and that the 0.4.0 libraries reject when they render them: a YAML key written twice in one mapping (`a` and `"a"` are the same key, and `<<` may appear only once), a YAML block mapping that starts on its parent key's line (`a: b:`), a JSON value followed by more text without a `,` or closing bracket (`[{x} 2]`), and a TOML key or table defined twice. They are reported as `embedded-parse-error`. (#90)
+
+### Default Behavior Changes
+* `sql-multi-statement` is an error for psycopg queries with parameters - A psycopg query with more than one statement and at least one bound parameter is now an error instead of a warning, because PostgreSQL rejects it. Queries without bound parameters, and templates passed to `sql.as_string()` or `sql.as_bytes()`, are no longer reported. Split the statements into separate `execute()` calls, or set `sql-multi-statement = "warning"` under `[tool.t-linter.severity]`. (#72)
+* New `sql-interpolation-in-quotes` rule - In a psycopg template, an interpolation inside a string literal, a quoted identifier or a comment is now reported. A bound parameter there, as in `LIKE '%{name}%'`, is an error (a warning in a comment), because PostgreSQL never substitutes it. `:l` inside a string literal is a warning and `:i` inside double quotes is an error. Pass the whole string as the value instead. (#73)
+* New `sql-parameter-not-allowed`, `sql-static-placeholder` and `sql-interpolation-in-name` rules - In a psycopg template, a bound parameter where PostgreSQL takes only a constant (`SET statement_timeout = {ms}`, `PASSWORD {pw}`, `INTERVAL {days} DAY`) is an error; write it with `:l` or cast the parameter. A placeholder written in the text, such as `WHERE id = $1`, is an error, because psycopg makes parameters only from interpolations. An interpolation glued to a name, as in `FROM logs_{day}`, is an error for a bound parameter and a warning for `:i`, `:l` and `sql.as_string()`; interpolate the whole name with `:i`. Some of these were already reported as `embedded-parse-error` and now carry the new rule names. (#76)
+* Misspelt SQL keywords are a `sql-misspelt-keyword` warning - When the database would read a misspelt keyword as a name, as `SELEC` in `GRANT SELEC ON users TO app` for PostgreSQL or `DEFUALT` in `created_at DATETIME DEFUALT CURRENT_TIMESTAMP` with no dialect set (SQLite's grammar), the error `embedded-parse-error` is now the warning `sql-misspelt-keyword`. `ignore`, `per-file-ignores`, `severity` and `# t-linter: ignore[...]` entries that name `embedded-parse-error` no longer cover these lines. (#80, #81)
+
+### LSP Protocol Changes
+* Fewer psycopg quick fixes - `sql-in-clause` and `sql-tuple-parameter` no longer offer an edit, because the edits broke code that works for some values (the `IN` fix also dropped a closing parenthesis). The `sql-dict-needs-json-wrapper` fix writes `Json` the way the module imports it, for example `psycopg.types.json.Json(...)` after `import psycopg`, and is not offered when the module imports neither. `t-linter check --fix` and `--diff` change in the same way. (#70)
+
+### Python or Runtime Support Changes
+* Building from source needs a C compiler and libclang - t-linter now builds PostgreSQL's parser through the `pg_query` crate, so `cargo install` and pip installs from the source distribution need a C compiler and libclang as well as Rust. pip uses the source distribution only on platforms without a wheel; the wheels are the same as 0.10.0's. Set `LIBCLANG_PATH` when libclang is not found. (#80)
+
+## What's Changed
+* Build macOS arm64 on macos-15 runners by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/68
+* Speed up CI without dropping checks by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/78
+* Fix hangs on large imported packages by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/64
+* Share one SQL library layer by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/65
+* Check SQL templates in their dialect by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/67
+* Support SQLAlchemy tstring() templates by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/69
+* Keep psycopg fixes to code that always fails by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/70
+* Decide SQL IN findings from the parse by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/71
+* Let psycopg's processor decide what values become by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/72
+* Report interpolations inside SQL quotes and retry abandoned readings by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/73
+* Parse SQLAlchemy clause templates and composed statements by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/74
+* Report PostgreSQL string object names and parse DO blocks by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/75
+* Fix SQL findings from the stack review and a real-world sweep by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/76
+* Resolve scoped imports and report check --diff failures by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/77
+* Use known values and psycopg receivers in SQL checks by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/79
+* Judge SQL that sqlparser rejects with the database's own grammar by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/80
+* Judge generic SQL with SQLite's grammar and skip statements sqlparser lacks by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/81
+* Choose the SQL dialect per template by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/84
+* Pull the manylinux image of the wheel's architecture by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/82
+* Color the check report and show it on a SQLAlchemy example by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/83
+* Show more languages in the README example by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/86
+* Report CSS and JavaScript syntax errors from the Tree-sitter tree by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/87
+* Let the release draft be replayed for merges whose run did not start by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/88
+* Do not add a PR's breaking-change entry to the release draft twice by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/89
+* Use tstring-structured-data 0.4.0 and tstring-html 0.3.0 by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/90
+* Name psycopg, SQLAlchemy and tdom in the supported languages table by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/91
+* Keep literal braces, quotes and backslashes when formatting templates by @koxudaxi in https://github.com/koxudaxi/t-linter/pull/92
+
+
+**Full Changelog**: https://github.com/koxudaxi/t-linter/compare/0.10.0...0.11.0
+
+---
+
 ## [0.10.0](https://github.com/koxudaxi/t-linter/releases/tag/0.10.0) - 2026-07-10
 
 ## Breaking Changes
